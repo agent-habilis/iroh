@@ -19,7 +19,7 @@ use n0_watcher::Watcher;
 use noq::{Closed, PathStats, PathStatus, WeakConnectionHandle};
 use noq_proto::{PathError, PathEvent as NoqPathEvent, PathId, n0_nat_traversal};
 use rustc_hash::{FxHashMap, FxHashSet};
-use smallvec::SmallVec;
+use smallvec::{SmallVec, smallvec};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, Level, Span, debug, error, event, info_span, instrument, trace, warn};
@@ -76,6 +76,55 @@ const ACTOR_MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 // QUIC retransmits dropped Initials; a blocked transport must not retain them indefinitely.
 const DATAGRAM_SEND_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_DATAGRAM_SEND_TASKS: usize = 16;
+
+/// The datagram sends in flight, each task with its own limit of [`MAX_DATAGRAM_SEND_TASKS`].
+#[derive(derive_more::Debug)]
+struct SendTasks {
+    /// To the selected path, or to all known paths if none is selected.
+    #[debug("{} sends", primary.len())]
+    primary: FuturesUnorderedBounded<Boxed<()>>,
+    /// To the other known paths while a path is selected. A transport among them that takes no
+    /// datagram holds its slots, and must not hold those of the selected path.
+    #[debug("{} sends", fan_out.len())]
+    fan_out: FuturesUnorderedBounded<Boxed<()>>,
+}
+
+impl SendTasks {
+    fn new() -> Self {
+        Self {
+            primary: FuturesUnorderedBounded::new(MAX_DATAGRAM_SEND_TASKS),
+            fan_out: FuturesUnorderedBounded::new(MAX_DATAGRAM_SEND_TASKS),
+        }
+    }
+}
+
+fn spawn_send(
+    slots: &mut FuturesUnorderedBounded<Boxed<()>>,
+    sender: Box<TransportsSender>,
+    transmit: OwnedTransmit,
+    targets: SmallVec<[transports::FourTuple; 8]>,
+) {
+    if targets.is_empty() {
+        return;
+    }
+    let send = Box::pin(
+        async move {
+            if time::timeout(
+                DATAGRAM_SEND_TIMEOUT,
+                send_datagram_to_targets(sender, transmit, targets),
+            )
+            .await
+            .is_err()
+            {
+                debug!("Datagram send timed out");
+            }
+        }
+        .instrument(Span::current()),
+    );
+    if slots.try_push(send).is_err() {
+        debug!("dropping datagram: send task limit reached");
+    }
+}
 
 /// A stream of events from all paths for all connections.
 ///
@@ -241,7 +290,7 @@ impl RemoteStateActor {
         shutdown_token: CancellationToken,
     ) -> (EndpointId, Vec<RemoteStateMessage>) {
         trace!("actor started");
-        let mut send_tasks = FuturesUnorderedBounded::new(MAX_DATAGRAM_SEND_TASKS);
+        let mut send_tasks = SendTasks::new();
         for msg in initial_msgs {
             self.handle_message(msg, &mut send_tasks);
         }
@@ -275,7 +324,8 @@ impl RemoteStateActor {
                     trace!("actor cancelled");
                     break;
                 }
-                Some(()) = send_tasks.next(), if !send_tasks.is_empty() => {}
+                Some(()) = send_tasks.primary.next(), if !send_tasks.primary.is_empty() => {}
+                Some(()) = send_tasks.fan_out.next(), if !send_tasks.fan_out.is_empty() => {}
                 msg = inbox.recv() => {
                     match msg {
                         Some(msg) => {
@@ -365,11 +415,7 @@ impl RemoteStateActor {
 
     /// Handles an actor message.
     #[instrument(skip(self))]
-    fn handle_message(
-        &mut self,
-        msg: RemoteStateMessage,
-        send_tasks: &mut FuturesUnorderedBounded<Boxed<()>>,
-    ) {
+    fn handle_message(&mut self, msg: RemoteStateMessage, send_tasks: &mut SendTasks) {
         match msg {
             RemoteStateMessage::SendDatagram(sender, transmit) => {
                 self.state
@@ -866,7 +912,7 @@ impl State {
         &mut self,
         sender: Box<TransportsSender>,
         transmit: OwnedTransmit,
-        send_tasks: &mut FuturesUnorderedBounded<Boxed<()>>,
+        send_tasks: &mut SendTasks,
     ) {
         // Sending datagrams might fail, e.g. because we don't have the right transports set
         // up to handle sending this owned transmit to.
@@ -883,60 +929,54 @@ impl State {
         // custom transport (e.g. a negotiated WebRTC session) never becomes a
         // path on any connection. Initials are rare and tiny, so the fan-out
         // costs nothing measurable.
-        let targets = {
-            trace!(
-                paths = ?self.paths.addrs().collect::<Vec<_>>(),
-                "sending datagram to all known paths",
-            );
-            if self.paths.is_empty() {
-                warn!("Cannot send datagrams: No paths to remote endpoint known");
-            }
-
-            let mut targets = SmallVec::new();
-            for addr in self.paths.addrs() {
-                // We never want to send to our local addresses.
-                // The local address set is updated in the main loop so we can use `peek` here.
-                if let transports::Addr::Ip(sockaddr) = addr
-                    && self
-                        .local_direct_addrs
-                        .peek()
-                        .iter()
-                        .any(|a| a.addr == *sockaddr)
-                {
-                    trace!(%sockaddr, "not sending datagram to our own address");
-
-                // TODO(Frando): We might want to include a local IP here in the future, if we confidently
-                // know that it is the correct one.
-                // See https://github.com/n0-computer/iroh/issues/4280.
-                } else {
-                    targets.push(transports::FourTuple::from_remote(addr.clone()));
-                }
-            }
-            // This message is received *before* a connection is added.  So we do
-            // not yet have a connection to holepunch.  Instead we trigger
-            // holepunching when AddConnection is received.
-            targets
-        };
-
-        if targets.is_empty() {
-            return;
-        }
-        let send = Box::pin(
-            async move {
-                if time::timeout(
-                    DATAGRAM_SEND_TIMEOUT,
-                    send_datagram_to_targets(sender, transmit, targets),
-                )
-                .await
-                .is_err()
-                {
-                    debug!("Datagram send timed out");
-                }
-            }
-            .instrument(Span::current()),
+        let selected = self.selected_path.as_ref().map(|addr| addr.remote());
+        trace!(
+            paths = ?self.paths.addrs().collect::<Vec<_>>(),
+            ?selected,
+            "sending datagram to all known paths",
         );
-        if send_tasks.try_push(send).is_err() {
-            debug!("dropping datagram: send task limit reached");
+        if self.paths.is_empty() {
+            warn!("Cannot send datagrams: No paths to remote endpoint known");
+        }
+
+        let mut others = SmallVec::new();
+        for addr in self.paths.addrs() {
+            if Some(addr) == selected.as_ref() {
+                continue;
+            }
+            // We never want to send to our local addresses.
+            // The local address set is updated in the main loop so we can use `peek` here.
+            if let transports::Addr::Ip(sockaddr) = addr
+                && self
+                    .local_direct_addrs
+                    .peek()
+                    .iter()
+                    .any(|a| a.addr == *sockaddr)
+            {
+                trace!(%sockaddr, "not sending datagram to our own address");
+
+            // TODO(Frando): We might want to include a local IP here in the future, if we confidently
+            // know that it is the correct one.
+            // See https://github.com/n0-computer/iroh/issues/4280.
+            } else {
+                others.push(transports::FourTuple::from_remote(addr.clone()));
+            }
+        }
+        // This message is received *before* a connection is added.  So we do
+        // not yet have a connection to holepunch.  Instead we trigger
+        // holepunching when AddConnection is received.
+        match selected {
+            Some(addr) => {
+                let selected = smallvec![transports::FourTuple::from_remote(addr.clone())];
+                spawn_send(
+                    &mut send_tasks.primary,
+                    sender.clone(),
+                    transmit.clone(),
+                    selected,
+                );
+                spawn_send(&mut send_tasks.fan_out, sender, transmit, others);
+            }
+            None => spawn_send(&mut send_tasks.primary, sender, transmit, others),
         }
     }
 
@@ -1813,9 +1853,6 @@ async fn maybe_next<S: Stream + Unpin>(maybe_stream: Option<&mut S>) -> Option<O
 #[cfg(test)]
 mod tests {
     use std::net::{Ipv4Addr, SocketAddr};
-
-    #[cfg(not(wasm_browser))]
-    use smallvec::smallvec;
 
     use super::*;
 

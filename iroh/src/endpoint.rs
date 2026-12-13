@@ -4564,6 +4564,114 @@ mod tests {
         Ok(())
     }
 
+    /// A custom transport on which each send stays pending, as on a carrier that takes no more.
+    #[cfg(feature = "unstable-custom-transports")]
+    #[derive(Debug, Default)]
+    struct Stuck {
+        local_addrs: n0_watcher::Watchable<Vec<iroh_base::CustomAddr>>,
+    }
+
+    #[cfg(feature = "unstable-custom-transports")]
+    impl crate::endpoint::transports::CustomTransport for Stuck {
+        fn bind(&self) -> io::Result<Box<dyn crate::endpoint::transports::CustomEndpoint>> {
+            Ok(Box::new(Stuck {
+                local_addrs: self.local_addrs.clone(),
+            }))
+        }
+    }
+
+    #[cfg(feature = "unstable-custom-transports")]
+    impl crate::endpoint::transports::CustomEndpoint for Stuck {
+        fn watch_local_addrs(&self) -> n0_watcher::Direct<Vec<iroh_base::CustomAddr>> {
+            self.local_addrs.watch()
+        }
+
+        fn create_sender(&self) -> Arc<dyn crate::endpoint::transports::CustomSender> {
+            Arc::new(Stuck::default())
+        }
+
+        fn poll_recv(
+            &mut self,
+            _cx: &mut std::task::Context,
+            _bufs: &mut [io::IoSliceMut<'_>],
+            _metas: &mut [noq_udp::RecvMeta],
+            _recv_infos: &mut [crate::endpoint::transports::RecvInfo],
+        ) -> std::task::Poll<io::Result<usize>> {
+            std::task::Poll::Pending
+        }
+    }
+
+    #[cfg(feature = "unstable-custom-transports")]
+    impl crate::endpoint::transports::CustomSender for Stuck {
+        fn is_valid_send_addr(&self, _addr: &iroh_base::CustomAddr) -> bool {
+            true
+        }
+
+        fn poll_send(
+            &self,
+            _cx: &mut std::task::Context,
+            _dst: &iroh_base::CustomAddr,
+            _src: Option<&iroh_base::CustomAddr>,
+            _transmit: &crate::endpoint::transports::Transmit<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::task::Poll::Pending
+        }
+    }
+
+    // Each Initial fans out to every known address of the remote, and a send holds one of a
+    // bounded number of slots until it ends. A transport that never ends a send must not take
+    // the slots of the selected path, or the dials that follow lose their Initials on the path
+    // that works.
+    #[cfg(feature = "unstable-custom-transports")]
+    #[tokio::test]
+    #[traced_test]
+    async fn a_stuck_transport_does_not_delay_the_dials_on_the_selected_path() -> Result {
+        let server = Endpoint::builder(presets::Minimal)
+            .alpns(vec![TEST_ALPN.to_vec()])
+            .bind()
+            .await?;
+        let client = Endpoint::builder(presets::Minimal)
+            .add_custom_transport(Arc::new(Stuck::default()))
+            .bind()
+            .await?;
+        let accepting = tokio::spawn({
+            let server = server.clone();
+            async move {
+                let mut kept = Vec::new();
+                while let Some(incoming) = server.accept().await {
+                    if let Ok(conn) = incoming.await {
+                        kept.push(conn);
+                    }
+                }
+            }
+        });
+        // This connection stays open, so the remote keeps a selected IP path.
+        let first = client.connect(server.addr(), TEST_ALPN).await?;
+
+        let mut addr = server.addr();
+        addr.addrs
+            .insert(TransportAddr::Custom(iroh_base::CustomAddr::from_parts(
+                7, b"stuck",
+            )));
+        // More dials, one after the other, than there are send slots, all within the 3 s for
+        // which a stuck send holds its slot.
+        let mut conns = Vec::new();
+        time::timeout(Duration::from_secs(2), async {
+            for _ in 0..24 {
+                conns.push(client.connect(addr.clone(), TEST_ALPN).await?);
+            }
+            n0_error::Ok(())
+        })
+        .await
+        .std_context("a dial waited for a stuck transport")??;
+
+        first.close(0u8.into(), b"");
+        client.close().await;
+        server.close().await;
+        accepting.abort();
+        Ok(())
+    }
+
     /// Moves the selection to another IP path at every call.
     #[cfg(feature = "unstable-custom-transports")]
     #[derive(Debug, Default)]
