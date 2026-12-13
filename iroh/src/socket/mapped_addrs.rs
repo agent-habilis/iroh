@@ -452,9 +452,14 @@ mod tests {
             Some(1),
             "reverse lookup present after insert"
         );
+        map.retire(|_| true, Duration::from_secs(60));
 
         assert_eq!(map.remove(&1), Some(addr), "remove returns the mapped addr");
         assert_eq!(map.lookup(&addr), None, "reverse lookup cleared on remove");
+        assert!(
+            map.inner.lock().expect("poisoned").retired.is_empty(),
+            "retired entry cleared on remove"
+        );
 
         // Re-inserting generates a fresh addr, proving the old entry was gone.
         let addr2 = map.get(&1);

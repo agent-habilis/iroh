@@ -4914,12 +4914,11 @@ mod tests {
         Ok(())
     }
 
-    // A server that has the Initial of a client and never gets the rest of the handshake keeps a
-    // connection in the handshake. noq has no multipath yet for it, and it refuses to close a
-    // path for being idle and logs a warning. The path idle timeout must start after the
-    // handshake.
+    // A guard on the log, not a proof of when iroh starts the path idle timeout: a handshake
+    // that stalls must not make noq report a fault of a path. This test also passes if iroh
+    // gives noq the timeout before the handshake, because noq then arms no path idle timer.
     #[tokio::test]
-    async fn a_handshake_that_stalls_gets_no_path_idle_timeout() -> Result {
+    async fn a_stalled_handshake_logs_no_path_fault() -> Result {
         let warnings = NoqWarnings::default();
         let _guard = warnings.install();
         let short_idle = super::QuicTransportConfig::builder()
