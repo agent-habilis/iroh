@@ -441,9 +441,8 @@ impl<K, V> Default for AddrMapInner<K, V> {
 mod tests {
     use super::*;
 
-    // The map is generic over the key, so a plain `u32` key exercises the
-    // forward/reverse bookkeeping; `EndpointIdMappedAddr::generate()` is a
-    // process-global counter with no other dependencies.
+    // The map is generic over the key, so a plain `u32` key exercises the forward and reverse
+    // bookkeeping.
     #[test]
     fn remove_clears_forward_and_reverse_maps() {
         let map: AddrMap<u32, EndpointIdMappedAddr> = AddrMap::default();

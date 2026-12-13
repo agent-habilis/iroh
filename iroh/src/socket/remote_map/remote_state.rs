@@ -991,14 +991,14 @@ impl State {
         self.schedule_open_learned_paths(addrs.iter());
         self.paths.insert_multiple(addrs.into_iter(), Source::App);
         self.paths.resolve_remote(tx);
-        // Start Address Lookup if we have no selected path.
+        // Start Address Lookup if the selected path does not make it needless.
         self.trigger_address_lookup();
     }
 
     /// Triggers Address Lookup for the remote endpoint, if needed.
     ///
-    /// Does not start Address Lookup if we have a selected path or if Address Lookup is
-    /// currently running.
+    /// Does not start Address Lookup if a path other than a relay path is selected, or if
+    /// Address Lookup is currently running.
     fn trigger_address_lookup(&mut self) {
         if self.address_lookup_stream.is_some() {
             return;
@@ -1369,8 +1369,8 @@ async fn send_datagram_to_targets(
 pub(crate) enum RemoteStateMessage {
     /// Sends a datagram to all known paths.
     ///
-    /// Used to send QUIC Initial packets.  If there is no working direct path this will
-    /// trigger holepunching.
+    /// Used to send QUIC Initial packets. A send to the selected path does not wait for the
+    /// sends to the other paths.
     ///
     /// This is not acceptable to use on the normal send path, as it is an async send
     /// operation with a bunch more copying.  So it should only be used for sending QUIC

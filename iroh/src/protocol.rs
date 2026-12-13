@@ -1541,10 +1541,6 @@ mod tests {
         Ok(())
     }
 
-    // The app can close the endpoint of a router. A handshake that is still open then ends with
-    // `LocallyClosed`, a moment before the router cancels it. The endpoint was closed on purpose,
-    // so the router must not warn about it. A handler that is slow to shut down makes that moment
-    // long enough to see.
     // The default, post-quantum client needs two datagrams for its ClientHello, and the proxy
     // passes one. The router waits for the rest in the read of the ALPN, and the idle timeout
     // ends the handshake there. A client with a one-datagram ClientHello does not stop at that
@@ -1600,6 +1596,10 @@ mod tests {
 
     /// Closes the endpoint of a router while the handshake of `client` is open: the proxy passes
     /// only the first datagram of the client.
+    ///
+    /// Such a handshake ends with `LocallyClosed`, a moment before the router cancels it. The
+    /// app closed the endpoint on purpose, so the router must not warn about it. A handler that
+    /// is slow to shut down makes that moment long enough to see.
     async fn close_the_router_in_the_handshake_of(client: Endpoint) -> Result {
         #[derive(Debug)]
         struct SlowToShutDown;
