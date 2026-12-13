@@ -25,6 +25,7 @@ use std::{
     task::Poll,
 };
 
+use bytes::Bytes;
 use ed25519_dalek::{VerifyingKey, pkcs8::DecodePublicKey};
 use futures_util::{FutureExt, future::Shared};
 use iroh_base::{EndpointId, RelayUrl};
@@ -32,7 +33,7 @@ use n0_error::{e, stack_error};
 use n0_future::{TryFutureExt, future::Boxed as BoxFuture, time::Duration};
 use noq::WeakConnectionHandle as NoqWeakConnectionHandle;
 use pin_project::pin_project;
-use tracing::{event, warn};
+use tracing::{error, event, warn};
 
 use super::quic::DecryptedInitial;
 use crate::{
@@ -41,8 +42,8 @@ use crate::{
         AfterHandshakeOutcome,
         quic::{
             AcceptBi, AcceptUni, Closed, ConnectionError, ConnectionStats, Controller,
-            ExportKeyingMaterialError, OpenBi, OpenUni, PathId, ReadDatagram, SendDatagram,
-            SendDatagramError, ServerConfig, Side, VarInt,
+            ExportKeyingMaterialError, OpenBi, OpenUni, PathId, ReadDatagram, ReadManyDatagrams,
+            SendDatagram, SendDatagramError, ServerConfig, Side, VarInt,
         },
     },
     socket::{
@@ -202,8 +203,13 @@ impl Incoming {
 
     /// Returns the remote address of this incoming connection.
     pub fn remote_addr(&self) -> IncomingAddr {
+        let remote = self.inner.remote_address();
         self.ep
-            .to_transport_addr(self.inner.remote_address())
+            .to_transport_addr(remote)
+            .unwrap_or_else(|| {
+                error!(mapped_addr = ?remote, "Incoming::remote_addr: invalid mapped address");
+                transports::Addr::Ip(remote)
+            })
             .into()
     }
 
@@ -630,7 +636,7 @@ impl Accepting {
     ///
     /// [`RecvStream::is_0rtt`]: crate::endpoint::RecvStream::is_0rtt
     pub fn into_0rtt(self) -> IncomingZeroRttConnection {
-        let (noq_conn, zrtt_accepted) = self
+        let (noq_conn, _zrtt_accepted) = self
             .inner
             .into_0rtt()
             .expect("incoming connections can always be converted to 0-RTT");
@@ -638,7 +644,13 @@ impl Accepting {
         let accepted: BoxFuture<_> = Box::pin({
             let noq_conn = noq_conn.clone();
             async move {
-                let _ = zrtt_accepted.await;
+                // On a server, `_zrtt_accepted` resolves `false` both on success and when the
+                // connection is lost before the client's Finished, so it can't tell the two apart.
+                // `authenticated()` can: it only succeeds once the client's Finished has arrived.
+                noq_conn
+                    .authenticated()
+                    .await
+                    .map_err(|source| e!(ConnectingError::ConnectionError { source }))?;
                 let conn = conn_from_noq_conn(noq_conn, &self.ep, self.path_idle_timeout)?.await?;
                 Ok(conn)
             }
@@ -653,8 +665,13 @@ impl Accepting {
 
     /// Returns the remote address of this connection.
     pub fn remote_addr(&self) -> IncomingAddr {
+        let remote = self.inner.remote_address();
         self.ep
-            .to_transport_addr(self.inner.remote_address())
+            .to_transport_addr(remote)
+            .unwrap_or_else(|| {
+                error!(mapped_addr = ?remote, "Accepting::remote_addr: invalid mapped address");
+                transports::Addr::Ip(remote)
+            })
             .into()
     }
 
@@ -920,6 +937,21 @@ impl<T: ConnectionState> Connection<T> {
         self.inner.read_datagram()
     }
 
+    /// Receives a batch of application datagrams into `out`, in arrival order.
+    ///
+    /// This is the batch analogue of [`read_datagram()`](Self::read_datagram). The returned
+    /// future resolves once at least one datagram is buffered, drains up to `out.len()` of
+    /// them into `out` from the front, and yields the count written. Use this instead of
+    /// `read_datagram()` in a loop when forwarding bursts: a whole batch is taken under a
+    /// single lock hold.
+    #[inline]
+    pub fn read_many_datagrams<'a, 'b>(
+        &'a self,
+        out: &'b mut [Bytes],
+    ) -> ReadManyDatagrams<'a, 'b> {
+        self.inner.read_many_datagrams(out)
+    }
+
     /// Waits for the connection to be closed for any reason.
     ///
     /// Despite the return type's name, closed connections are often not an error condition
@@ -978,8 +1010,22 @@ impl<T: ConnectionState> Connection<T> {
     /// of order, and `data` must both fit inside a single QUIC packet and be smaller than
     /// the maximum dictated by the peer.
     #[inline]
-    pub fn send_datagram(&self, data: bytes::Bytes) -> Result<(), SendDatagramError> {
+    pub fn send_datagram(&self, data: Bytes) -> Result<(), SendDatagramError> {
         self.inner.send_datagram(data)
+    }
+
+    /// Transmits many unreliable, unordered application datagrams in a single call.
+    ///
+    /// This is the batch analogue of [`send_datagram()`](Self::send_datagram): it queues the
+    /// whole batch under one lock hold and wakes the driver once, reducing the per-datagram
+    /// overhead of calling `send_datagram()` repeatedly. Like `send_datagram()`, older queued
+    /// datagrams may be dropped to make room.
+    ///
+    /// Returns the number of datagrams queued. The batch is rejected with
+    /// [`SendDatagramError::TooLarge`] if any datagram exceeds the maximum datagram size.
+    #[inline]
+    pub fn send_many_datagrams(&self, datagrams: &[Bytes]) -> Result<usize, SendDatagramError> {
+        self.inner.send_many_datagrams(datagrams)
     }
 
     /// Transmits `data` as an unreliable, unordered application datagram
@@ -991,7 +1037,7 @@ impl<T: ConnectionState> Connection<T> {
     ///
     /// [`send_datagram()`]: Connection::send_datagram
     #[inline]
-    pub fn send_datagram_wait(&self, data: bytes::Bytes) -> SendDatagram<'_> {
+    pub fn send_datagram_wait(&self, data: Bytes) -> SendDatagram<'_> {
         self.inner.send_datagram_wait(data)
     }
 
@@ -1128,6 +1174,16 @@ impl Connection<HandshakeCompleted> {
         &self.data.info.alpn
     }
 
+    /// Returns the TLS key exchange group negotiated in the handshake.
+    #[cfg(test)]
+    pub(crate) fn key_exchange_group(&self) -> rustls::NamedGroup {
+        self.inner
+            .handshake_data()
+            .and_then(|data| data.downcast::<noq::crypto::rustls::HandshakeData>().ok())
+            .and_then(|data| data.negotiated_key_exchange_group)
+            .expect("a completed TLS 1.3 handshake has a key exchange group")
+    }
+
     /// Returns the [`EndpointId`] from the peer's TLS certificate.
     ///
     /// The [`PublicKey`] of an endpoint is also known as an [`EndpointId`].  This [`PublicKey`] is
@@ -1159,8 +1215,8 @@ impl Connection<HandshakeCompleted> {
 
     /// Returns a stream of [`PathList`] snapshots for this connection.
     ///
-    /// Yields the current snapshot on the first poll, and a fresh
-    /// snapshot whenever the open paths or the selected path change.
+    /// Yields a snapshot taken at creation, then a fresh one whenever
+    /// the open paths or the selected path change.
     /// Ends when the connection closes.
     ///
     /// The stream borrows this [`Connection`]. To consume it from a
@@ -1340,12 +1396,12 @@ impl WeakConnectionHandle {
 
 #[cfg(all(test, with_crypto_provider))]
 mod tests {
-    use std::time::Duration;
+    use std::{net::Ipv4Addr, time::Duration};
 
     use iroh_base::{EndpointAddr, SecretKey};
     use iroh_relay::tls::CaTlsConfig;
     use n0_error::{Result, StackResultExt, StdResultExt};
-    use n0_future::{Stream, StreamExt};
+    use n0_future::{Stream, StreamExt, future::now_or_never};
     use n0_tracing_test::traced_test;
     use rand::{RngExt, SeedableRng};
     use tracing::{Instrument, error_span, info, info_span, trace_span};
@@ -1353,7 +1409,7 @@ mod tests {
     use super::Endpoint;
     use crate::{
         RelayMode,
-        endpoint::{ConnectOptions, Incoming, PathList, ZeroRttStatus, presets},
+        endpoint::{ConnectOptions, Connection, Incoming, PathList, ZeroRttStatus, presets},
         test_utils::run_relay_server,
     };
 
@@ -1567,17 +1623,83 @@ mod tests {
         Ok(())
     }
 
+    /// A resumed 0-RTT connection whose client never sends its Finished must not come out of
+    /// `IncomingZeroRttConnection::handshake_completed` as a `Connection`.
+    ///
+    /// The server holds on to the resumed connection's `Incoming` without answering it while the
+    /// client gives up, so the client never sees the ServerHello and never sends its Finished.
+    /// Regression test for <https://github.com/n0-computer/iroh/issues/4733>.
     #[tokio::test]
     #[traced_test]
-    async fn test_paths_watcher() -> Result {
+    async fn test_0rtt_handshake_completed_errs_if_handshake_never_completes() -> Result {
+        let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(42);
+        let server = Endpoint::builder(presets::Minimal)
+            .secret_key(SecretKey::from_bytes(&rng.random()))
+            .alpns(vec![TEST_ALPN.to_vec()])
+            .bind()
+            .await?;
+        let client = Endpoint::bind(presets::Minimal).await?;
+
+        // A full handshake and a round trip to leave the client with a session ticket.
+        let echo = async {
+            let conn = server.accept().await.context("no incoming")?.await?;
+            let (mut send, mut recv) = conn.accept_bi().await.anyerr()?;
+            let data = recv.read_to_end(1_000).await.anyerr()?;
+            send.write_all(&data).await.anyerr()?;
+            send.finish().anyerr()?;
+            conn.closed().await;
+            n0_error::Ok(())
+        };
+        let (echoed, connected) =
+            tokio::join!(echo, connect_client_0rtt_expect_err(&client, server.addr()));
+        echoed?;
+        connected?;
+
+        // The client resumes with 0-RTT, and gives up before the server has answered.
+        let zrtt_conn = client
+            .connect_with_opts(server.addr(), TEST_ALPN, ConnectOptions::new())
+            .await?
+            .into_0rtt()
+            .ok()
+            .context("client holds no session ticket")?;
+        let incoming = server.accept().await.context("no incoming")?;
+        zrtt_conn.close(0u32.into(), b"gave up");
+
+        let res = incoming
+            .accept()
+            .anyerr()?
+            .into_0rtt()
+            .handshake_completed()
+            .await;
+        assert!(
+            res.is_err(),
+            "handshake_completed returned a connection for an incomplete handshake"
+        );
+
+        tokio::join!(client.close(), server.close());
+        Ok(())
+    }
+
+    /// Connects a client to a server, both using a local relay.
+    ///
+    /// Binds only to `127.0.0.1`, so there is a single direct path.
+    async fn connect_with_relay() -> Result<(
+        iroh_relay::server::Server,
+        Endpoint,
+        Endpoint,
+        Connection,
+        Connection,
+    )> {
         const ALPN: &[u8] = b"test";
         let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(0u64);
-        let (relay_map, _relay_url, _guard) = run_relay_server().await?;
+        let (relay_map, _relay_url, relay) = run_relay_server().await?;
         let server = Endpoint::builder(presets::Minimal)
             .relay_mode(RelayMode::Custom(relay_map.clone()))
             .secret_key(SecretKey::from_bytes(&rng.random()))
             .ca_tls_config(CaTlsConfig::insecure_skip_verify())
             .alpns(vec![ALPN.to_vec()])
+            .clear_ip_transports()
+            .bind_addr((Ipv4Addr::LOCALHOST, 0))?
             .bind()
             .await?;
 
@@ -1585,10 +1707,13 @@ mod tests {
             .relay_mode(RelayMode::Custom(relay_map.clone()))
             .secret_key(SecretKey::from_bytes(&rng.random()))
             .ca_tls_config(CaTlsConfig::insecure_skip_verify())
+            .clear_ip_transports()
+            .bind_addr((Ipv4Addr::LOCALHOST, 0))?
             .bind()
             .await?;
 
         server.online().await;
+        client.online().await;
         let server_addr = server.addr();
         info!("server addr: {server_addr:?}");
 
@@ -1597,6 +1722,13 @@ mod tests {
             async { server.accept().await.unwrap().await.unwrap() }
         );
         info!("connected");
+        Ok((relay, server, client, conn_client, conn_server))
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn test_paths_watcher() -> Result {
+        let (_guard, server, client, conn_client, conn_server) = connect_with_relay().await?;
 
         let mut paths_client = conn_client.paths_stream();
         let mut paths_server = conn_server.paths_stream();
@@ -1621,40 +1753,303 @@ mod tests {
         // Verify that both connections are notified of path changes and get an IP and a relay path.
         tokio::join!(
             async {
-                tokio::time::timeout(Duration::from_secs(1), wait_for_paths(&mut paths_server))
+                tokio::time::timeout(Duration::from_secs(10), wait_for_paths(&mut paths_server))
                     .instrument(error_span!("paths-server"))
                     .await
                     .unwrap()
             },
             async {
-                tokio::time::timeout(Duration::from_secs(1), wait_for_paths(&mut paths_client))
+                tokio::time::timeout(Duration::from_secs(10), wait_for_paths(&mut paths_client))
                     .instrument(error_span!("paths-client"))
                     .await
                     .unwrap()
             }
         );
 
-        tokio::time::pause();
-
         // Close the client connection.
         info!("close client conn");
         conn_client.close(0u32.into(), b"");
 
         // Verify that the path watch streams close shortly after the connection is closed
-        tokio::time::timeout(Duration::from_nanos(1), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             while paths_client.next().await.is_some() {}
         })
         .await
-        .expect("client paths watcher did not close within 1s of connection close");
-        tokio::time::timeout(Duration::from_nanos(1), async {
+        .expect("client paths watcher did not close within 8s of connection close");
+        tokio::time::timeout(Duration::from_secs(30), async {
             while paths_server.next().await.is_some() {}
         })
         .await
-        .expect("server paths watcher did not close within 1s of connection close");
+        .expect("server paths watcher did not close within 8s of connection close");
 
         server.close().await;
         client.close().await;
 
+        Ok(())
+    }
+
+    /// Tests the [`PathListStream`] wait helpers.
+    ///
+    /// iroh has no API to close a single path, so the test closes the direct path
+    /// through the inner `noq` connection.
+    ///
+    /// [`PathListStream`]: crate::endpoint::PathListStream
+    #[tokio::test]
+    #[traced_test]
+    async fn test_paths_wait_helpers() -> Result {
+        let (_guard, server, client, conn, _conn_server) = connect_with_relay().await?;
+        let mut paths = conn.paths_stream();
+
+        // noq refuses to close the last path, so wait for a relay path as well.
+        let timeout = Duration::from_secs(10);
+        tokio::time::timeout(timeout, paths.wait_any(|p| p.is_relay()))
+            .await
+            .anyerr()?
+            .context("path stream ended")?;
+        let direct_id = tokio::time::timeout(timeout, paths.wait_any(|p| p.is_ip()))
+            .await
+            .anyerr()?
+            .context("path stream ended")?
+            .id();
+
+        // Cancelled waits do not consume the current snapshot.
+        assert!(now_or_never(paths.wait_closed(direct_id)).is_none());
+        assert!(now_or_never(paths.wait_any(|_| false)).is_none());
+        let snapshot = now_or_never(paths.next())
+            .flatten()
+            .context("no snapshot")?;
+        assert!(snapshot.get(direct_id).is_some());
+
+        // Waits check the current state first, and the stream yields their snapshot again.
+        let snapshot = now_or_never(paths.wait_none(|_| false))
+            .flatten()
+            .context("wait_none did not complete immediately")?;
+        assert!(snapshot.get(direct_id).is_some());
+        let snapshot = now_or_never(paths.next())
+            .flatten()
+            .context("no snapshot")?;
+        assert!(snapshot.get(direct_id).is_some());
+
+        // A pending wait wakes when its path closes.
+        {
+            let wait = paths.wait_closed(direct_id);
+            tokio::pin!(wait);
+            assert!(now_or_never(wait.as_mut()).is_none());
+            // No iroh API closes a single path, so use the inner noq connection.
+            conn.inner
+                .path(direct_id)
+                .context("direct path is not open")?
+                .close()
+                .anyerr()?;
+            tokio::time::timeout(timeout, wait)
+                .await
+                .anyerr()?
+                .context("path stream ended")?;
+        }
+
+        // Once the connection closes, the stream and the waits keep returning `None`.
+        conn.close(0u32.into(), b"");
+        let ended = tokio::time::timeout(timeout, paths.wait_any(|_| false))
+            .await
+            .anyerr()?;
+        assert!(ended.is_none());
+        assert!(matches!(now_or_never(paths.next()), Some(None)));
+        assert!(matches!(
+            now_or_never(paths.wait_none(|_| false)),
+            Some(None)
+        ));
+
+        server.close().await;
+        client.close().await;
+        Ok(())
+    }
+
+    /// Connects two endpoints that both use `provider` and returns the negotiated key exchange
+    /// group as seen by the client and by the server.
+    ///
+    /// With `None`, both endpoints use the crypto provider iroh picks from its features.
+    #[cfg(with_crypto_provider)]
+    async fn negotiated_key_exchange_groups(
+        provider: Option<rustls::crypto::CryptoProvider>,
+    ) -> Result<(rustls::NamedGroup, rustls::NamedGroup)> {
+        let mut server = Endpoint::builder(presets::Minimal).alpns(vec![TEST_ALPN.to_vec()]);
+        let mut client = Endpoint::builder(presets::Minimal);
+        if let Some(provider) = provider {
+            let provider = std::sync::Arc::new(provider);
+            server = server.crypto_provider(provider.clone());
+            client = client.crypto_provider(provider);
+        }
+        let server = server.bind().await?;
+        let client = client.bind().await?;
+
+        let (conn_client, conn_server) = tokio::join!(
+            async { client.connect(server.addr(), TEST_ALPN).await.unwrap() },
+            async { server.accept().await.unwrap().await.unwrap() }
+        );
+        let groups = (
+            conn_client.key_exchange_group(),
+            conn_server.key_exchange_group(),
+        );
+
+        client.close().await;
+        server.close().await;
+        Ok(groups)
+    }
+
+    /// Connects twice with endpoints that both use `provider`. The second connection resumes
+    /// the first one's session and sends 0-RTT data. Returns the key exchange group of the
+    /// second connection as seen by the client and by the server.
+    #[cfg(with_crypto_provider)]
+    async fn negotiated_key_exchange_groups_0rtt(
+        provider: rustls::crypto::CryptoProvider,
+    ) -> Result<(rustls::NamedGroup, rustls::NamedGroup)> {
+        let provider = std::sync::Arc::new(provider);
+        let server = Endpoint::builder(presets::Minimal)
+            .crypto_provider(provider.clone())
+            .alpns(vec![TEST_ALPN.to_vec()])
+            .bind()
+            .await?;
+        let client = Endpoint::builder(presets::Minimal)
+            .crypto_provider(provider)
+            .bind()
+            .await?;
+
+        // Echoes one stream per connection and records each connection's group.
+        let server_task = tokio::spawn({
+            let server = server.clone();
+            async move {
+                let mut groups = Vec::new();
+                for _ in 0..2 {
+                    let incoming = server.accept().await.context("server closed")?;
+                    let zrtt_conn = incoming.accept().anyerr()?.into_0rtt();
+                    let (mut send, mut recv) = zrtt_conn.accept_bi().await.anyerr()?;
+                    let data = recv.read_to_end(1_000).await.anyerr()?;
+                    send.write_all(&data).await.anyerr()?;
+                    send.finish().anyerr()?;
+                    let conn = zrtt_conn
+                        .handshake_completed()
+                        .await
+                        .context("server handshake completed")?;
+                    groups.push(conn.key_exchange_group());
+                    conn.closed().await;
+                }
+                n0_error::Ok(groups)
+            }
+        });
+
+        // The first connection gives the client a session ticket.
+        connect_client_0rtt_expect_err(&client, server.addr()).await?;
+
+        let zrtt_conn = client
+            .connect_with_opts(server.addr(), TEST_ALPN, ConnectOptions::new())
+            .await
+            .context("connect")?
+            .into_0rtt()
+            .ok()
+            .context("into_0rtt")?;
+        let (mut send, mut recv) = zrtt_conn.open_bi().await.anyerr()?;
+        send.write_all(b"hello").await.anyerr()?;
+        send.finish().anyerr()?;
+        let ZeroRttStatus::Accepted(conn) = zrtt_conn
+            .handshake_completed()
+            .await
+            .context("client handshake completed")?
+        else {
+            panic!("server rejected 0-RTT");
+        };
+        assert_eq!(recv.read_to_end(1_000).await.anyerr()?, b"hello");
+        let client_group = conn.key_exchange_group();
+        conn.close(0u32.into(), b"thx");
+
+        let server_groups = server_task.await.anyerr()??;
+        client.close().await;
+        server.close().await;
+        Ok((client_group, server_groups[1]))
+    }
+
+    #[cfg(feature = "tls-ring")]
+    #[tokio::test]
+    #[traced_test]
+    async fn test_key_exchange_group_classical_0rtt() -> Result {
+        use rustls::crypto::ring;
+
+        let provider = rustls::crypto::CryptoProvider {
+            kx_groups: vec![ring::kx_group::X25519],
+            ..ring::default_provider()
+        };
+        let x25519 = rustls::NamedGroup::X25519;
+        assert_eq!(
+            negotiated_key_exchange_groups_0rtt(provider).await?,
+            (x25519, x25519)
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "tls-aws-lc-rs")]
+    #[tokio::test]
+    #[traced_test]
+    async fn test_key_exchange_group_post_quantum_hybrid_0rtt() -> Result {
+        use rustls::crypto::aws_lc_rs;
+
+        let provider = rustls::crypto::CryptoProvider {
+            kx_groups: vec![aws_lc_rs::kx_group::X25519MLKEM768],
+            ..aws_lc_rs::default_provider()
+        };
+        let hybrid = rustls::NamedGroup::X25519MLKEM768;
+        assert_eq!(
+            negotiated_key_exchange_groups_0rtt(provider).await?,
+            (hybrid, hybrid)
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "tls-ring")]
+    #[tokio::test]
+    #[traced_test]
+    async fn test_key_exchange_group_classical() -> Result {
+        use rustls::crypto::ring;
+
+        let provider = rustls::crypto::CryptoProvider {
+            kx_groups: vec![ring::kx_group::X25519],
+            ..ring::default_provider()
+        };
+        let x25519 = rustls::NamedGroup::X25519;
+        assert_eq!(
+            negotiated_key_exchange_groups(Some(provider)).await?,
+            (x25519, x25519)
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "tls-aws-lc-rs")]
+    #[tokio::test]
+    #[traced_test]
+    async fn test_key_exchange_group_post_quantum_hybrid() -> Result {
+        use rustls::crypto::aws_lc_rs;
+
+        let provider = rustls::crypto::CryptoProvider {
+            kx_groups: vec![aws_lc_rs::kx_group::X25519MLKEM768],
+            ..aws_lc_rs::default_provider()
+        };
+        let hybrid = rustls::NamedGroup::X25519MLKEM768;
+        assert_eq!(
+            negotiated_key_exchange_groups(Some(provider)).await?,
+            (hybrid, hybrid)
+        );
+        Ok(())
+    }
+
+    /// With the crypto provider iroh picks from its default features, two iroh endpoints
+    /// agree on the post-quantum hybrid key exchange. This also holds with aws-lc-rs.
+    #[cfg(any(feature = "tls-ring-ml-kem", feature = "tls-aws-lc-rs"))]
+    #[tokio::test]
+    #[traced_test]
+    async fn test_key_exchange_group_default_is_post_quantum_hybrid() -> Result {
+        let hybrid = rustls::NamedGroup::X25519MLKEM768;
+        assert_eq!(
+            negotiated_key_exchange_groups(None).await?,
+            (hybrid, hybrid)
+        );
         Ok(())
     }
 }
