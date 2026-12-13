@@ -1911,4 +1911,83 @@ mod tests {
         );
         Ok(())
     }
+
+    /// Opens a WebSocket on `/relay` and returns before the relay handshake.
+    async fn raw_upgrade(server: &Server) -> Result<tokio::net::TcpStream> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::TcpStream::connect(server.http_addr().unwrap()).await?;
+        stream
+            .write_all(
+                b"GET /relay HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\n\
+                  Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+                  Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                  Sec-WebSocket-Protocol: iroh-relay-v2\r\n\r\n",
+            )
+            .await?;
+        // The response, and the challenge of the relay.
+        let mut head = [0u8; 1024];
+        let read = stream.read(&mut head).await?;
+        assert!(head[..read].starts_with(b"HTTP/1.1 101"));
+        Ok(stream)
+    }
+
+    /// Waits until the relay closes `stream`.
+    async fn closed_by_relay(stream: &mut tokio::net::TcpStream) -> bool {
+        use tokio::io::AsyncReadExt;
+        let mut sink = [0u8; 1024];
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while stream.read(&mut sink).await.is_ok_and(|read| read > 0) {}
+        })
+        .await
+        .is_ok()
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn frame_above_max_packet_size_closes_the_connection_at_its_header() -> Result<()> {
+        use tokio::io::AsyncWriteExt;
+        let server = spawn_local_relay().await?;
+        let mut stream = raw_upgrade(&server).await?;
+        // The header of a masked binary frame of MAX_PACKET_SIZE + 1 bytes, without its body.
+        let mut header = vec![0x82, 0x80 | 127];
+        header.extend((crate::protos::relay::MAX_PACKET_SIZE as u64 + 1).to_be_bytes());
+        header.extend([0u8; 4]);
+        stream.write_all(&header).await?;
+        assert!(closed_by_relay(&mut stream).await);
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn largest_datagram_and_batch_pass() -> Result<()> {
+        let server = spawn_local_relay().await?;
+        let url: RelayUrl = format!("http://{}", server.http_addr().unwrap()).parse()?;
+        let tls = CaTlsConfig::default()
+            .client_config(default_provider())
+            .unwrap();
+        let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(0u64);
+        let mut connect = async || {
+            let key = SecretKey::from_bytes(&rng.random());
+            let public = key.public();
+            let client = ClientBuilder::new(url.clone(), key, dns_resolver())
+                .tls_client_config(tls.clone())
+                .connect()
+                .await?;
+            Result::<_, n0_error::AnyError>::Ok((client, public))
+        };
+        let (mut a, _) = connect().await?;
+        let (mut b, b_key) = connect().await?;
+        // Frame type (1), endpoint id (32), ECN (1), and the segment size (2) of a batch.
+        let max = crate::protos::relay::MAX_PACKET_SIZE - 34;
+        for (len, segment_size) in [(max, None), (max - 2, std::num::NonZeroU16::new(1452))] {
+            let mut datagrams = Datagrams::from(vec![7u8; len]);
+            datagrams.segment_size = segment_size;
+            let got = try_send_recv(&mut a, &mut b, b_key, datagrams).await?;
+            let RelayToClientMsg::Datagrams { datagrams, .. } = got else {
+                panic!("unexpected message {got:?}");
+            };
+            assert_eq!(datagrams.contents.len(), len);
+        }
+        Ok(())
+    }
 }
