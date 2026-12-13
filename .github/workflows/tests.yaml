@@ -156,3 +156,31 @@ jobs:
             echo cargo test --locked -p $i --doc $FEATURES
             cargo test --locked -p $i --doc $FEATURES
           done
+
+  minimal-crates:
+    timeout-minutes: 60
+    name: "Minimal crates"
+    runs-on: ${{ matrix.runs_on }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runs_on: [ubuntu-latest, macos-latest]
+    env:
+      # Minimal versions cannot stay warning-free without needlessly tight deps (n0-computer/iroh#4500).
+      RUSTFLAGS: ""
+      RUSTDOCFLAGS: ""
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.git-ref }}
+
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: nightly
+
+      - name: cargo check
+        run: |
+          rm -f Cargo.lock
+          cargo +nightly check -Z minimal-versions --workspace --all-features --lib --bins
