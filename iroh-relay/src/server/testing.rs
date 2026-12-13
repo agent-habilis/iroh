@@ -68,6 +68,7 @@ pub fn relay_config() -> RelayConfig {
         min_protocol_version: crate::http::ProtocolVersion::OLDEST,
         relay_urls: None,
         http_listener: None,
+        root_page: None,
     }
 }
 
