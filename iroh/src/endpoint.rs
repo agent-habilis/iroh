@@ -4772,7 +4772,7 @@ mod tests {
     struct NoqWarnings(Arc<std::sync::Mutex<Vec<String>>>);
 
     impl NoqWarnings {
-        /// Counts the warnings of noq-proto on this thread until the guard is dropped.
+        /// Counts the path faults of noq-proto on this thread until the guard is dropped.
         fn install(&self) -> tracing::subscriber::DefaultGuard {
             use tracing_subscriber::layer::SubscriberExt;
             tracing::subscriber::set_default(tracing_subscriber::registry().with(self.clone()))
@@ -4794,14 +4794,20 @@ mod tests {
             _ctx: tracing_subscriber::layer::Context<'_, S>,
         ) {
             let meta = event.metadata();
-            if *meta.level() == tracing::Level::WARN && meta.target().starts_with("noq_proto") {
+            if meta.target().starts_with("noq_proto") {
                 let mut text = String::new();
                 event.record(
                     &mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
                         text.push_str(&format!("{}={value:?} ", field.name()));
                     },
                 );
-                self.0.lock().expect("lock").push(text);
+                // noq logs an idle timer on the last open path at debug, and it is the fault
+                // that the path idle timeout of iroh must not cause.
+                if *meta.level() == tracing::Level::WARN
+                    || text.contains("idle timer fired on the last open path")
+                {
+                    self.0.lock().expect("lock").push(text);
+                }
             }
         }
     }

@@ -1303,6 +1303,7 @@ mod tests {
     // The same misconfiguration with the default, post-quantum client. Only a ClientHello of more
     // than one datagram reaches the read of the ALPN with this error, so the line also proves
     // that the post-quantum path ran.
+    #[cfg(any(feature = "tls-ring-ml-kem", feature = "tls-aws-lc-rs"))]
     #[tokio::test]
     #[traced_test]
     async fn a_post_quantum_dialer_with_an_unknown_alpn_makes_the_router_warn() -> Result {
@@ -1548,6 +1549,7 @@ mod tests {
     // passes one. The router waits for the rest in the read of the ALPN, and the idle timeout
     // ends the handshake there. A client with a one-datagram ClientHello does not stop at that
     // point, so the line also proves that the post-quantum path ran.
+    #[cfg(any(feature = "tls-ring-ml-kem", feature = "tls-aws-lc-rs"))]
     #[tokio::test]
     #[traced_test]
     async fn a_post_quantum_dialer_that_goes_silent_does_not_make_the_router_warn() -> Result {
@@ -1596,10 +1598,9 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    #[traced_test]
-    async fn a_handshake_that_the_close_of_the_endpoint_ends_does_not_make_the_router_warn()
-    -> Result {
+    /// Closes the endpoint of a router while the handshake of `client` is open: the proxy passes
+    /// only the first datagram of the client.
+    async fn close_the_router_in_the_handshake_of(client: Endpoint) -> Result {
         #[derive(Debug)]
         struct SlowToShutDown;
 
@@ -1618,7 +1619,6 @@ mod tests {
             .accept(ECHO_ALPN, SlowToShutDown)
             .spawn();
         let (proxy_addr, proxy) = proxy_to_first_packet_only(ipv4_addr(&server)).await?;
-        let client = Endpoint::bind(presets::Minimal).await?;
         let addr = iroh_base::EndpointAddr::new(server.id())
             .with_addrs([iroh_base::TransportAddr::Ip(proxy_addr)]);
 
@@ -1631,14 +1631,61 @@ mod tests {
         server.close().await;
         n0_future::time::sleep(Duration::from_millis(200)).await;
 
-        assert_no_warning!(
-            "Accepting incoming connection ended with error",
-            "a handshake that the close of the endpoint ended"
-        );
         dialing.abort();
         proxy.iter().for_each(|task| task.abort());
         client.close().await;
         router.shutdown().await.anyerr()?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn a_handshake_that_the_close_of_the_endpoint_ends_does_not_make_the_router_warn()
+    -> Result {
+        close_the_router_in_the_handshake_of(classic_client().await?).await?;
+
+        assert_no_warning!(
+            "Accepting incoming connection ended with error",
+            "a handshake that the close of the endpoint ended"
+        );
+        // Without this line the test would pass when the handshake stops at another step.
+        logs_assert(|lines: &[&str]| {
+            let ended = lines.iter().any(|line| {
+                line.contains(" DEBUG ")
+                    && line.contains("Accepting incoming connection ended with error")
+            });
+            if ended {
+                Ok(())
+            } else {
+                Err("the router did not log the end of the handshake at debug".to_string())
+            }
+        });
+        Ok(())
+    }
+
+    // A post-quantum ClientHello is half there, so the close ends the read of the ALPN.
+    #[cfg(any(feature = "tls-ring-ml-kem", feature = "tls-aws-lc-rs"))]
+    #[tokio::test]
+    #[traced_test]
+    async fn a_post_quantum_handshake_that_the_close_ends_does_not_make_the_router_warn() -> Result
+    {
+        close_the_router_in_the_handshake_of(Endpoint::bind(presets::Minimal).await?).await?;
+
+        assert_no_warning!(
+            "Ignoring connection: invalid handshake",
+            "a handshake that the close of the endpoint ended"
+        );
+        // Without this line the test would pass when the handshake stops at another step.
+        logs_assert(|lines: &[&str]| {
+            let ended = lines.iter().any(|line| {
+                line.contains(" DEBUG ") && line.contains("Ignoring connection: invalid handshake")
+            });
+            if ended {
+                Ok(())
+            } else {
+                Err("the router did not log the end of the handshake at debug".to_string())
+            }
+        });
         Ok(())
     }
 

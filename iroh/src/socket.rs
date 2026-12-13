@@ -2862,18 +2862,28 @@ mod tests {
             .unwrap()
             .unwrap();
 
-        let mut transport_config = noq::TransportConfig::default();
-        transport_config.max_idle_timeout(Some(Duration::from_secs(120).try_into().unwrap()));
-        let _connect = AbortOnDropHandle::new(tokio::spawn(socket_connect_with_transport_config(
-            sock_1.noq_endpoint().clone(),
-            secret_key_1,
-            addr_2,
-            endpoint_id_2,
-            Arc::new(transport_config),
-        )));
+        // 1 datagram, as a retransmitted Initial, at 50 s of the 60 s idle timeout of the actor.
+        // Not a dial of noq: it sends its probes in pairs, and the second one waits in the inbox
+        // of the actor and keeps the actor alive by itself.
+        time::sleep(Duration::from_secs(50)).await;
+        let (sender, _relay_queue) =
+            super::transports::TransportsSender::with_bounded_relay(1, std::iter::empty());
+        sock_1
+            .try_send_remote_state_msg(
+                endpoint_id_2,
+                super::RemoteStateMessage::SendDatagram(
+                    Box::new(sender),
+                    super::transports::OwnedTransmit {
+                        ecn: None,
+                        contents: bytes::Bytes::from_static(b"initial"),
+                        segment_size: None,
+                    },
+                ),
+            )
+            .expect("the actor takes the datagram");
 
-        // Past the actor's 60 s idle timeout, with the handshake still retransmitting.
-        time::sleep(Duration::from_secs(70)).await;
+        // 30 s after the datagram, and 80 s after the address was added.
+        time::sleep(Duration::from_secs(30)).await;
 
         assert_eq!(
             sock_1.mapped_addrs.endpoint_addrs.lookup(&addr_2),
