@@ -47,8 +47,11 @@ postcard = { version = "1.1", default-features = false, features = [
     "use-std",
     "experimental-derive",
 ] }
-noq = { version = "1.7.0", default-features = false, features = ["rustls"] }
-noq-proto = { version = "1.7.0", default-features = false }
+# The agent-habilis/noq fork: upstream 1.7.0 and our close timer patches. Every `noq` and
+# `noq-proto` line of the workspace has this rev, so the graph holds 1 copy. `noq-udp` comes from
+# crates.io, in the fork too.
+noq = { version = "1.7.0", git = "https://github.com/agent-habilis/noq", rev = "f69ee8db0409df5c64c695de288f69356733bb8c", default-features = false, features = ["rustls"] }
+noq-proto = { version = "1.7.0", git = "https://github.com/agent-habilis/noq", rev = "f69ee8db0409df5c64c695de288f69356733bb8c", default-features = false }
 rand = "0.10"
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
 rustls = { version = "0.23.46", default-features = false }

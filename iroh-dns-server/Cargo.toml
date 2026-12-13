@@ -38,7 +38,10 @@ iroh-dns = { version = "1.7.0", path = "../iroh-dns" }
 lru = "0.19.0"
 n0-mainline = "0.8"
 n0-future = "0.3"
-noq-proto = { version = "1.7.0", default-features = false, optional = true }
+# The agent-habilis/noq fork: upstream 1.7.0 and our close timer patches. Every `noq` and
+# `noq-proto` line of the workspace has this rev, so the graph holds 1 copy. `noq-udp` comes from
+# crates.io, in the fork too.
+noq-proto = { version = "1.7.0", git = "https://github.com/agent-habilis/noq", rev = "f69ee8db0409df5c64c695de288f69356733bb8c", default-features = false, optional = true }
 rcgen = "0.14"
 redb = "4.1.0"
 regex = "1.10.3"
