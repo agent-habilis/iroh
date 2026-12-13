@@ -621,6 +621,9 @@ pub(super) async fn handle_accept_error(err: std::io::Error) {
     }
 }
 
+/// The most bytes of request headers that the relay buffers for 1 connection.
+pub(super) const MAX_HEADER_BUFFER: usize = 16 * 1024;
+
 /// The hyper Service that serves the actual relay endpoints.
 ///
 /// This service can be used standalone or embedded into an existing HTTP server.
@@ -1445,6 +1448,8 @@ impl RelayServiceWithNotify {
     /// Wrapper for the actual http connection (with upgrades)
     async fn serve_connection(self, io: MaybeTlsStream) -> Result<(), ServeConnectionError> {
         hyper::server::conn::http1::Builder::new()
+            // The request headers of a relay client are small: the default is 400 KiB.
+            .max_buf_size(MAX_HEADER_BUFFER)
             .serve_connection(hyper_util::rt::TokioIo::new(io), self)
             .with_upgrades()
             .await
@@ -2396,6 +2401,35 @@ mod tests {
                 Err("a canceled upgrade was not logged as a debug line".to_string())
             }
         });
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn request_headers_above_the_buffer_are_refused() -> Result<()> {
+        let server = crate::server::Server::spawn(crate::server::ServerConfig {
+            relay: Some(crate::server::RelayConfig::new((
+                std::net::Ipv4Addr::LOCALHOST,
+                0,
+            ))),
+            quic: None,
+            metrics_addr: None,
+        })
+        .await?;
+        let mut stream = tokio::net::TcpStream::connect(server.http_addr().unwrap()).await?;
+        let request = format!(
+            "GET /healthz HTTP/1.1\r\nHost: localhost\r\nX-Fill: {}\r\n\r\n",
+            "a".repeat(32 * 1024)
+        );
+        // The relay can close the connection before the last byte is written.
+        stream.write_all(request.as_bytes()).await.ok();
+        let mut head = [0u8; 64];
+        let read = tokio::time::timeout(std::time::Duration::from_secs(5), stream.read(&mut head))
+            .await
+            .std_context("no answer")?
+            .unwrap_or(0);
+        // A 431 answer, or a close.
+        assert!(read == 0 || head[..read].starts_with(b"HTTP/1.1 431"));
         Ok(())
     }
 }

@@ -1251,6 +1251,7 @@ async fn run_captive_portal_service(http_listener: TcpListener) {
                         let stream = crate::server::streams::MaybeTlsStream::Plain(stream);
                         let stream = hyper_util::rt::TokioIo::new(stream);
                         let connection = hyper::server::conn::http1::Builder::new()
+                            .max_buf_size(http_server::MAX_HEADER_BUFFER)
                             .keep_alive(false)
                             .serve_connection(stream, handler);
                         tasks.spawn(async move {
@@ -1486,6 +1487,36 @@ mod tests {
         assert_eq!(header.to_str().unwrap(), format!("response {challenge}"));
         let body = response.text().await.unwrap();
         assert!(body.is_empty());
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn captive_portal_request_headers_above_the_buffer_are_refused() -> Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // With TLS, the plain HTTP address serves only the captive portal.
+        let mut relay = super::RelayConfig::new((Ipv4Addr::LOCALHOST, 0));
+        relay.tls = Some(super::testing::tls_config());
+        let server = Server::spawn(ServerConfig {
+            relay: Some(relay),
+            quic: None,
+            metrics_addr: None,
+        })
+        .await?;
+        let mut stream = tokio::net::TcpStream::connect(server.http_addr().unwrap()).await?;
+        let request = format!(
+            "GET /generate_204 HTTP/1.1\r\nHost: localhost\r\nX-Fill: {}\r\n\r\n",
+            "a".repeat(32 * 1024)
+        );
+        // The relay can close the connection before the last byte is written.
+        stream.write_all(request.as_bytes()).await.ok();
+        let mut head = [0u8; 64];
+        let read = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut head))
+            .await
+            .std_context("no answer")?
+            .unwrap_or(0);
+        // A 431 answer, or a close.
+        assert!(read == 0 || head[..read].starts_with(b"HTTP/1.1 431"));
+        Ok(())
     }
 
     #[tokio::test]
