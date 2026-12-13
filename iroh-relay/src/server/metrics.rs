@@ -83,6 +83,8 @@ pub struct Metrics {
      */
     /// Number of times this server has accepted a connection.
     pub accepts: Counter,
+    /// Connections closed at once because too many were pending.
+    pub conns_closed_pending_limit: Counter,
     /// Number of times a client connection was disconnected.
     ///
     /// Incremented once per connection, paired with [`Self::accepts`].
@@ -113,6 +115,9 @@ pub struct Metrics {
     // TODO: only important stat that we cannot track right now
     // pub average_queue_duration:
     //
+    /// Retry packets sent. 1 connection can cause more than 1.
+    pub qad_retries: Counter,
+
     /// Number of incoming QAD connections.
     ///
     /// After completion, each is counted in either `qad_incoming_error` or `qad_connections`.

@@ -98,6 +98,7 @@ pub(crate) mod server {
             bind_addr: SocketAddr,
             mut server_config: rustls::ServerConfig,
             metrics: Arc<Metrics>,
+            max_connections: usize,
         ) -> Result<Self, QuicSpawnError> {
             server_config.alpn_protocols = vec![crate::quic::ALPN_QUIC_ADDR_DISC.to_vec()];
             let server_config = QuicServerConfig::try_from(server_config)?;
@@ -144,6 +145,22 @@ pub(crate) mod server {
                             res = endpoint.accept() => match res {
                                 Some(incoming) => {
                                      let remote_addr = incoming.remote_address();
+                                     if set.len() >= max_connections {
+                                         incoming.refuse();
+                                         continue;
+                                     }
+                                     // With many connections, a new client proves its address
+                                     // first: a false source address then takes no place.
+                                     if set.len() >= max_connections / 4
+                                         && !incoming.remote_address_validated()
+                                         && incoming.may_retry()
+                                     {
+                                         metrics.qad_retries.inc();
+                                         if let Err(err) = incoming.retry() {
+                                             debug!("cannot ask for address validation: {err:#}");
+                                         }
+                                         continue;
+                                     }
                                      set.spawn(
                                          handle_connection(incoming, metrics.clone()).instrument(info_span!("qad-conn", %remote_addr))
                                      );                                }
@@ -393,7 +410,7 @@ mod tests {
         // create a server config with self signed certificates
         let (_, server_config) = super::super::server::testing::self_signed_tls_certs_and_config();
         let bind_addr = SocketAddr::new(host.into(), 0);
-        let quic_server = QuicServer::spawn(bind_addr, server_config, Default::default())?;
+        let quic_server = QuicServer::spawn(bind_addr, server_config, Default::default(), 8)?;
 
         // create a client-side endpoint
         let client_endpoint =
@@ -427,7 +444,7 @@ mod tests {
         let host: Ipv4Addr = "127.0.0.1".parse().unwrap();
         let (_, server_config) = super::super::server::testing::self_signed_tls_certs_and_config();
         let bind_addr = SocketAddr::new(host.into(), 0);
-        let quic_server = QuicServer::spawn(bind_addr, server_config, Default::default())?;
+        let quic_server = QuicServer::spawn(bind_addr, server_config, Default::default(), 8)?;
 
         let client_endpoint =
             noq::Endpoint::client(SocketAddr::new(host.into(), 0)).std_context("client")?;
@@ -440,6 +457,78 @@ mod tests {
         assert_eq!(conn.max_datagram_size(), None);
 
         conn.close(QUIC_ADDR_DISC_CLOSE_CODE, QUIC_ADDR_DISC_CLOSE_REASON);
+        client_endpoint.wait_idle().await;
+        quic_server.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    #[cfg(feature = "test-utils")]
+    async fn many_quic_connections_ask_for_address_validation() -> Result {
+        use super::server::QuicServer;
+
+        let host: Ipv4Addr = "127.0.0.1".parse().unwrap();
+        let (_, server_config) = super::super::server::testing::self_signed_tls_certs_and_config();
+        let metrics = Arc::new(crate::server::Metrics::default());
+        let bind_addr = SocketAddr::new(host.into(), 0);
+        let quic_server = QuicServer::spawn(bind_addr, server_config, metrics.clone(), 8)?;
+
+        let client_endpoint =
+            noq::Endpoint::client(SocketAddr::new(host.into(), 0)).std_context("client")?;
+        let server_name = host.to_string();
+        let mut connections = Vec::new();
+        for asked in [false, false, true] {
+            // A new config has no token from an earlier connection.
+            let client_config = crate::tls::make_dangerous_client_config();
+            let quic_client = QuicClient::new(client_endpoint.clone(), client_config);
+            let connection = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                quic_client.create_conn(quic_server.bind_addr(), &server_name),
+            )
+            .await
+            .std_context("no answer")??;
+            connections.push(connection);
+            // A client with a large ClientHello gets 1 Retry for each of its datagrams.
+            assert_eq!(metrics.qad_retries.get() > 0, asked);
+        }
+
+        for connection in connections {
+            connection.close(QUIC_ADDR_DISC_CLOSE_CODE, QUIC_ADDR_DISC_CLOSE_REASON);
+        }
+        client_endpoint.wait_idle().await;
+        quic_server.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    #[cfg(feature = "test-utils")]
+    async fn quic_connections_are_limited() -> Result {
+        use super::server::QuicServer;
+
+        let host: Ipv4Addr = "127.0.0.1".parse().unwrap();
+        let (_, server_config) = super::super::server::testing::self_signed_tls_certs_and_config();
+        let bind_addr = SocketAddr::new(host.into(), 0);
+        let quic_server = QuicServer::spawn(bind_addr, server_config, Default::default(), 1)?;
+
+        let client_endpoint =
+            noq::Endpoint::client(SocketAddr::new(host.into(), 0)).std_context("client")?;
+        let client_config = crate::tls::make_dangerous_client_config();
+        let quic_client = QuicClient::new(client_endpoint.clone(), client_config);
+        let server_name = host.to_string();
+        let first = quic_client
+            .create_conn(quic_server.bind_addr(), &server_name)
+            .await?;
+        let second = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            quic_client.create_conn(quic_server.bind_addr(), &server_name),
+        )
+        .await
+        .std_context("no answer")?;
+        assert!(second.is_err());
+
+        first.close(QUIC_ADDR_DISC_CLOSE_CODE, QUIC_ADDR_DISC_CLOSE_REASON);
         client_endpoint.wait_idle().await;
         quic_server.shutdown().await;
         Ok(())

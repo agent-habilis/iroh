@@ -25,7 +25,7 @@ use n0_error::{e, ensure, stack_error};
 use n0_future::MaybeFuture;
 use tokio::{
     net::{TcpListener, TcpSocket, TcpStream},
-    sync::{Notify, watch},
+    sync::{Notify, OwnedSemaphorePermit, Semaphore, watch},
     time::Instant,
 };
 use tokio_rustls_acme::AcmeAcceptor;
@@ -359,6 +359,8 @@ pub(super) struct ServerBuilder {
     key_cache_capacity: usize,
     /// Listen queue length.
     listen_backlog: u32,
+    /// Bounds the connections that have not finished the handshake.
+    pending: Option<Arc<Semaphore>>,
     /// Access control for endpoints.
     access: Arc<dyn DynAccessControl>,
     metrics: Option<Arc<Metrics>>,
@@ -417,6 +419,7 @@ impl ServerBuilder {
             client_rx_ratelimit: None,
             key_cache_capacity: DEFAULT_KEY_CACHE_CAPACITY,
             listen_backlog: DEFAULT_LISTEN_BACKLOG,
+            pending: None,
             access: Arc::new(AllowAll),
             metrics: None,
             establish_timeout: ESTABLISH_TIMEOUT,
@@ -513,6 +516,11 @@ impl ServerBuilder {
         self
     }
 
+    pub(super) fn pending_connections(mut self, pending: Arc<Semaphore>) -> Self {
+        self.pending = Some(pending);
+        self
+    }
+
     /// Builds and spawns an HTTP(S) Relay Server.
     pub(super) fn spawn(self) -> Result<Server, SpawnError> {
         let cancel_token = CancellationToken::new();
@@ -535,6 +543,7 @@ impl ServerBuilder {
             .map_err(|err| e!(super::SpawnError::RelayConfig, err))?;
 
         let tls_config = self.tls_config;
+        let pending = self.pending;
 
         let listener = self.bind.listen(self.listen_backlog)?;
 
@@ -551,6 +560,8 @@ impl ServerBuilder {
                 let service = loop_service;
                 // create a join set to track all our connection tasks
                 let mut set = tokio::task::JoinSet::new();
+                let mut warned = false;
+                let places = pending.as_ref().map_or(0, |pending| pending.available_permits());
                 loop {
                     tokio::select! {
                         biased;
@@ -567,12 +578,30 @@ impl ServerBuilder {
                         res = listener.accept() => match res {
                             Ok((stream, peer_addr)) => {
                                 debug!("connection opened from {peer_addr}");
+                                let permit = match pending.clone().map(Semaphore::try_acquire_owned) {
+                                    Some(Err(_)) => {
+                                        if !warned {
+                                            warn!("too many pending connections: closing new ones");
+                                            warned = true;
+                                        }
+                                        service.0.metrics.conns_closed_pending_limit.inc();
+                                        continue;
+                                    }
+                                    Some(Ok(permit)) => {
+                                        // Warn again after half of the places were free.
+                                        if permit.semaphore().available_permits() >= places / 2 {
+                                            warned = false;
+                                        }
+                                        Some(Arc::new(permit))
+                                    }
+                                    None => None,
+                                };
                                 let tls_config = tls_config.clone();
                                 let service = service.clone();
                                 // spawn a task to handle the connection
                                 set.spawn(async move {
                                     service
-                                        .handle_connection(stream, tls_config, self.establish_timeout)
+                                        .handle_pending_connection(stream, tls_config, self.establish_timeout, permit)
                                         .await
                                 }.instrument(info_span!("conn", peer = %peer_addr)));
                             }
@@ -860,6 +889,9 @@ impl RelayServiceWithNotify {
             let this = self.clone();
             let deadline = Instant::now() + this.establish_timeout;
             let establish = async move {
+                // The block captures only the fields that it names. Without this
+                // line the permit is dropped before the relay handshake.
+                let permit = this.permit;
                 match hyper::upgrade::on(&mut req).await {
                     Ok(upgraded) => {
                         let (parts, _) = req.into_parts();
@@ -881,6 +913,7 @@ impl RelayServiceWithNotify {
                     Err(err) if err.is_canceled() => debug!("upgrade canceled: {err:#}"),
                     Err(err) => warn!("upgrade error: {err:#}"),
                 }
+                drop(permit);
             };
             async move {
                 // After the WebSocket upgrade, the HTTP timeout no longer covers this socket.
@@ -962,6 +995,8 @@ pub struct RelayServiceWithNotify {
     service: RelayService,
     on_establish: Arc<Notify>,
     establish_timeout: Duration,
+    /// Dropped with the last clone: the HTTP connection and the upgrade task.
+    permit: Option<Arc<OwnedSemaphorePermit>>,
 }
 
 impl RelayServiceWithNotify {
@@ -992,6 +1027,7 @@ impl RelayServiceWithNotify {
             service,
             on_establish,
             establish_timeout: timeout,
+            permit: None,
         }
     }
 }
@@ -1343,13 +1379,26 @@ impl RelayService {
         tls_config: Option<TlsConfig>,
         establish_timeout: Duration,
     ) {
+        self.handle_pending_connection(stream, tls_config, establish_timeout, None)
+            .await;
+    }
+
+    /// [`Self::handle_connection`] that holds `permit` until the relay handshake ends.
+    async fn handle_pending_connection(
+        self,
+        stream: TcpStream,
+        tls_config: Option<TlsConfig>,
+        establish_timeout: Duration,
+        permit: Option<Arc<OwnedSemaphorePermit>>,
+    ) {
         let metrics = self.0.metrics.clone();
         metrics.http_connections.inc();
         // We create a notification token to be triggered once the connection is fully established
         // and passed to the relay server.
         let on_establish = Arc::new(Notify::new());
-        let service =
+        let mut service =
             RelayServiceWithNotify::with_timeout(self, on_establish.clone(), establish_timeout);
+        service.permit = permit;
 
         // This is the main connection future, driving the connection to completion.
         let serve_fut = async move {
@@ -1450,6 +1499,9 @@ impl RelayServiceWithNotify {
         hyper::server::conn::http1::Builder::new()
             // The request headers of a relay client are small: the default is 400 KiB.
             .max_buf_size(MAX_HEADER_BUFFER)
+            // A connection that stays open holds its place among the pending
+            // ones. An upgrade to WebSocket is not affected.
+            .keep_alive(false)
             .serve_connection(hyper_util::rt::TokioIo::new(io), self)
             .with_upgrades()
             .await
@@ -2218,6 +2270,109 @@ mod tests {
             .await;
         assert!(res.is_err());
         assert!(new_client_b.next().await.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn a_pending_connection_holds_its_place_until_the_handshake_ends() -> Result {
+        let pending = Arc::new(tokio::sync::Semaphore::new(2));
+        let metrics = Arc::new(Metrics::default());
+        let server = ServerBuilder::new(Bind::Addr("127.0.0.1:0".parse().unwrap()))
+            .metrics(metrics.clone())
+            .pending_connections(pending.clone())
+            .establish_timeout(Duration::from_secs(3))
+            .spawn()?;
+        let addr = server.addr();
+        let until = async |what: &str, done: &dyn Fn() -> bool| {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while !done() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .std_context(what.to_string())
+        };
+
+        // A finished handshake frees the place, and the client stays.
+        let url: Url = format!("http://{addr}").parse().unwrap();
+        let (_, client) = create_test_client(SecretKey::from_bytes(&[1; 32]), url).await?;
+        until("a finished handshake did not free its place", &|| {
+            pending.available_permits() == 2
+        })
+        .await?;
+
+        // A connection that stays after the 101 answer holds its place.
+        let mut stream = TcpStream::connect(addr).await?;
+        stream
+            .write_all(
+                b"GET /relay HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\n\
+                  Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+                  Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                  Sec-WebSocket-Protocol: iroh-relay-v2\r\n\r\n",
+            )
+            .await?;
+        let mut head = [0u8; 1024];
+        let read = stream.read(&mut head).await?;
+        assert!(head[..read].starts_with(b"HTTP/1.1 101"));
+        // Both HTTP connections ended: only the upgrade task is left.
+        until("the HTTP connection did not end", &|| {
+            metrics.http_connections_closed.get() == 2
+        })
+        .await?;
+        assert_eq!(pending.available_permits(), 1);
+
+        // The deadline of the handshake frees it.
+        until("the deadline did not free the place", &|| {
+            pending.available_permits() == 2
+        })
+        .await?;
+
+        drop(client);
+        server.shutdown();
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn the_warning_of_the_pending_limit_comes_back() -> Result {
+        let pending = Arc::new(tokio::sync::Semaphore::new(2));
+        let server = ServerBuilder::new(Bind::Addr("127.0.0.1:0".parse().unwrap()))
+            .pending_connections(pending.clone())
+            .spawn()?;
+        let addr = server.addr();
+        let until = async |free: usize| {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while pending.available_permits() != free {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .std_context("the places did not change")
+        };
+        for _ in 0..2 {
+            let first = TcpStream::connect(addr).await?;
+            let second = TcpStream::connect(addr).await?;
+            until(0).await?;
+            let mut third = TcpStream::connect(addr).await?;
+            tokio::time::timeout(Duration::from_secs(5), third.read(&mut [0u8; 1]))
+                .await
+                .std_context("the connection above the limit stayed")?
+                .ok();
+            drop((first, second));
+            until(2).await?;
+        }
+        logs_assert(|lines: &[&str]| {
+            let warnings = lines
+                .iter()
+                .filter(|line| line.contains("too many pending connections: closing"))
+                .count();
+            match warnings {
+                2 => Ok(()),
+                other => Err(format!("{other} warnings, expected 2")),
+            }
+        });
+        server.shutdown();
         Ok(())
     }
 
