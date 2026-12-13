@@ -513,6 +513,12 @@ impl QuicConfig {
     }
 }
 
+/// The default of [`Limits::send_queue_bytes`].
+pub(crate) const DEFAULT_SEND_QUEUE_BYTES: usize = 128 * 1024 * 1024;
+
+/// The most datagram bytes that wait in the send queue of 1 client.
+pub(crate) const MAX_QUEUED_BYTES_PER_CLIENT: usize = 4 * 1024 * 1024;
+
 /// TLS configuration for Relay server.
 ///
 /// Normally the Relay server accepts connections on both HTTPS and HTTP.
@@ -594,6 +600,12 @@ pub struct Limits {
     ///
     /// Not currently implemented, setting this has no effect.
     pub accept_conn_limit: Option<f64>,
+    /// The most datagram bytes that wait in the send queues of all clients.
+    /// Above it, a new datagram is dropped, except for a client with an empty
+    /// queue. 1 client gets at most 4 MiB. `None` means 128 MiB.
+    ///
+    /// So the queues hold at most this many bytes plus 64 KiB for each client.
+    pub send_queue_bytes: Option<usize>,
     /// Burst limit for accepting new connections. Unlimited if not set.
     ///
     /// Not currently implemented, setting this has no effect.
@@ -870,6 +882,9 @@ impl Server {
                     .request_handler(Method::GET, probe_route(), Box::new(probe_handler))
                     .request_handler(Method::GET, "/robots.txt", Box::new(robots_handler))
                     .request_handler(Method::GET, "/healthz", Box::new(healthz_handler));
+                if let Some(bytes) = relay_config.limits.send_queue_bytes {
+                    builder = builder.send_queue_bytes(bytes);
+                }
                 if let Some(cfg) = relay_config.limits.client_rx {
                     builder = builder.client_rx_ratelimit(cfg);
                 }

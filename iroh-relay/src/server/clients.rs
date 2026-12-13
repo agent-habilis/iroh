@@ -1,7 +1,10 @@
 //! The "Server" side of the client. Uses the `ClientConnManager`.
 // Based on tailscale/derp/derp_server.go
 
-use std::{collections::HashSet, sync::Arc};
+use std::{
+    collections::HashSet,
+    sync::{Arc, atomic::AtomicUsize},
+};
 
 use dashmap::DashMap;
 use iroh_base::EndpointId;
@@ -10,7 +13,7 @@ use tokio::sync::mpsc::error::TrySendError;
 use tracing::{debug, trace};
 
 use super::{
-    ConnectionId, OnDisconnectGuard,
+    ConnectionId, DEFAULT_SEND_QUEUE_BYTES, OnDisconnectGuard,
     client::{Client, Config, ForwardPacketError},
 };
 use crate::{
@@ -34,6 +37,10 @@ struct Inner {
     clients: DashMap<EndpointId, ClientState>,
     /// Map of which client has sent where
     sent_to: DashMap<EndpointId, HashSet<EndpointId>>,
+    /// Datagram bytes in the send queues of all clients.
+    queued_total: Arc<AtomicUsize>,
+    /// The most bytes in `queued_total`. `None` means the default.
+    send_queue_bytes: Option<usize>,
 }
 
 #[derive(Debug)]
@@ -54,6 +61,21 @@ impl ClientState {
 }
 
 impl Clients {
+    pub(super) fn with_send_queue_bytes(bytes: usize) -> Self {
+        Self(Arc::new(Inner {
+            send_queue_bytes: Some(bytes),
+            ..Default::default()
+        }))
+    }
+
+    pub(super) fn queued_total(&self) -> Arc<AtomicUsize> {
+        self.0.queued_total.clone()
+    }
+
+    pub(super) fn send_queue_bytes(&self) -> usize {
+        self.0.send_queue_bytes.unwrap_or(DEFAULT_SEND_QUEUE_BYTES)
+    }
+
     /// Shuts down all connected clients.
     ///
     /// This method gracefully disconnects all active client connections managed by
@@ -550,6 +572,118 @@ mod tests {
         let frame = recv_frame(FrameType::EndpointGone, &mut b_rw).await?;
         assert_eq!(frame, RelayToClientMsg::EndpointGone(a_key));
 
+        clients.shutdown().await;
+        Ok(())
+    }
+
+    /// Sends datagrams of 32 KiB to a client that does not read, and counts
+    /// the accepted ones.
+    fn fill_queue(clients: &Clients, to: EndpointId, metrics: &Metrics) -> usize {
+        let from = SecretKey::from_bytes(&[9; 32]).public();
+        let data = vec![0u8; 32 * 1024];
+        (0..300)
+            .filter(|_| {
+                clients
+                    .send_packet(to, Datagrams::from(&data[..]), from, metrics)
+                    .is_ok()
+            })
+            .count()
+    }
+
+    fn idle_client(clients: &Clients, seed: u8, metrics: &Arc<Metrics>) -> (EndpointId, Conn) {
+        let key = SecretKey::from_bytes(&[seed; 32]).public();
+        let (mut builder, rw) = test_client_builder(key);
+        // Room for more packets than the byte limits hold.
+        builder.channel_capacity = 512;
+        builder.write_timeout = Duration::from_secs(60);
+        clients.register(builder, metrics.clone());
+        (key, rw)
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn send_queue_of_a_client_is_limited_in_bytes() -> Result {
+        let clients = Clients::default();
+        let metrics = Arc::new(Metrics::default());
+        let (key, mut rw) = idle_client(&clients, 1, &metrics);
+
+        // 4 MiB, plus the datagrams that are already on the way out.
+        let accepted = fill_queue(&clients, key, &metrics);
+        assert!((128..=130).contains(&accepted), "accepted {accepted}");
+
+        // The client reads again: the queue drains and takes new datagrams.
+        for _ in 0..accepted {
+            recv_frame(FrameType::RelayToClientDatagram, &mut rw).await?;
+        }
+        assert!(fill_queue(&clients, key, &metrics) >= 128);
+        clients.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn a_datagram_counts_until_it_is_written_or_dropped() -> Result {
+        const LEN: usize = 32 * 1024;
+        let clients = Clients::default();
+        let metrics = Arc::new(Metrics::default());
+        let (key, mut rw) = idle_client(&clients, 1, &metrics);
+        let from = SecretKey::from_bytes(&[9; 32]).public();
+        let queued = clients.queued_total();
+        let until = async |what: &str, done: &dyn Fn() -> bool| {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !done() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .std_context(what.to_string())
+        };
+
+        // The connection took the datagram, and its write waits for the reader.
+        clients.send_packet(key, Datagrams::from(&vec![0u8; LEN][..]), from, &metrics)?;
+        until("the connection did not take the datagram", &|| {
+            clients
+                .0
+                .clients
+                .get(&key)
+                .unwrap()
+                .active
+                .packets_waiting()
+                == 0
+        })
+        .await?;
+        assert_eq!(queued.load(std::sync::atomic::Ordering::Relaxed), LEN);
+        recv_frame(FrameType::RelayToClientDatagram, &mut rw).await?;
+        until("a written datagram still counts", &|| {
+            queued.load(std::sync::atomic::Ordering::Relaxed) == 0
+        })
+        .await?;
+
+        // A datagram that is dropped with its connection counts no more.
+        clients.send_packet(key, Datagrams::from(&vec![0u8; LEN][..]), from, &metrics)?;
+        clients.send_packet(key, Datagrams::from(&vec![0u8; LEN][..]), from, &metrics)?;
+        clients.shutdown().await;
+        until("a dropped datagram still counts", &|| {
+            queued.load(std::sync::atomic::Ordering::Relaxed) == 0
+        })
+        .await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn send_queues_of_all_clients_are_limited_in_bytes() -> Result {
+        let clients = Clients::with_send_queue_bytes(1024 * 1024);
+        let metrics = Arc::new(Metrics::default());
+        let (first, _first_rw) = idle_client(&clients, 1, &metrics);
+        let (second, _second_rw) = idle_client(&clients, 2, &metrics);
+
+        let accepted = fill_queue(&clients, first, &metrics);
+        assert!((32..=34).contains(&accepted), "accepted {accepted}");
+
+        // The total is full: a client with an empty queue still gets 1.
+        let accepted = fill_queue(&clients, second, &metrics);
+        assert!((1..=3).contains(&accepted), "accepted {accepted}");
         clients.shutdown().await;
         Ok(())
     }

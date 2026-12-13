@@ -350,6 +350,7 @@ pub(super) struct ServerBuilder {
     handlers: Handlers,
     /// Headers to use for HTTP responses.
     headers: HeaderMap,
+    clients: Clients,
     /// Rate-limiting configuration for an individual client connection.
     ///
     /// Rate-limiting is enforced on received traffic from individual clients.  This
@@ -424,6 +425,7 @@ impl ServerBuilder {
             metrics: None,
             establish_timeout: ESTABLISH_TIMEOUT,
             min_protocol_version: ProtocolVersion::OLDEST,
+            clients: Clients::default(),
             relay_urls: None,
         }
     }
@@ -447,6 +449,11 @@ impl ServerBuilder {
     /// Sets the metrics collector.
     pub(super) fn metrics(mut self, metrics: Arc<Metrics>) -> Self {
         self.metrics = Some(metrics);
+        self
+    }
+
+    pub(super) fn send_queue_bytes(mut self, bytes: usize) -> Self {
+        self.clients = Clients::with_send_queue_bytes(bytes);
         self
     }
 
@@ -529,6 +536,7 @@ impl ServerBuilder {
             .handlers(self.handlers)
             .headers(self.headers)
             .key_cache(KeyCache::new(self.key_cache_capacity))
+            .clients(self.clients)
             .access(self.access)
             .metrics(self.metrics.unwrap_or_default())
             .min_protocol_version(self.min_protocol_version);
@@ -662,6 +670,7 @@ pub struct RelayService(Arc<Inner>);
 /// Builder for [`RelayService`], created by [`RelayService::builder`].
 #[derive(Debug)]
 pub struct RelayServiceBuilder {
+    clients: Clients,
     handlers: Handlers,
     headers: HeaderMap,
     rate_limit: Option<ClientRateLimit>,
@@ -739,6 +748,11 @@ impl RelayServiceBuilder {
         self
     }
 
+    pub(super) fn clients(mut self, clients: Clients) -> Self {
+        self.clients = clients;
+        self
+    }
+
     /// Builds the [`RelayService`].
     ///
     /// Returns [`MissingRelayUrls`] if [`Self::min_protocol_version`] requires relay URLs
@@ -752,7 +766,7 @@ impl RelayServiceBuilder {
         Ok(RelayService(Arc::new(Inner {
             handlers: self.handlers,
             headers: self.headers,
-            clients: Clients::default(),
+            clients: self.clients,
             write_timeout: SERVER_WRITE_TIMEOUT,
             rate_limit: watch::Sender::new(self.rate_limit),
             key_cache: self.key_cache,
@@ -1292,6 +1306,7 @@ impl RelayService {
             access: Arc::new(AllowAll),
             metrics: Arc::new(Metrics::default()),
             min_protocol_version: ProtocolVersion::OLDEST,
+            clients: Clients::default(),
             relay_urls: None,
         }
     }

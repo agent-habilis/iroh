@@ -1,6 +1,13 @@
 //! The server-side representation of an ongoing client relaying connection.
 
-use std::{collections::HashSet, sync::Arc, time::Duration};
+use std::{
+    collections::HashSet,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
 use iroh_base::EndpointId;
 use n0_error::{e, stack_error};
@@ -17,6 +24,7 @@ use tokio::{
 use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 use tracing::{Instrument, debug, trace, warn};
 
+use crate::server::MAX_QUEUED_BYTES_PER_CLIENT;
 use crate::{
     PingTracker,
     defaults::timeouts::SERVER_WRITE_TIMEOUT,
@@ -36,6 +44,21 @@ use crate::{
     },
 };
 
+/// Bytes counted in the queue of 1 client and in the total, until dropped.
+#[derive(Debug)]
+struct Reservation {
+    client: Arc<AtomicUsize>,
+    total: Arc<AtomicUsize>,
+    len: usize,
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        self.client.fetch_sub(self.len, Ordering::Relaxed);
+        self.total.fetch_sub(self.len, Ordering::Relaxed);
+    }
+}
+
 /// A request to write a dataframe to a Client
 #[derive(Debug, Clone)]
 pub(super) struct Packet {
@@ -43,6 +66,8 @@ pub(super) struct Packet {
     src: EndpointId,
     /// The data packet bytes.
     data: Datagrams,
+    /// `None` only in tests that fill the queue by hand.
+    _reserved: Option<Arc<Reservation>>,
 }
 
 /// Configuration for a client connection.
@@ -107,6 +132,12 @@ pub(super) struct Client {
     handle: AbortOnDropHandle<()>,
     /// Channel to send packets intended for the client.
     packet_queue: mpsc::Sender<Packet>,
+    /// Datagram bytes in `packet_queue`.
+    queued: Arc<AtomicUsize>,
+    /// Datagram bytes in the queues of all clients.
+    queued_total: Arc<AtomicUsize>,
+    /// The most bytes in `queued_total`.
+    queued_limit: usize,
     /// Channel to send non-packet messages to the client.
     message_queue: mpsc::Sender<RelayToClientMsg>,
     /// Relay protocol version negotiated for this client.
@@ -168,6 +199,9 @@ impl Client {
             handle: AbortOnDropHandle::new(handle),
             done,
             packet_queue: packet_send_queue_s,
+            queued: Arc::default(),
+            queued_total: clients.queued_total(),
+            queued_limit: clients.send_queue_bytes(),
             message_queue: message_send_queue_s,
             protocol_version,
         }
@@ -200,7 +234,32 @@ impl Client {
         src: EndpointId,
         data: Datagrams,
     ) -> Result<(), TrySendError<Packet>> {
-        self.packet_queue.try_send(Packet { src, data })
+        let len = data.contents.len();
+        let before = self.queued.fetch_add(len, Ordering::Relaxed);
+        let total_before = self.queued_total.fetch_add(len, Ordering::Relaxed);
+        let packet = Packet {
+            src,
+            data,
+            _reserved: Some(Arc::new(Reservation {
+                client: self.queued.clone(),
+                total: self.queued_total.clone(),
+                len,
+            })),
+        };
+        // An empty queue takes 1 packet whatever the total, so that slow
+        // receivers cannot stop the traffic of the others.
+        let over =
+            before + len > MAX_QUEUED_BYTES_PER_CLIENT || total_before + len > self.queued_limit;
+        if before > 0 && over {
+            return Err(TrySendError::Full(packet));
+        }
+        self.packet_queue.try_send(packet)
+    }
+
+    /// Packets that the connection did not take from the queue.
+    #[cfg(test)]
+    pub(super) fn packets_waiting(&self) -> usize {
+        self.packet_queue.max_capacity() - self.packet_queue.capacity()
     }
 
     pub(super) fn try_send_peer_gone(
@@ -719,6 +778,7 @@ mod tests {
         let packet = Packet {
             src: endpoint_id,
             data: Datagrams::from(&data[..]),
+            _reserved: None,
         };
         send_queue_s
             .send(packet.clone())
