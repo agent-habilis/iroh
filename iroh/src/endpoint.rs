@@ -1914,7 +1914,6 @@ impl Endpoint {
             .path_idle_timeout()
     }
 
-
     /// Translates a possible IP-mapped [`SocketAddr`] into a transport address.
     pub(crate) fn to_transport_addr(
         &self,
