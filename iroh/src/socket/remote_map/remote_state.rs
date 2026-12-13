@@ -164,6 +164,8 @@ struct State {
     ///
     /// They failed to open because we did not have enough CIDs issued by the remote.
     pending_open_paths: VecDeque<transports::FourTuple>,
+    /// The idle timeout of each path that is not established yet, taken off it at its open.
+    unarmed_paths: std::collections::HashMap<(ConnId, PathId), Duration>,
 
     // Internal state - address lookup
     //
@@ -201,6 +203,7 @@ impl RemoteStateActor {
                 scheduled_holepunch: None,
                 scheduled_open_path: None,
                 pending_open_paths: VecDeque::new(),
+                unarmed_paths: Default::default(),
                 address_lookup_stream: None,
                 path_selector,
             },
@@ -365,7 +368,11 @@ impl RemoteStateActor {
                 self.handle_msg_add_connection(handle, tx);
             }
             RemoteStateMessage::ResolveRemote(addrs, tx) => {
-                self.state.handle_msg_resolve_remote(addrs, tx);
+                // Open the address on the connections that exist. A failed open uses a path
+                // id of each connection for good, so only a full connection retries it.
+                for addr in self.state.handle_msg_resolve_remote(addrs, tx) {
+                    self.open_path_on_all_conns(&addr);
+                }
             }
             RemoteStateMessage::RemoteInfo(tx) => {
                 let addrs = self.state.paths.to_remote_addrs();
@@ -481,6 +488,7 @@ impl RemoteStateActor {
             reason=?closed.reason,
         );
 
+        self.state.unarmed_paths.retain(|(id, _), _| *id != conn_id);
         if let Some(conn_state) = self.connections.remove(&conn_id) {
             self.state.metrics.num_conns_closed.inc();
             conn_state.path_state.close(closed);
@@ -598,6 +606,7 @@ impl RemoteStateActor {
                 self.select_path();
             }
             NoqPathEvent::Abandoned { id, reason, .. } => {
+                self.state.unarmed_paths.remove(&(conn_id, id));
                 // Remove abandoned path from the conn state.
                 let Some(network_path) = conn_state.remove_path(&id, &conn) else {
                     debug!(%id, "path not in path_id_map");
@@ -866,17 +875,24 @@ impl State {
         }
     }
 
-    /// Handles [`RemoteStateMessage::ResolveRemote`].
+    /// Handles [`RemoteStateMessage::ResolveRemote`]. Returns the addresses to open: each
+    /// custom and each relay address that the dial names.
     fn handle_msg_resolve_remote(
         &mut self,
         addrs: BTreeSet<TransportAddr>,
         tx: oneshot::Sender<Result<(), AddressLookupFailed>>,
-    ) {
-        let addrs = to_transports_addr(self.endpoint_id, addrs);
-        self.paths.insert_multiple(addrs, Source::App);
+    ) -> Vec<transports::FourTuple> {
+        let addrs: Vec<_> = to_transports_addr(self.endpoint_id, addrs).collect();
+        let to_open = addrs
+            .iter()
+            .filter(|addr| !matches!(addr, transports::Addr::Ip(_)))
+            .map(|addr| transports::FourTuple::from_remote(addr.clone()))
+            .collect();
+        self.paths.insert_multiple(addrs.into_iter(), Source::App);
         self.paths.resolve_remote(tx);
         // Start Address Lookup if we have no selected path.
         self.trigger_address_lookup();
+        to_open
     }
 
     /// Triggers Address Lookup for the remote endpoint, if needed.
@@ -1011,6 +1027,11 @@ impl State {
             %network_path,
         );
         conn_state.add_open_path(network_path.clone(), path.id(), &self.metrics);
+        if let Some(configured) = self.unarmed_paths.remove(&(conn_id, path.id()))
+            && let Err(e) = path.set_max_idle_timeout(Some(configured))
+        {
+            debug!(?e, "failed to restore path idle timeout");
+        }
         if network_path.is_relay()
             && let Err(e) = path.set_max_idle_timeout(Some(RELAY_PATH_MAX_IDLE_TIMEOUT))
         {
@@ -1072,6 +1093,13 @@ impl State {
         match fut.path_id() {
             Some(path_id) => {
                 trace!(%conn_id, %path_id, ?path_status, "opening new path");
+                // An open that times out uses its path id for good. Without the timer it stays
+                // pending, and the next open of the address finds it.
+                if let Some(path) = conn.path(path_id)
+                    && let Ok(Some(configured)) = path.set_max_idle_timeout(None)
+                {
+                    self.unarmed_paths.insert((conn_id, path_id), configured);
+                }
             }
             None => {
                 let ret = now_or_never(fut);
