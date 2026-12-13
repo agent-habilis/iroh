@@ -41,12 +41,9 @@ netwatch = "0.20.3"
 papaya = { version = "0.2.3", default-features = false }
 pin-project = "1"
 portable-atomic = "1"
-# The agent-habilis/noq fork: upstream 1.7.0 and our close timer patches. Every `noq` and
-# `noq-proto` line of the workspace has this rev, so the graph holds 1 copy. `noq-udp` comes from
-# crates.io, in the fork too.
-noq = { version = "1.7.0", git = "https://github.com/agent-habilis/noq", rev = "f69ee8db0409df5c64c695de288f69356733bb8c", default-features = false, features = ["rustls"] }
-noq-proto = { version = "1.7.0", git = "https://github.com/agent-habilis/noq", rev = "f69ee8db0409df5c64c695de288f69356733bb8c", default-features = false }
-noq-udp = { version = "=1.7.0", default-features = false }
+noq = { version = "1.7.0", default-features = false, features = ["rustls"] }
+noq-proto = { version = "1.7.0", default-features = false }
+noq-udp = { version = "1.7.0", default-features = false }
 rand = "0.10"
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "stream"] }
 rustc-hash = "2"
@@ -78,7 +75,7 @@ axum = { version = "0.8", optional = true }
 # non-wasm-in-browser dependencies
 [target.'cfg(not(all(target_family = "wasm", target_os = "unknown")))'.dependencies]
 portmapper = { version = "0.20.2", optional = true, default-features = false }
-noq = { version = "1.7.0", git = "https://github.com/agent-habilis/noq", rev = "f69ee8db0409df5c64c695de288f69356733bb8c", default-features = false, features = ["runtime-tokio", "rustls"] }
+noq = { version = "1.7.0", default-features = false, features = ["runtime-tokio", "rustls"] }
 tokio = { version = "1", features = [
     "io-util",
     "macros",
@@ -100,7 +97,7 @@ getrandom = { version = "0.4", features = ["wasm_js"] }
 [dev-dependencies]
 console_error_panic_hook = "0.1"
 n0-error = { version = "1.0.0", features = ["anyhow"] }
-postcard = { version = "1.1.1", default-features = false, features = ["use-std"] }
+postcard = { version = "1.1.1", features = ["use-std"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 rand_chacha = "0.10"
 chrono = "0.4.43"
@@ -168,9 +165,6 @@ tls-ring-ml-kem = ["tls-ring", "noq/ring-ml-kem", "iroh-relay/tls-ring-ml-kem"]
 tls-aws-lc-rs = ["noq/aws-lc-rs", "iroh-relay/tls-aws-lc-rs", "iroh-dns/tls-aws-lc-rs", "rustls/prefer-post-quantum"]
 # Unstable: Custom transport API (may change without notice)
 unstable-custom-transports = []
-# Public `PathSelectionContext::for_test` and `PathSelectionData::for_test`, so that a crate that
-# implements a `PathSelector` can unit-test it on synthetic paths.
-selector-test-utils = ["unstable-custom-transports"]
 # Unstable: API to access an endpoint's NetReport (may change without notice)
 unstable-net-report = []
 
@@ -215,11 +209,6 @@ required-features = []
 [[example]]
 name = "connect"
 required-features = []
-
-[[test]]
-name = "selector_test_utils"
-path = "tests/selector_test_utils.rs"
-required-features = ["selector-test-utils"]
 
 [[example]]
 name = "custom-transport"

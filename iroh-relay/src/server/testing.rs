@@ -65,7 +65,6 @@ pub fn relay_config() -> RelayConfig {
         key_cache_capacity: Some(1024),
         listen_backlog: None,
         access: Arc::new(AllowAll),
-        root_page: None,
         min_protocol_version: crate::http::ProtocolVersion::OLDEST,
         relay_urls: None,
         http_listener: None,

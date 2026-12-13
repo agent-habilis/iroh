@@ -875,7 +875,6 @@ impl RelayServiceWithNotify {
                             debug!("upgraded connection completed");
                         };
                     }
-                    Err(err) if err.is_canceled() => debug!("upgrade canceled: {err:#}"),
                     Err(err) => warn!("upgrade error: {err:#}"),
                 }
             };
@@ -1370,6 +1369,8 @@ impl RelayService {
             .map_err(|_elapsed| e!(ServeConnectionError::EstablishTimeout))
             .flatten();
 
+        metrics.http_connections_closed.inc();
+
         if let Err(error) = res {
             match error {
                 ServeConnectionError::ManualAccept { source, .. }
@@ -1380,8 +1381,7 @@ impl RelayService {
                 }
                 // From hyper: <https://github.com/hyperium/hyper/commit/271bba16672ff54a44e043c5cc1ae6b9345bb172>
                 // `hyper::Error::IncompleteMessage` is hyper's equivalent of UnexpectedEof
-                ServeConnectionError::ServeConnection { source, .. }
-                | ServeConnectionError::Https { source, .. }
+                ServeConnectionError::Https { source, .. }
                 | ServeConnectionError::Http { source, .. }
                     if source.is_incomplete_message() =>
                 {
@@ -1393,9 +1393,6 @@ impl RelayService {
                 }
             }
         }
-
-        // Counted last, so that the count says that the end of the connection is logged.
-        metrics.http_connections_closed.inc();
     }
 }
 
@@ -1697,45 +1694,6 @@ mod tests {
                 None
             }
         }
-    }
-
-    // A client that drops the TCP connection in the middle of its request is not a fault of the
-    // server. hyper calls that an incomplete message, and the server logs it at debug.
-    #[tokio::test]
-    #[traced_test]
-    async fn a_client_that_drops_the_connection_mid_request_is_not_an_error() -> Result {
-        let metrics = Arc::new(Metrics::default());
-        let server = ServerBuilder::new(Bind::Addr("127.0.0.1:0".parse().unwrap()))
-            .metrics(metrics.clone())
-            .spawn()?;
-        let mut stream = tokio::net::TcpStream::connect(server.addr())
-            .await
-            .anyerr()?;
-        stream
-            .write_all(format!("GET /{RELAY_RELATIVE_PATH} HTTP/1.1\r\nHost: relay\r\n").as_bytes())
-            .await
-            .anyerr()?;
-        drop(stream);
-        // The server counts the connection as closed once it has logged how it ended.
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while metrics.http_connections_closed.get() == 0 {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .std_context("the server did not see the end of the connection")?;
-
-        logs_assert(|lines: &[&str]| {
-            if lines.iter().any(|line| {
-                line.contains(" ERROR ") && line.contains("failed to handle connection")
-            }) {
-                Err("the server logged an error for a client that dropped its request".to_string())
-            } else {
-                Ok(())
-            }
-        });
-        server.shutdown();
-        Ok(())
     }
 
     #[test]
@@ -2306,53 +2264,6 @@ mod tests {
 
         client.close().await?;
         server.shutdown();
-        Ok(())
-    }
-
-    /// A peer that abandons an upgrade before the 101 response flushes ends it with a
-    /// canceled error. That is a debug line, not a warning: the peer left on purpose.
-    #[tokio::test(start_paused = true)]
-    #[traced_test]
-    async fn a_canceled_upgrade_is_a_debug_line_not_a_warning() -> Result {
-        let service = RelayService::new(
-            Handlers::default(),
-            HeaderMap::new(),
-            None,
-            KeyCache::new(16),
-            Arc::new(AllowAll),
-            Arc::new(Metrics::default()),
-        );
-        let service = RelayServiceWithNotify::new(service, Arc::new(tokio::sync::Notify::new()));
-        // One byte of buffer: the 101 response cannot flush, because nothing reads the peer end.
-        let (mut peer, server_io) = tokio::io::duplex(1);
-        let serve = tokio::spawn(service.serve_connection(MaybeTlsStream::Test(server_io)));
-        let request = format!(
-            "GET /{RELAY_RELATIVE_PATH} HTTP/1.1\r\nHost: relay\r\nUpgrade: websocket\r\n\
-             Connection: upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
-             Sec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: iroh-relay-v2\r\n\r\n"
-        );
-        peer.write_all(request.as_bytes()).await.anyerr()?;
-        // Paused time: this sleep returns only once the server has nothing else to run.
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        serve.abort();
-        // The upgrade task ends with the canceled upgrade. Let it run to its end.
-        tokio::time::sleep(Duration::from_millis(100)).await;
-
-        logs_assert(|lines: &[&str]| {
-            if lines
-                .iter()
-                .any(|line| line.contains(" WARN ") && line.contains("upgrade error"))
-            {
-                Err("a canceled upgrade was logged as a warning".to_string())
-            } else if lines
-                .iter()
-                .any(|line| line.contains(" DEBUG ") && line.contains("upgrade canceled"))
-            {
-                Ok(())
-            } else {
-                Err("a canceled upgrade was not logged as a debug line".to_string())
-            }
-        });
         Ok(())
     }
 }

@@ -5,7 +5,6 @@ use std::{
     net::SocketAddr,
     sync::Arc,
     task::{Context, Poll, Waker, ready},
-    time::Duration,
 };
 
 use iroh_base::{CustomAddr, EndpointAddr, EndpointId, RelayUrl};
@@ -170,10 +169,6 @@ fn to_transport_addr(
     }
 }
 
-/// How long a relay mapped addr of a remote with no actor stays after its last use. It is
-/// longer than a handshake can take.
-const RETIRED_RELAY_ADDR_GRACE: Duration = Duration::from_secs(60);
-
 /// Stores the state required for starting and cleaning up the `RemoteStateActor`s.
 ///
 /// When this is dropped, this will abort all tasks.
@@ -287,15 +282,8 @@ impl RemoteMap {
         leftover_msgs: Vec<RemoteStateMessage>,
     ) -> bool {
         if leftover_msgs.is_empty() {
-            // the actor shut down cleanly — also evict the cached mapped addrs
-            // so they don't accumulate per remote ever seen
-            // (n0-computer/iroh#4294). A relay mapped addr is only retired: a handshake
-            // of this remote can hold it now.
+            // the actor shut down cleanly
             self.senders.remove(&remote_id);
-            self.mapped_addrs.endpoint_addrs.remove(&remote_id);
-            self.mapped_addrs
-                .relay_addrs
-                .retire(|key| key.1 == remote_id, RETIRED_RELAY_ADDR_GRACE);
             trace!(%remote_id, "cleaned up RemoteStateActor");
             true
         } else {
@@ -334,14 +322,10 @@ impl RemoteMap {
         &mut self,
         remote: EndpointId,
         conn: noq::Connection,
-        path_idle_timeout: std::time::Duration,
         tx: oneshot::Sender<PathStateReceiver>,
     ) {
-        self.send_to_actor(
-            remote,
-            RemoteStateMessage::AddConnection(conn, path_idle_timeout, tx),
-        )
-        .await
+        self.send_to_actor(remote, RemoteStateMessage::AddConnection(conn, tx))
+            .await
     }
 
     /// Sends a message to a `RemoteStateActor`, starting it if not running already.
@@ -389,7 +373,6 @@ impl Tasks {
         initial_msgs: Vec<RemoteStateMessage>,
         mapped_addrs: &MappedAddrs,
     ) -> mpsc::Sender<RemoteStateMessage> {
-        mapped_addrs.relay_addrs.revive(|key| key.1 == eid);
         // Ensure there is a RemoteMappedAddr for this EndpointId.
         mapped_addrs.endpoint_addrs.get(&eid);
         let sender = RemoteStateActor::new(
@@ -467,29 +450,6 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn uncongested_initial_send_keeps_remote_actor_responsive() {
         check_initial_send_inbox(0).await;
-    }
-
-    // An incoming handshake holds the relay mapped address that the receive path gave to its
-    // first datagram. The actor of an earlier connection can end for idleness before the reply.
-    #[tokio::test(start_paused = true)]
-    async fn the_relay_mapped_addr_of_a_late_handshake_outlives_the_actor() {
-        let (mut remote_map, _shutdown_token, _guards) = make_remote_map();
-        let (endpoint_id, _receiver) = enqueue_initials(&mut remote_map, 0, 0).await;
-        let relay_url: RelayUrl = "https://relay.example.invalid".parse().unwrap();
-        let key = (relay_url, endpoint_id);
-
-        tokio::time::sleep(Duration::from_secs(59)).await;
-        let addr = remote_map.mapped_addrs.relay_addrs.get(&key);
-        tokio::time::timeout(Duration::from_secs(10), remote_map.cleanup())
-            .await
-            .expect("the idle actor did not end");
-
-        assert_eq!(
-            remote_map.mapped_addrs.relay_addrs.lookup(&addr),
-            Some(key.clone()),
-            "the reply to the handshake has no destination"
-        );
-        assert_eq!(remote_map.mapped_addrs.relay_addrs.get(&key), addr);
     }
 
     async fn check_initial_send_inbox(queued: usize) {

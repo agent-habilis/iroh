@@ -10,11 +10,9 @@ use std::{
     hash::Hash,
     net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV6},
     sync::Arc,
-    time::Duration,
 };
 
 use n0_error::{e, stack_error};
-use n0_future::time::Instant;
 use rand::Rng;
 use rustc_hash::FxHashMap;
 use tracing::trace;
@@ -342,7 +340,6 @@ where
     /// Returns the [`MappedAddr`], generating one if needed.
     pub(super) fn get(&self, key: &K) -> V {
         let mut inner = self.inner.lock().expect("poisoned");
-        inner.touch(key);
         match inner.addrs.get(key) {
             Some(addr) => *addr,
             None => {
@@ -362,60 +359,8 @@ where
 
     /// Performs the reverse lookup.
     pub(super) fn lookup(&self, addr: &V) -> Option<K> {
-        let mut inner = self.inner.lock().expect("poisoned");
-        let key = inner.lookup.get(addr).cloned()?;
-        inner.touch(&key);
-        Some(key)
-    }
-
-    pub(super) fn remove(&self, key: &K) -> Option<V> {
-        let mut inner = self.inner.lock().expect("poisoned");
-        if let Some(v) = inner.addrs.remove(key) {
-            inner.lookup.remove(&v);
-            inner.retired.remove(key);
-            Some(v)
-        } else {
-            None
-        }
-    }
-
-    /// Marks the matched entries as no longer owned, and drops the entries that have been
-    /// marked and unused for `grace`.
-    ///
-    /// An entry stays usable for `grace` after its last use, because a handshake can hold its
-    /// mapped address while no owner of the key exists.
-    pub(super) fn retire(&self, matches: impl Fn(&K) -> bool, grace: Duration) {
-        let mut inner = self.inner.lock().expect("poisoned");
-        let now = Instant::now();
-        let AddrMapInner {
-            addrs,
-            lookup,
-            retired,
-        } = &mut *inner;
-        retired.retain(|key, last_use| {
-            let keep = now.duration_since(*last_use) < grace;
-            if !keep && let Some(addr) = addrs.remove(key) {
-                lookup.remove(&addr);
-            }
-            keep
-        });
-        for key in addrs.keys().filter(|key| matches(key)) {
-            retired.entry(key.clone()).or_insert(now);
-        }
-    }
-
-    /// Takes the matched entries back from [`Self::retire`]: they have an owner again.
-    pub(super) fn revive(&self, matches: impl Fn(&K) -> bool) {
-        let mut inner = self.inner.lock().expect("poisoned");
-        inner.retired.retain(|key, _| !matches(key));
-    }
-}
-
-impl<K: Eq + Hash, V> AddrMapInner<K, V> {
-    fn touch(&mut self, key: &K) {
-        if let Some(last_use) = self.retired.get_mut(key) {
-            *last_use = Instant::now();
-        }
+        let inner = self.inner.lock().expect("poisoned");
+        inner.lookup.get(addr).cloned()
     }
 }
 
@@ -423,7 +368,6 @@ impl<K: Eq + Hash, V> AddrMapInner<K, V> {
 struct AddrMapInner<K, V> {
     addrs: HashMap<K, V>,
     lookup: FxHashMap<V, K>,
-    retired: FxHashMap<K, Instant>,
 }
 
 // Manual impl because derive ends up requiring T: Default.
@@ -432,64 +376,6 @@ impl<K, V> Default for AddrMapInner<K, V> {
         Self {
             addrs: Default::default(),
             lookup: Default::default(),
-            retired: Default::default(),
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    // The map is generic over the key, so a plain `u32` key exercises the forward and reverse
-    // bookkeeping.
-    #[test]
-    fn remove_clears_forward_and_reverse_maps() {
-        let map: AddrMap<u32, EndpointIdMappedAddr> = AddrMap::default();
-        let addr = map.get(&1);
-        assert_eq!(
-            map.lookup(&addr),
-            Some(1),
-            "reverse lookup present after insert"
-        );
-        map.retire(|_| true, Duration::from_secs(60));
-
-        assert_eq!(map.remove(&1), Some(addr), "remove returns the mapped addr");
-        assert_eq!(map.lookup(&addr), None, "reverse lookup cleared on remove");
-        assert!(
-            map.inner.lock().expect("poisoned").retired.is_empty(),
-            "retired entry cleared on remove"
-        );
-
-        // Re-inserting generates a fresh addr, proving the old entry was gone.
-        let addr2 = map.get(&1);
-        assert_ne!(addr, addr2);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_retired_entry_stays_until_it_is_unused_for_the_grace() {
-        let grace = Duration::from_secs(60);
-        let map: AddrMap<u32, EndpointIdMappedAddr> = AddrMap::default();
-        let kept = map.get(&1);
-        let used = map.get(&2);
-        let unused = map.get(&3);
-        let revived = map.get(&4);
-        map.retire(|key| *key != 1, grace);
-
-        tokio::time::sleep(Duration::from_secs(40)).await;
-        assert_eq!(map.lookup(&used), Some(2));
-        map.revive(|key| *key == 4);
-        tokio::time::sleep(Duration::from_secs(40)).await;
-        map.retire(|_| false, grace);
-
-        assert_eq!(
-            map.lookup(&kept),
-            Some(1),
-            "an entry that was never retired"
-        );
-        assert_eq!(map.lookup(&used), Some(2), "used 40 s ago");
-        assert_eq!(map.lookup(&revived), Some(4), "it has an owner again");
-        assert_eq!(map.lookup(&unused), None, "unused for 80 s");
-        assert_ne!(map.get(&3), unused, "the forward map dropped it too");
     }
 }
