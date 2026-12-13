@@ -3161,8 +3161,7 @@ checksum = "38bf9645c8b145698bb0b18a4637dcacbc421ea49bef2317e4fd8065a387cf21"
 [[package]]
 name = "noq"
 version = "1.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "89e91d0e85b20fd0d66cada5764e57c072812060005b731d4aa9513a11027753"
+source = "git+https://github.com/agent-habilis/noq?rev=b96bdff333e8c2ae34b449b4dc2421799f2effe6#b96bdff333e8c2ae34b449b4dc2421799f2effe6"
 dependencies = [
  "bytes",
  "cfg_aliases",
@@ -3183,8 +3182,7 @@ dependencies = [
 [[package]]
 name = "noq-proto"
 version = "1.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "554fa94a7dd9ef63d7b2dbf7d851466945d4ee6a0f76f512dba1f3a406d2a872"
+source = "git+https://github.com/agent-habilis/noq?rev=b96bdff333e8c2ae34b449b4dc2421799f2effe6#b96bdff333e8c2ae34b449b4dc2421799f2effe6"
 dependencies = [
  "aes-gcm",
  "aws-lc-rs",
