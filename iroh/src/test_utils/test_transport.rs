@@ -2218,4 +2218,44 @@ mod tests {
         assert!(known_after_a_late_lookup_answer(true).await?);
         Ok(())
     }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn test_an_added_address_becomes_a_path_without_a_dial() -> Result<()> {
+        let (relay_map, relay_url, _guard) = run_relay_server().await?;
+        let network = TestNetwork::new();
+        let s1 = SecretKey::generate();
+        let s2 = SecretKey::generate();
+        let config = EndpointConfig::default().with_relay(relay_map);
+        let t1 = network.create_transport(s1.public())?;
+        let t2 = network.create_transport(s2.public())?;
+        let ep1 = endpoint_builder(s1.clone(), t1, config.clone())
+            .bind()
+            .await?;
+        let ep2 = endpoint_builder(s2.clone(), t2, config).bind().await?;
+        ep1.online().await;
+        ep2.online().await;
+        let router = Router::builder(ep2.clone()).accept(ECHO_ALPN, Echo).spawn();
+        let relay_only = EndpointAddr::new(s2.public()).with_relay_url(relay_url.clone());
+
+        let conn = ep1.connect(relay_only, ECHO_ALPN).await?;
+        assert!(!has_custom_path(&conn), "{:?}", conn.paths());
+        ep1.add_endpoint_addr(custom_only(s2.public()))
+            .await
+            .anyerr()?;
+        assert!(
+            wait_for(10, || has_custom_path(&conn)).await,
+            "{:?}",
+            conn.paths()
+        );
+        assert!(
+            ep1.add_endpoint_addr(custom_only(s1.public()))
+                .await
+                .is_err()
+        );
+
+        conn.close(0u32.into(), b"done");
+        router.shutdown().await.anyerr()?;
+        Ok(())
+    }
 }

@@ -970,6 +970,25 @@ pub struct Endpoint {
     inner: Arc<EndpointInner>,
 }
 
+/// Why [`Endpoint::add_endpoint_addr`] did not take an address.
+#[allow(missing_docs)]
+#[stack_error(derive, add_meta, from_sources)]
+#[non_exhaustive]
+#[allow(private_interfaces)]
+pub enum AddEndpointAddrError {
+    #[error("An address of ourself is not useful")]
+    SelfAddress,
+    #[error("No addressing information available")]
+    NoAddress { source: AddressLookupFailed },
+    #[error("Internal consistency error")]
+    InternalConsistencyError {
+        /// Private source type, cannot be created publicly.
+        source: RemoteStateActorStoppedError,
+    },
+    #[error("Endpoint is closed")]
+    EndpointClosed,
+}
+
 #[allow(missing_docs)]
 #[stack_error(derive, add_meta, from_sources)]
 #[non_exhaustive]
@@ -1715,6 +1734,27 @@ impl Endpoint {
             return None;
         }
         self.inner.remote_info(endpoint_id).await
+    }
+
+    /// Gives this endpoint an address of a remote, without a dial.
+    ///
+    /// The address is handled as the address of a dial is: it is added to what the endpoint
+    /// knows of the remote. A relay url or a custom address also becomes a path of the live
+    /// connections to the remote.
+    ///
+    /// If `addr` carries no address and the endpoint knows none, the call waits for Address
+    /// Lookup, and fails with [`AddEndpointAddrError::NoAddress`] if it finds none.
+    pub async fn add_endpoint_addr(
+        &self,
+        addr: impl Into<EndpointAddr>,
+    ) -> Result<(), AddEndpointAddrError> {
+        if self.is_closed() {
+            return Err(e!(AddEndpointAddrError::EndpointClosed));
+        }
+        let addr: EndpointAddr = addr.into();
+        ensure!(addr.id != self.id(), AddEndpointAddrError::SelfAddress);
+        self.inner.resolve_remote(addr).await??;
+        Ok(())
     }
 
     /// Takes the transport addresses of `addr` out of what the endpoint knows about the remote
