@@ -235,6 +235,7 @@ impl RelayTransport {
     }
 
     /// Makes sure we have a pending item stored, if not, it'll poll a new one from the queue.
+    /// Is pending, not `None`, if the actor was told to stop and dropped the queue.
     ///
     /// Returns a mutable reference to the stored pending item.
     #[inline]
@@ -249,6 +250,9 @@ impl RelayTransport {
 
         let item = match self.relay_datagram_recv_queue.poll_recv(cx) {
             Poll::Ready(Some(item)) => item,
+            // The actor drops the queue when it is told to stop. The socket is marked closed
+            // only later, so noq can still poll until then.
+            Poll::Ready(None) if self.actor_stop.is_cancelled() => return Poll::Pending,
             Poll::Ready(None) => return Poll::Ready(None),
             Poll::Pending => return Poll::Pending,
         };
