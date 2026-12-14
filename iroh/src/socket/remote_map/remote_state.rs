@@ -18,7 +18,7 @@ use n0_future::{
 use n0_watcher::Watcher;
 use noq::{Closed, PathStats, PathStatus, WeakConnectionHandle};
 use noq_proto::{PathError, PathEvent as NoqPathEvent, PathId, n0_nat_traversal};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::{SmallVec, smallvec};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -426,6 +426,7 @@ impl RemoteStateActor {
                 handle: conn.weak_handle(),
                 path_state: path_state_sender,
                 paths: Default::default(),
+                closing: Default::default(),
                 has_been_direct: false,
             })
             .into_mut();
@@ -726,7 +727,7 @@ impl RemoteStateActor {
             return;
         };
 
-        for (conn_id, conn_state) in self.connections.iter() {
+        for (conn_id, conn_state) in self.connections.iter_mut() {
             let Some(conn) = conn_state.handle.upgrade() else {
                 continue;
             };
@@ -735,7 +736,11 @@ impl RemoteStateActor {
             self.state
                 .open_path_on_conn(*conn_id, conn_state, &conn, &selected);
 
+            let mut live_ip_paths = conn_state.live_paths().filter(|(_, a)| a.is_ip()).count();
             for (path_id, path_fourtuple) in conn_state.paths.iter() {
+                if conn_state.closing.contains(path_id) {
+                    continue;
+                }
                 let Some(path) = conn.path(*path_id) else {
                     continue;
                 };
@@ -748,22 +753,28 @@ impl RemoteStateActor {
                 if conn.side().is_client()
                     && path_fourtuple.is_ip()
                     && path_fourtuple != &selected
-                    && conn_state.paths.values().filter(|a| a.is_ip()).count() > 1
+                    && live_ip_paths > 1
                 {
                     trace!(?path_fourtuple, %conn_id, %path_id, "closing direct path");
-                    match path.close() {
+                    let closed = match path.close() {
                         Err(noq_proto::ClosePathError::MultipathNotNegotiated) => {
                             error!("multipath not negotiated");
+                            false
                         }
                         Err(noq_proto::ClosePathError::LastOpenPath) => {
                             error!("could not close last open path");
+                            false
                         }
-                        Err(noq_proto::ClosePathError::ClosedPath) => {
-                            // We already closed this.
-                        }
-                        Ok(()) => {}
+                        // We already closed this.
+                        Err(noq_proto::ClosePathError::ClosedPath) => true,
+                        Ok(()) => true,
+                    };
+                    // A refused close gets no Abandoned event, and the path stays in use.
+                    if closed {
+                        conn_state.closing.insert(*path_id);
+                        live_ip_paths -= 1;
+                        continue;
                     }
-                    continue;
                 }
 
                 // Set path status: The selected path becomes Available, all other paths
@@ -1109,7 +1120,7 @@ impl State {
             return;
         }
         // Already open on this connection; nothing to do.
-        if conn_state.paths.values().any(|a| a == open_4tuple) {
+        if conn_state.live_paths().any(|(_, a)| a == open_4tuple) {
             return;
         }
 
@@ -1381,6 +1392,8 @@ struct ConnectionState {
     /// event. The noq established event is only emitted once at least one datagram is
     /// received from the peer on the path.
     paths: FxHashMap<PathId, transports::FourTuple>,
+    /// The paths in `paths` that are closed but not abandoned yet. They carry nothing.
+    closing: FxHashSet<PathId>,
     /// Whether this connection has ever had a direct path.
     ///
     /// Used for recording metrics.
@@ -1414,12 +1427,19 @@ impl ConnectionState {
         }
     }
 
+    fn live_paths(&self) -> impl Iterator<Item = (&PathId, &transports::FourTuple)> {
+        self.paths
+            .iter()
+            .filter(|(path_id, _)| !self.closing.contains(path_id))
+    }
+
     /// Removes a path from this connection.
     fn remove_path(
         &mut self,
         path_id: &PathId,
         conn: &noq::Connection,
     ) -> Option<transports::FourTuple> {
+        self.closing.remove(path_id);
         let addr = self.paths.remove(path_id)?;
         self.path_state.record_abandoned(*path_id, conn);
         Some(addr)
@@ -1493,7 +1513,7 @@ impl<'a> PathSelectionContext<'a> {
                     .values()
                     .filter_map(|state| state.handle.upgrade().map(|conn| (state, conn)))
                     .flat_map(|(state, conn)| {
-                        state.paths.iter().map(move |(path_id, addr)| {
+                        state.live_paths().map(move |(path_id, addr)| {
                             PathSelectionData::live(addr, *path_id, conn.clone())
                         })
                     }),
@@ -1728,5 +1748,259 @@ mod tests {
                 assert_eq!(&buf[..len], b"initial");
             }
         }
+    }
+
+    /// A client connection with 3 paths to 1 server on raw noq, so that no actor of iroh acts
+    /// on it. The actor under test reads paths 0 and 1 as IP paths and path 2 as a relay path.
+    #[cfg(with_crypto_provider)]
+    struct ThreePaths {
+        actor: RemoteStateActor,
+        conn: noq::Connection,
+        events: n0_future::boxed::BoxStream<Result<NoqPathEvent, noq::Lagged>>,
+        first: (PathId, transports::FourTuple),
+        second: (PathId, transports::FourTuple),
+        relay: (PathId, transports::FourTuple),
+        _endpoints: (noq::Endpoint, noq::Endpoint, noq::Connection),
+    }
+
+    #[cfg(with_crypto_provider)]
+    async fn three_paths() -> ThreePaths {
+        const ALPN: &[u8] = b"/iroh/test/close-paths";
+        let server_key = iroh_base::SecretKey::from_bytes(&[2; 32]);
+        let client_key = iroh_base::SecretKey::from_bytes(&[3; 32]);
+        let tls = |key: iroh_base::SecretKey| {
+            crate::tls::TlsConfig::new(
+                key,
+                crate::tls::DEFAULT_MAX_TLS_TICKETS,
+                crate::tls::default_provider(),
+            )
+        };
+        let mut transport = noq::TransportConfig::default();
+        transport.max_concurrent_multipath_paths(8);
+        let transport = Arc::new(transport);
+
+        let mut server_crypto = tls(server_key.clone()).make_server_config(false).unwrap();
+        server_crypto.set_alpn_protocols(vec![ALPN.to_vec()]);
+        let token_key = Arc::new(
+            crate::tls::misc::RustlsTokenKey::new(
+                &mut rand::rng(),
+                &crate::tls::default_provider(),
+            )
+            .unwrap(),
+        );
+        let mut server_config = noq::ServerConfig::new(Arc::new(server_crypto), token_key);
+        server_config.transport_config(transport.clone());
+        let server = noq::Endpoint::server(server_config, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let server_addr = server.local_addr().unwrap();
+
+        let mut client_crypto = tls(client_key).make_client_config(false).unwrap();
+        client_crypto.set_alpn_protocols(vec![ALPN.to_vec()]);
+        let mut client_config = noq::ClientConfig::new(Arc::new(client_crypto));
+        client_config.transport_config(transport);
+        let client = noq::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+
+        let connecting = client
+            .connect_with(
+                client_config,
+                server_addr,
+                &crate::tls::name::encode(server_key.public()),
+            )
+            .unwrap();
+        let (conn, server_conn) = tokio::join!(connecting, async {
+            server.accept().await.unwrap().await.unwrap()
+        });
+        let conn = conn.unwrap();
+        for _ in 0..2 {
+            let opened = time::timeout(Duration::from_secs(5), async {
+                loop {
+                    match conn
+                        .open_path(
+                            noq_proto::FourTuple::from_remote(server_addr),
+                            PathStatus::Backup,
+                        )
+                        .await
+                    {
+                        Ok(path) => return path,
+                        // The server has not sent the connection ids yet.
+                        Err(_) => time::sleep(Duration::from_millis(20)).await,
+                    }
+                }
+            })
+            .await
+            .expect("a path opens");
+            drop(opened);
+        }
+
+        let ip = |port| {
+            transports::FourTuple::from_remote(transports::Addr::Ip(std::net::SocketAddr::from((
+                [127, 0, 0, 1],
+                port,
+            ))))
+        };
+        let mut ids = vec![PathId::ZERO];
+        let mut id = 1u32;
+        while ids.len() < 3 {
+            if conn.path(PathId::from(id)).is_some() {
+                ids.push(PathId::from(id));
+            }
+            id += 1;
+            assert!(id < 16, "3 paths exist");
+        }
+        let first = (ids[0], ip(4000));
+        let second = (ids[1], ip(4001));
+        let relay = (
+            ids[2],
+            transports::FourTuple::Relay {
+                url: "https://relay.example.invalid".parse().unwrap(),
+                endpoint_id: server_key.public(),
+            },
+        );
+
+        let mut actor = RemoteStateActor::new(
+            server_key.public(),
+            n0_watcher::Watchable::new(BTreeSet::new()).watch(),
+            MappedAddrs::default(),
+            Arc::new(SocketMetrics::default()),
+            AddressLookupServices::default(),
+            Arc::new(crate::socket::biased_rtt_path_selector::BiasedRttPathSelector::default()),
+        );
+        let (path_state, _receiver) = PathStateSender::new();
+        actor.connections.insert(
+            ConnId(conn.stable_id()),
+            ConnectionState {
+                handle: conn.weak_handle(),
+                path_state,
+                paths: [first.clone(), second.clone(), relay.clone()]
+                    .into_iter()
+                    .collect(),
+                closing: Default::default(),
+                has_been_direct: true,
+            },
+        );
+        let events = Box::pin(conn.path_events());
+        ThreePaths {
+            actor,
+            conn,
+            events,
+            first,
+            second,
+            relay,
+            _endpoints: (server, client, server_conn),
+        }
+    }
+
+    #[cfg(with_crypto_provider)]
+    impl ThreePaths {
+        /// One close pass of the actor with `selected`. The actor reads no path event, so each
+        /// path that an earlier pass closed is still in its state.
+        fn pass(&mut self, selected: transports::FourTuple) {
+            self.actor.state.selected_path = Some(selected);
+            self.actor.apply_selected_path();
+        }
+
+        /// The IP paths that noq has not abandoned, and the time until the first Abandoned event.
+        async fn live_ip_paths(&mut self) -> usize {
+            let start = std::time::Instant::now();
+            let mut gone = Vec::new();
+            while let Ok(Some(event)) =
+                time::timeout(Duration::from_millis(300), self.events.next()).await
+            {
+                if let Ok(NoqPathEvent::Abandoned { id, .. }) = event {
+                    eprintln!("abandoned {id} after {:?}", start.elapsed());
+                    gone.push(id);
+                }
+            }
+            [self.first.0, self.second.0]
+                .iter()
+                .filter(|id| !gone.contains(id))
+                .count()
+        }
+    }
+
+    #[cfg(with_crypto_provider)]
+    #[tokio::test]
+    async fn close_pass_twice_with_the_same_selection_keeps_an_ip_path() {
+        let mut t = three_paths().await;
+        let first = t.first.1.clone();
+        t.pass(first.clone());
+        t.pass(first);
+        assert_eq!(t.live_ip_paths().await, 1);
+    }
+
+    #[cfg(with_crypto_provider)]
+    #[tokio::test]
+    async fn close_pass_after_a_move_to_the_relay_keeps_an_ip_path() {
+        let mut t = three_paths().await;
+        let (first, relay) = (t.first.1.clone(), t.relay.1.clone());
+        t.pass(first);
+        t.pass(relay);
+        assert_eq!(
+            t.live_ip_paths().await,
+            1,
+            "the last live IP path was closed"
+        );
+    }
+
+    #[cfg(with_crypto_provider)]
+    #[tokio::test]
+    async fn close_pass_after_a_move_to_the_closing_path_keeps_an_ip_path() {
+        let mut t = three_paths().await;
+        let (first, second) = (t.first.1.clone(), t.second.1.clone());
+        t.pass(first);
+        t.pass(second);
+        assert_eq!(
+            t.live_ip_paths().await,
+            1,
+            "the last live IP path was closed"
+        );
+    }
+
+    /// The control with no closing path: 1 pass, the relay is selected, 2 live IP paths.
+    #[cfg(with_crypto_provider)]
+    #[tokio::test]
+    async fn one_close_pass_with_the_relay_selected_keeps_an_ip_path() {
+        let mut t = three_paths().await;
+        let relay = t.relay.1.clone();
+        t.pass(relay);
+        assert_eq!(t.live_ip_paths().await, 1, "1 pass closed each IP path");
+    }
+
+    #[cfg(with_crypto_provider)]
+    #[tokio::test]
+    async fn a_closing_path_is_not_offered_to_the_selector() {
+        let mut t = three_paths().await;
+        let first = t.first.1.clone();
+        t.pass(first);
+        let closing = t.second.1.clone();
+        let offered = PathSelectionContext::new(None, &t.actor.connections)
+            .paths()
+            .any(|path| path.network_path() == &closing);
+        assert_eq!(t.live_ip_paths().await, 1);
+        assert!(
+            !offered,
+            "the selector got a path that the client had closed"
+        );
+    }
+
+    #[cfg(with_crypto_provider)]
+    #[tokio::test]
+    async fn a_refused_close_leaves_the_path_for_the_selector() {
+        let mut t = three_paths().await;
+        for id in [t.second.0, t.relay.0] {
+            t.conn
+                .path(id)
+                .expect("the path exists")
+                .close()
+                .expect("noq closes it");
+        }
+        let (first, second) = (t.first.1.clone(), t.second.1.clone());
+        t.pass(second);
+        let offered = PathSelectionContext::new(None, &t.actor.connections)
+            .paths()
+            .any(|path| path.network_path() == &first);
+        assert!(
+            offered,
+            "the only open path is hidden after noq refused to close it"
+        );
     }
 }
