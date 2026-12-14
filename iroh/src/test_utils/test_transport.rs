@@ -1687,4 +1687,152 @@ mod tests {
         router.shutdown().await.anyerr()?;
         Ok(())
     }
+
+    /// A UDP forwarder in front of `server`: a new address at which the peer is reachable.
+    async fn udp_forwarder(server: std::net::SocketAddr) -> Result<std::net::SocketAddr> {
+        use tokio::net::UdpSocket;
+        let front = Arc::new(UdpSocket::bind("127.0.0.1:0").await.anyerr()?);
+        let address = front.local_addr().anyerr()?;
+        tokio::spawn(async move {
+            let mut backs = std::collections::HashMap::<_, Arc<UdpSocket>>::new();
+            let mut buf = vec![0u8; 65535];
+            while let Ok((len, client)) = front.recv_from(&mut buf).await {
+                if let std::collections::hash_map::Entry::Vacant(entry) = backs.entry(client) {
+                    let back = Arc::new(UdpSocket::bind("127.0.0.1:0").await.expect("bind"));
+                    back.connect(server).await.expect("connect");
+                    let (from, to) = (back.clone(), front.clone());
+                    tokio::spawn(async move {
+                        let mut buf = vec![0u8; 65535];
+                        while let Ok(len) = from.recv(&mut buf).await {
+                            to.send_to(&buf[..len], client).await.ok();
+                        }
+                    });
+                    entry.insert(back);
+                }
+                backs[&client].send(&buf[..len]).await.ok();
+            }
+        });
+        Ok(address)
+    }
+
+    async fn opens_as_a_path(
+        mut events: crate::endpoint::PathEventStream,
+        address: &TransportAddr,
+    ) -> bool {
+        use n0_future::StreamExt;
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while let Some(event) = events.next().await {
+                if let crate::endpoint::PathEvent::Opened { remote_addr, .. } = event
+                    && remote_addr == *address
+                {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .unwrap_or(false)
+    }
+
+    enum LateAddress {
+        Ip,
+        Relay,
+    }
+
+    /// 1 live relay and 6 relays that nothing answers are named at the dial and again after it.
+    async fn late_address_after_a_join_with_dead_relays(kind: LateAddress) -> Result<()> {
+        let (relay_map, relay_url, _guard) = run_relay_server().await?;
+        let (late_map, late_url, _late_guard) = run_relay_server().await?;
+        let mut dead = Vec::new();
+        for _ in 0..6 {
+            dead.push(run_relay_server().await?);
+        }
+        let bind = |key: SecretKey| {
+            Endpoint::builder(presets::N0)
+                .secret_key(key)
+                .relay_mode(RelayMode::Custom(relay_map.clone()))
+                .ca_tls_config(crate::tls::CaTlsConfig::insecure_skip_verify())
+                .bind()
+        };
+        let s2 = SecretKey::generate();
+        let ep1 = bind(SecretKey::generate()).await?;
+        let ep2 = bind(s2.clone()).await?;
+        ep1.online().await;
+        ep2.online().await;
+        let router = Router::builder(ep2.clone()).accept(ECHO_ALPN, Echo).spawn();
+
+        let mut ladder = vec![TransportAddr::Relay(relay_url.clone())];
+        ladder.extend(
+            dead.iter()
+                .map(|(_, url, _)| TransportAddr::Relay(url.clone())),
+        );
+        let named = EndpointAddr::from_parts(s2.public(), ladder.clone());
+        let conn = ep1.connect(named.clone(), ECHO_ALPN).await?;
+        let dial = async |addr: EndpointAddr| {
+            ep1.inner()
+                .anyerr()?
+                .resolve_remote(addr)
+                .await
+                .anyerr()?
+                .anyerr()?;
+            n0_error::Ok(())
+        };
+        for _ in 0..10 {
+            dial(named.clone()).await?;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        tokio::time::sleep(Duration::from_secs(10)).await;
+
+        let (late, events) = match kind {
+            LateAddress::Ip => {
+                let port = ep2
+                    .bound_sockets()
+                    .into_iter()
+                    .find(|addr| addr.is_ipv4())
+                    .expect("an IPv4 socket")
+                    .port();
+                let late =
+                    udp_forwarder(std::net::SocketAddr::from(([127, 0, 0, 1], port))).await?;
+                let events = conn.path_events();
+                ep2.add_external_addr(late).await;
+                (TransportAddr::Ip(late), events)
+            }
+            LateAddress::Relay => {
+                let config = late_map.get(&late_url).expect("a relay config");
+                ep2.insert_relay(late_url.clone(), config).await;
+                ep2.remove_relay(&relay_url).await;
+                assert!(
+                    wait_for(10, || ep2.addr().relay_urls().any(|url| *url == late_url)).await,
+                    "the peer did not move to the late relay: {:?}",
+                    ep2.addr()
+                );
+                let late = TransportAddr::Relay(late_url.clone());
+                let events = conn.path_events();
+                ladder.push(late.clone());
+                dial(EndpointAddr::from_parts(s2.public(), ladder)).await?;
+                (late, events)
+            }
+        };
+        assert!(
+            opens_as_a_path(events, &late).await,
+            "paths: {:?}",
+            conn.paths()
+        );
+        verify_echo(&conn, b"still good").await?;
+        conn.close(0u32.into(), b"done");
+        router.shutdown().await.anyerr()?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn test_late_ip_address_becomes_a_path_after_a_join_with_dead_relays() -> Result<()> {
+        late_address_after_a_join_with_dead_relays(LateAddress::Ip).await
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn test_late_relay_becomes_a_path_after_a_join_with_dead_relays() -> Result<()> {
+        late_address_after_a_join_with_dead_relays(LateAddress::Relay).await
+    }
 }

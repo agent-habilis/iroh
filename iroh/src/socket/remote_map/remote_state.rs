@@ -1141,9 +1141,12 @@ impl State {
                         .insert((conn_id, path_id), open_4tuple.clone());
                     trace!(custom_opens = self.custom_opens.len(), "custom path opened");
                 }
-                // An open that times out uses its path id for good. Without the timer it stays
-                // pending, and the next open of the address finds it.
-                if let Some(path) = conn.path(path_id)
+                // An open that times out uses its path id for good. A custom path has no timer, so
+                // it stays pending, and the next open of the address finds it. A relay or IP open
+                // keeps its timer: a connection that joins has many dead ones, and pending opens
+                // hold every path id, so that no address that comes later can be opened.
+                if transport.is_some()
+                    && let Some(path) = conn.path(path_id)
                     && let Ok(Some(configured)) = path.set_max_idle_timeout(None)
                 {
                     self.unarmed_paths.insert((conn_id, path_id), configured);
