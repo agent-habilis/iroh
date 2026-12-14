@@ -1841,4 +1841,207 @@ mod tests {
         router.shutdown().await.anyerr()?;
         Ok(())
     }
+
+    /// Whether a datagram holds a QUIC v1 Handshake packet. A datagram can hold several packets
+    /// with a long header, each with its length.
+    fn holds_a_handshake_packet(mut datagram: &[u8]) -> bool {
+        fn take<'a>(from: &mut &'a [u8], len: usize) -> Option<&'a [u8]> {
+            let (head, rest) = from.split_at_checked(len)?;
+            *from = rest;
+            Some(head)
+        }
+        fn varint(from: &mut &[u8]) -> Option<usize> {
+            let first = take(from, 1)?[0];
+            let rest = take(from, (1 << (first >> 6)) - 1)?;
+            let start = usize::from(first & 0x3f);
+            Some(
+                rest.iter()
+                    .fold(start, |value, byte| (value << 8) | usize::from(*byte)),
+            )
+        }
+        let mut next = || -> Option<bool> {
+            let first = take(&mut datagram, 1)?[0];
+            if first & 0x80 == 0 {
+                return None;
+            }
+            let kind = (first & 0x30) >> 4;
+            take(&mut datagram, 4)?;
+            for _connection_id in 0..2 {
+                let len = take(&mut datagram, 1)?[0];
+                take(&mut datagram, len.into())?;
+            }
+            if kind == 0 {
+                let token = varint(&mut datagram)?;
+                take(&mut datagram, token)?;
+            }
+            let len = varint(&mut datagram)?;
+            take(&mut datagram, len)?;
+            Some(kind == 2)
+        };
+        while let Some(handshake) = next() {
+            if handshake {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Starts a UDP proxy between a client and `server_addr`. It passes the datagrams of the
+    /// client until the server sends a Handshake packet, and drops them after that. The server
+    /// then has the whole ClientHello, so it knows the ALPN, and it waits for the Finished of the
+    /// client. Returns the address for the client to dial, the tasks of the proxy, and a signal
+    /// for that moment.
+    async fn proxy_to_the_server_handshake_only(
+        server_addr: std::net::SocketAddr,
+    ) -> Result<(
+        std::net::SocketAddr,
+        Vec<tokio::task::JoinHandle<()>>,
+        Arc<tokio::sync::Notify>,
+    )> {
+        let client_side = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.anyerr()?);
+        let proxy_addr = client_side.local_addr().anyerr()?;
+        let server_side = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.anyerr()?);
+        let client_addr = Arc::new(Mutex::new(None));
+        let silent = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let forward = tokio::spawn({
+            let (client_side, server_side, client_addr, silent) = (
+                client_side.clone(),
+                server_side.clone(),
+                client_addr.clone(),
+                silent.clone(),
+            );
+            async move {
+                let mut buf = vec![0u8; 2048];
+                while let Ok((len, from)) = client_side.recv_from(&mut buf).await {
+                    *client_addr.lock().expect("lock") = Some(from);
+                    if !silent.load(Ordering::SeqCst) {
+                        server_side.send_to(&buf[..len], server_addr).await.ok();
+                    }
+                }
+            }
+        });
+        let reached = Arc::new(tokio::sync::Notify::new());
+        let signal = reached.clone();
+        let backward = tokio::spawn(async move {
+            let mut buf = vec![0u8; 2048];
+            while let Ok((len, _)) = server_side.recv_from(&mut buf).await {
+                // before the client gets the datagram, so that it cannot answer in time
+                if holds_a_handshake_packet(&buf[..len]) {
+                    silent.store(true, Ordering::SeqCst);
+                    signal.notify_one();
+                }
+                let to = *client_addr.lock().expect("lock");
+                if let Some(to) = to {
+                    client_side.send_to(&buf[..len], to).await.ok();
+                }
+            }
+        });
+        Ok((proxy_addr, vec![forward, backward], reached))
+    }
+
+    /// Fails if the log has no debug line for the end of the handshake, or a warning for it.
+    macro_rules! assert_a_quiet_accept_end {
+        ($about:expr) => {
+            assert_no_warning!("Accepting incoming connection ended with error", $about);
+            logs_assert(|lines: &[&str]| {
+                let ended = lines.iter().any(|line| {
+                    line.contains(" DEBUG ")
+                        && line.contains("Accepting incoming connection ended with error")
+                });
+                if ended {
+                    Ok(())
+                } else {
+                    Err("the router did not log the end of the handshake at debug".to_string())
+                }
+            });
+        };
+    }
+
+    // The dialer goes silent after the server knows the ALPN: the router waits for the rest of the
+    // handshake in `on_accepting`, not in the read of the ALPN.
+    #[tokio::test]
+    #[traced_test]
+    async fn a_dialer_that_goes_silent_after_its_alpn_does_not_make_the_router_warn() -> Result {
+        let short_idle = crate::endpoint::QuicTransportConfig::builder()
+            .max_idle_timeout(Some(
+                crate::endpoint::IdleTimeout::try_from(Duration::from_secs(1)).anyerr()?,
+            ))
+            .build();
+        let server = Endpoint::builder(presets::Minimal)
+            .transport_config(short_idle)
+            .bind()
+            .await?;
+        let router = Router::builder(server.clone())
+            .accept(ECHO_ALPN, Echo)
+            .spawn();
+        let (proxy_addr, proxy, _reached) =
+            proxy_to_the_server_handshake_only(ipv4_addr(&server)).await?;
+        let client = Endpoint::bind(presets::Minimal).await?;
+        let addr = iroh_base::EndpointAddr::new(server.id())
+            .with_addrs([iroh_base::TransportAddr::Ip(proxy_addr)]);
+
+        let dialing = tokio::spawn({
+            let client = client.clone();
+            async move { client.connect(addr, ECHO_ALPN).await }
+        });
+        n0_future::time::timeout(Duration::from_secs(10), async {
+            while !logs_contain("Accepting incoming connection ended with error") {
+                n0_future::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .anyerr()?;
+
+        assert_a_quiet_accept_end!("a dialer that went silent after its ALPN");
+        dialing.abort();
+        proxy.iter().for_each(|task| task.abort());
+        client.close().await;
+        router.shutdown().await.anyerr()?;
+        Ok(())
+    }
+
+    // The same moment, ended by the close of the endpoint.
+    #[tokio::test]
+    #[traced_test]
+    async fn a_close_after_the_alpn_of_a_handshake_does_not_make_the_router_warn() -> Result {
+        #[derive(Debug)]
+        struct SlowToShutDown;
+
+        impl ProtocolHandler for SlowToShutDown {
+            async fn accept(&self, _connection: Connection) -> Result<(), AcceptError> {
+                Ok(())
+            }
+
+            async fn shutdown(&self) {
+                n0_future::time::sleep(Duration::from_millis(500)).await;
+            }
+        }
+
+        let server = Endpoint::bind(presets::Minimal).await?;
+        let router = Router::builder(server.clone())
+            .accept(ECHO_ALPN, SlowToShutDown)
+            .spawn();
+        let (proxy_addr, proxy, reached) =
+            proxy_to_the_server_handshake_only(ipv4_addr(&server)).await?;
+        let client = Endpoint::bind(presets::Minimal).await?;
+        let addr = iroh_base::EndpointAddr::new(server.id())
+            .with_addrs([iroh_base::TransportAddr::Ip(proxy_addr)]);
+
+        let dialing = tokio::spawn({
+            let client = client.clone();
+            async move { client.connect(addr, ECHO_ALPN).await }
+        });
+        reached.notified().await;
+        // the router has no event for the end of the ALPN read
+        n0_future::time::sleep(Duration::from_millis(200)).await;
+
+        server.close().await;
+        router.shutdown().await.anyerr()?;
+
+        assert_a_quiet_accept_end!("a handshake that the close of the endpoint ended");
+        dialing.abort();
+        proxy.iter().for_each(|task| task.abort());
+        client.close().await;
+        Ok(())
+    }
 }
