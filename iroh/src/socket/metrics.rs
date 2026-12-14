@@ -10,6 +10,15 @@ pub struct Metrics {
     /// (never incremented).
     pub update_direct_addrs: Counter,
 
+    /// Incoming handshakes that the remote left to time out.
+    pub incoming_timed_out: Counter,
+    /// Incoming handshakes that the remote reset.
+    pub incoming_reset: Counter,
+    /// Incoming handshakes that the remote closed.
+    pub incoming_closed: Counter,
+    /// Incoming handshakes whose dialer did not trust the certificate of this endpoint.
+    pub incoming_untrusted: Counter,
+
     /// Number of bytes sent over IPv4.
     pub send_ipv4: Counter,
     /// Number of bytes sent over IPv6.
