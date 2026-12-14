@@ -743,7 +743,7 @@ fn count_orderly_end(err: &ConnectionError, endpoint: &Endpoint, in_a_row: &Atom
     if !is_orderly_end(err) {
         return;
     }
-    let metrics = &endpoint.metrics().socket;
+    let metrics = endpoint.socket_metrics();
     match err {
         ConnectionError::TimedOut => metrics.incoming_timed_out.inc(),
         ConnectionError::Reset => metrics.incoming_reset.inc(),

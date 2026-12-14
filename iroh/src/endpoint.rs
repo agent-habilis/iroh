@@ -1847,6 +1847,11 @@ impl Endpoint {
         self.inner.to_transport_addr(addr)
     }
 
+    /// The socket counters. They exist also without the `metrics` feature.
+    pub(crate) fn socket_metrics(&self) -> &crate::metrics::SocketMetrics {
+        &self.inner.metrics.socket
+    }
+
     #[cfg(all(test, with_crypto_provider))]
     pub(crate) fn inner(&self) -> Result<Arc<EndpointInner>, EndpointError> {
         if self.is_closed() {
