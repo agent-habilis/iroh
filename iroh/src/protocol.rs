@@ -44,8 +44,10 @@ use std::{
     collections::HashMap,
     future::Future,
     pin::Pin,
-    sync::atomic::{AtomicUsize, Ordering},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 use n0_error::{AnyError, e, stack_error};
