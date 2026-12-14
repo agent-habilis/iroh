@@ -603,10 +603,11 @@ impl RouterBuilder {
                         let protocols = protocols.clone();
                         let endpoint = endpoint.clone();
                         let in_a_row = in_a_row.clone();
+                        let shutdown = cancel_token.clone();
                         let token = handler_cancel_token.child_token();
                         let span = info_span!("router.accept", me=%endpoint.id().fmt_short(), remote=Empty, alpn=Empty);
                         join_set.spawn(async move {
-                            token.run_until_cancelled(handle_connection(incoming, protocols, endpoint, in_a_row)).await
+                            token.run_until_cancelled(handle_connection(incoming, protocols, endpoint, in_a_row, shutdown)).await
                         }.instrument(span));
                     },
                 }
@@ -777,6 +778,7 @@ async fn handle_connection(
     protocols: Arc<ProtocolMap>,
     endpoint: Endpoint,
     in_a_row: Arc<AtomicUsize>,
+    shutdown: CancellationToken,
 ) {
     let mut accepting = match incoming.accept() {
         Ok(conn) => conn,
@@ -817,7 +819,13 @@ async fn handle_connection(
 
             in_a_row.store(0, Ordering::Relaxed);
             if let Err(err) = handler.accept(connection).await {
-                warn!("Handling incoming connection ended with error: {err}");
+                // The shutdown tells the handlers to stop before it cancels their accept futures,
+                // so a handler can fail a connection that it took before, for example gossip with
+                // `ActorDropped`. The app asked for that end.
+                log_unless_orderly!(
+                    shutdown.is_cancelled() || close_has_started(&endpoint),
+                    "Handling incoming connection ended with error: {err}"
+                );
             }
         }
         Err(err) => {
@@ -1701,6 +1709,136 @@ mod tests {
             !is_orderly_alpn_end(&e!(AlpnError::Unavailable), &endpoint),
             "a handshake without an ALPN stays a warning"
         );
+        Ok(())
+    }
+
+    /// A handler that fails the connection when its router stops, or when its endpoint closes.
+    #[derive(Debug, Clone, Default)]
+    struct FailsAtTheEnd {
+        endpoint: Option<Endpoint>,
+        entered: Arc<tokio::sync::Notify>,
+        stopped: Arc<tokio::sync::Notify>,
+        failed: Arc<tokio::sync::Notify>,
+    }
+
+    impl ProtocolHandler for FailsAtTheEnd {
+        async fn accept(&self, _connection: Connection) -> Result<(), AcceptError> {
+            self.entered.notify_one();
+            match &self.endpoint {
+                Some(endpoint) => endpoint.closed().await,
+                None => self.stopped.notified().await,
+            }
+            // no await follows: the router logs the error before another task runs
+            self.failed.notify_one();
+            Err(AcceptError::from_err(std::io::Error::other(
+                "the actor is gone",
+            )))
+        }
+
+        async fn shutdown(&self) {
+            self.stopped.notify_one();
+            // the router cancels the accept futures after this call
+            self.failed.notified().await;
+        }
+    }
+
+    // A handler can fail a connection that it took before it was told to shut down: gossip answers
+    // an accept with `ActorDropped` once its actor is gone. The shutdown of the router causes that
+    // error, so the router must not warn about it.
+    #[tokio::test]
+    #[traced_test]
+    async fn a_handler_error_that_the_shutdown_of_the_router_causes_does_not_make_it_warn() -> Result
+    {
+        let server = Endpoint::bind(presets::Minimal).await?;
+        let handler = FailsAtTheEnd::default();
+        let router = Router::builder(server.clone())
+            .accept(ECHO_ALPN, handler.clone())
+            .spawn();
+        let client = Endpoint::bind(presets::Minimal).await?;
+        let _conn = client.connect(server.addr(), ECHO_ALPN).await?;
+        handler.entered.notified().await;
+
+        router.shutdown().await.anyerr()?;
+
+        assert_no_warning!(
+            "Handling incoming connection ended with error",
+            "a handler error that its own shutdown caused"
+        );
+        client.close().await;
+        Ok(())
+    }
+
+    // The app can close the endpoint first. The handler then fails before the router is told to
+    // shut down.
+    #[tokio::test]
+    #[traced_test]
+    async fn a_handler_error_that_the_close_of_the_endpoint_causes_does_not_make_it_warn() -> Result
+    {
+        let server = Endpoint::bind(presets::Minimal).await?;
+        let handler = FailsAtTheEnd {
+            endpoint: Some(server.clone()),
+            ..Default::default()
+        };
+        let router = Router::builder(server.clone())
+            .accept(ECHO_ALPN, handler.clone())
+            .spawn();
+        let client = Endpoint::bind(presets::Minimal).await?;
+        let _conn = client.connect(server.addr(), ECHO_ALPN).await?;
+        handler.entered.notified().await;
+
+        server.close().await;
+        router.shutdown().await.anyerr()?;
+
+        assert_no_warning!(
+            "Handling incoming connection ended with error",
+            "a handler error that the close of the endpoint caused"
+        );
+        client.close().await;
+        Ok(())
+    }
+
+    // The same error while the router runs is a fault of the handler, and the router must say so.
+    #[tokio::test]
+    #[traced_test]
+    async fn a_handler_error_while_the_router_runs_makes_it_warn() -> Result {
+        #[derive(Debug)]
+        struct Fails;
+
+        impl ProtocolHandler for Fails {
+            async fn accept(&self, _connection: Connection) -> Result<(), AcceptError> {
+                Err(AcceptError::from_err(std::io::Error::other(
+                    "the handler failed",
+                )))
+            }
+        }
+
+        let server = Endpoint::bind(presets::Minimal).await?;
+        let router = Router::builder(server.clone())
+            .accept(ECHO_ALPN, Fails)
+            .spawn();
+        let client = Endpoint::bind(presets::Minimal).await?;
+        let _conn = client.connect(server.addr(), ECHO_ALPN).await?;
+        n0_future::time::timeout(Duration::from_secs(10), async {
+            while !logs_contain("Handling incoming connection ended with error") {
+                n0_future::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .anyerr()?;
+
+        logs_assert(|lines: &[&str]| {
+            let warned = lines.iter().any(|line| {
+                line.contains(" WARN ")
+                    && line.contains("Handling incoming connection ended with error")
+            });
+            if warned {
+                Ok(())
+            } else {
+                Err("the router did not warn about a handler error".to_string())
+            }
+        });
+        client.close().await;
+        router.shutdown().await.anyerr()?;
         Ok(())
     }
 }
