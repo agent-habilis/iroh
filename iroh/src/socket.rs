@@ -1361,17 +1361,12 @@ impl EndpointInner {
     /// Forgets the addresses of `addr` for the remote `addr.id`. Does nothing if no actor runs
     /// for the remote.
     pub(crate) async fn remove_remote_addrs(&self, addr: EndpointAddr) {
-        let Some(sender) = self.remote_actors.get(&addr.id) else {
-            return;
-        };
         let (tx, rx) = oneshot::channel();
-        if sender
-            .send(RemoteStateMessage::RemoveAddrs(addr.addrs, tx))
+        self.actor_sender
+            .send(ActorMessage::RemoveAddrs(addr, tx))
             .await
-            .is_ok()
-        {
-            rx.await.ok();
-        }
+            .ok();
+        rx.await.ok();
     }
 
     /// Registers the connection in the `RemoteStateActor`.
@@ -1410,6 +1405,8 @@ enum ActorMessage {
         EndpointAddr,
         oneshot::Sender<Result<(), AddressLookupFailed>>,
     ),
+    #[debug("RemoveAddrs(..)")]
+    RemoveAddrs(EndpointAddr, oneshot::Sender<()>),
     #[debug("AddConnection(..)")]
     AddConnection(
         EndpointId,
@@ -1842,6 +1839,9 @@ impl Actor {
             }
             ActorMessage::ResolveRemote(addr, tx) => {
                 self.remote_map.resolve_remote(addr, tx).await;
+            }
+            ActorMessage::RemoveAddrs(addr, tx) => {
+                self.remote_map.remove_remote_addrs(addr, tx).await;
             }
             ActorMessage::AddConnection(remote, conn, tx) => {
                 self.remote_map.add_connection(remote, conn, tx).await;

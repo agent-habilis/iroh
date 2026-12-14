@@ -318,6 +318,21 @@ impl RemoteMap {
             .await
     }
 
+    pub(super) async fn remove_remote_addrs(
+        &mut self,
+        addr: EndpointAddr,
+        tx: oneshot::Sender<()>,
+    ) {
+        let EndpointAddr { id, addrs } = addr;
+        // A remote without an actor has no address to remove, and needs no actor for that.
+        if self.senders.read_only().get(&id).is_none() {
+            tx.send(()).ok();
+            return;
+        }
+        self.send_to_actor(id, RemoteStateMessage::RemoveAddrs(addrs, tx))
+            .await
+    }
+
     pub(super) async fn add_connection(
         &mut self,
         remote: EndpointId,
@@ -598,6 +613,60 @@ mod tests {
         );
         let guards = (watchable, shutdown_token.clone().drop_guard());
         (remote_map, shutdown_token, guards)
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn a_remove_while_the_actor_ends_comes_after_its_queued_messages() {
+        let (mut remote_map, _shutdown_token, _guards) = make_remote_map();
+        let eid = SecretKey::from_bytes(&[2u8; 32]).public();
+        let old = TransportAddr::Ip(SocketAddr::from(([127, 0, 0, 1], 1234)));
+
+        // An actor that ends with a queued message, as after its idle time.
+        let (old_sender, mut old_inbox) = mpsc::channel(16);
+        let (resolve_tx, resolve_rx) = oneshot::channel();
+        let queued = RemoteStateMessage::ResolveRemote(BTreeSet::from([old.clone()]), resolve_tx);
+        assert!(old_sender.try_send(queued).is_ok());
+        old_inbox.close();
+        remote_map.senders.insert(eid, old_sender);
+        remote_map.tasks.tasks.spawn(async move {
+            let mut leftover = Vec::new();
+            old_inbox.recv_many(&mut leftover, 16).await;
+            (eid, leftover)
+        });
+
+        let (tx, rx) = oneshot::channel();
+        remote_map
+            .remove_remote_addrs(EndpointAddr::from_parts(eid, [old.clone()]), tx)
+            .await;
+        // Restarts the ended actor, if the remove did not do it.
+        tokio::time::timeout(Duration::from_millis(100), remote_map.cleanup())
+            .await
+            .ok();
+        assert!(resolve_rx.await.expect("resolve response").is_ok());
+        rx.await.ok();
+
+        let (info_tx, info_rx) = oneshot::channel();
+        remote_map
+            .send_to_actor(eid, RemoteStateMessage::RemoteInfo(info_tx))
+            .await;
+        let info = info_rx.await.expect("remote info");
+        assert!(
+            info.addrs().all(|known| *known.addr() != old),
+            "the removed address is known again: {info:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_remove_for_an_unknown_remote_starts_no_actor() {
+        let (mut remote_map, _shutdown_token, _guards) = make_remote_map();
+        let eid = SecretKey::from_bytes(&[3u8; 32]).public();
+        let (tx, rx) = oneshot::channel();
+        remote_map
+            .remove_remote_addrs(EndpointAddr::new(eid), tx)
+            .await;
+        rx.await.expect("an answer");
+        assert!(remote_map.senders.read_only().get(&eid).is_none());
     }
 
     /// Regression test: No new RemoteStateActors may be started before
