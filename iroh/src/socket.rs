@@ -1177,7 +1177,13 @@ impl EndpointInner {
             // give the tasks a moment to shutdown cleanly
             let shutdown_done = time::timeout(Duration::from_millis(100), async move {
                 if let Err(err) = task.await {
-                    warn!("unexpected error in task shutdown: {:?}", err);
+                    // The runtime cancels the actor when it drops during this close. The actor
+                    // had only to return here, so no work is lost.
+                    if err.is_cancelled() {
+                        debug!("the runtime cancelled the socket actor");
+                    } else {
+                        warn!("unexpected error in task shutdown: {:?}", err);
+                    }
                 }
             })
             .await;
@@ -3065,6 +3071,38 @@ mod tests {
             reply.is_err(),
             "the caller gets the error of a stopped actor"
         );
+        Ok(())
+    }
+
+    #[test]
+    #[traced_test]
+    fn a_close_after_the_runtime_cancelled_the_actor_is_not_a_warning() -> Result {
+        let runtime = || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+        };
+        let first = runtime().anyerr()?;
+        let ep = first.block_on(Endpoint::builder(presets::Minimal).bind())?;
+        // cancels each task of the endpoint, the socket actor among them
+        drop(first);
+        runtime()
+            .anyerr()?
+            .block_on(async { time::timeout(Duration::from_secs(5), ep.close()).await })
+            .anyerr()?;
+        assert!(!logs_contain("unexpected error in task shutdown"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn a_close_after_the_actor_panicked_is_a_warning() -> Result {
+        let ep = Endpoint::builder(presets::Minimal).bind().await?;
+        let panics = n0_future::task::spawn(async { panic!("the actor panics") });
+        *ep.inner().anyerr()?.actor_task.lock().expect("poisoned") =
+            Some(n0_future::task::AbortOnDropHandle::new(panics));
+        ep.close().await;
+        assert!(logs_contain("unexpected error in task shutdown"));
         Ok(())
     }
 }
