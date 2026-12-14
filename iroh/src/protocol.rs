@@ -697,9 +697,39 @@ fn is_orderly_accept_end(err: &AcceptError) -> bool {
     }
 }
 
-/// Like [`is_orderly_end`], for the error of the read of the ALPN of the handshake.
-fn is_orderly_alpn_end(err: &AlpnError) -> bool {
-    matches!(err, AlpnError::ConnectionError { source, .. } if is_orderly_end(source))
+/// Like [`is_orderly_end`], for the error of the read of the ALPN of the handshake. The close of
+/// this endpoint ends that read too, see [`is_endpoint_closed_end`].
+fn is_orderly_alpn_end(err: &AlpnError, endpoint: &Endpoint) -> bool {
+    match err {
+        AlpnError::ConnectionError { source, .. } => {
+            is_orderly_end(source) || is_own_close(source, endpoint)
+        }
+        _ => false,
+    }
+}
+
+/// Whether the end of the handshake is the close of this endpoint, which has started. The app
+/// closed it on purpose, and the handshake task sees the close a moment before the router cancels
+/// it.
+fn is_endpoint_closed_end(err: &AcceptError, endpoint: &Endpoint) -> bool {
+    match err {
+        AcceptError::Connecting {
+            source: ConnectingError::ConnectionError { source, .. },
+            ..
+        }
+        | AcceptError::Connection { source, .. } => is_own_close(source, endpoint),
+        _ => false,
+    }
+}
+
+/// Whether `err` is the close of `endpoint`, which has started.
+fn is_own_close(err: &ConnectionError, endpoint: &Endpoint) -> bool {
+    matches!(err, ConnectionError::LocallyClosed) && close_has_started(endpoint)
+}
+
+/// Whether `close` of the endpoint was called. `Endpoint::is_closed` is true only at its end.
+fn close_has_started(endpoint: &Endpoint) -> bool {
+    n0_future::future::now_or_never(endpoint.closed()).is_some()
 }
 
 /// The router warns after this many incoming handshakes in a row that the remote ended. Each one
@@ -766,7 +796,7 @@ async fn handle_connection(
                 count_orderly_end(source, &endpoint, &in_a_row);
             }
             log_unless_orderly!(
-                is_orderly_alpn_end(&err),
+                is_orderly_alpn_end(&err, &endpoint),
                 "Ignoring connection: invalid handshake: {err:#}"
             );
             return;
@@ -795,7 +825,7 @@ async fn handle_connection(
                 count_orderly_end(source, &endpoint, &in_a_row);
             }
             log_unless_orderly!(
-                is_orderly_accept_end(&err),
+                is_orderly_accept_end(&err) || is_endpoint_closed_end(&err, &endpoint),
                 "Accepting incoming connection ended with error: {err}"
             );
         }
@@ -1575,5 +1605,102 @@ mod tests {
                 "{unexpected:?} must stay a warning"
             );
         }
+    }
+
+    // The app can close the endpoint of a router. A handshake that is still open then ends with
+    // `LocallyClosed`, a moment before the router cancels it. The endpoint was closed on purpose,
+    // so the router must not warn about it. A handler that is slow to shut down makes that moment
+    // long enough to see.
+    #[tokio::test]
+    #[traced_test]
+    async fn a_handshake_that_the_close_of_the_endpoint_ends_does_not_make_the_router_warn()
+    -> Result {
+        #[derive(Debug)]
+        struct SlowToShutDown;
+
+        impl ProtocolHandler for SlowToShutDown {
+            async fn accept(&self, _connection: Connection) -> Result<(), AcceptError> {
+                Ok(())
+            }
+
+            async fn shutdown(&self) {
+                n0_future::time::sleep(Duration::from_millis(500)).await;
+            }
+        }
+
+        let server = Endpoint::bind(presets::Minimal).await?;
+        let router = Router::builder(server.clone())
+            .accept(ECHO_ALPN, SlowToShutDown)
+            .spawn();
+        let (proxy_addr, proxy, replied) = proxy_to_first_packet_only(ipv4_addr(&server)).await?;
+        let client = Endpoint::bind(presets::Minimal).await?;
+        let addr = iroh_base::EndpointAddr::new(server.id())
+            .with_addrs([iroh_base::TransportAddr::Ip(proxy_addr)]);
+
+        let dialing = tokio::spawn({
+            let client = client.clone();
+            async move { client.connect(addr, ECHO_ALPN).await }
+        });
+        // the server has the Initial and waits for the rest of the handshake
+        replied.notified().await;
+
+        server.close().await;
+        router.shutdown().await.anyerr()?;
+
+        assert_no_warning!(
+            "Ignoring connection: invalid handshake",
+            "a handshake that the close of the endpoint ended"
+        );
+        // Without this line the test would pass when the handshake task logs nothing.
+        logs_assert(|lines: &[&str]| {
+            let ended = lines.iter().any(|line| {
+                line.contains(" DEBUG ") && line.contains("Ignoring connection: invalid handshake")
+            });
+            if ended {
+                Ok(())
+            } else {
+                Err("the router did not log the end of the handshake at debug".to_string())
+            }
+        });
+        dialing.abort();
+        proxy.iter().for_each(|task| task.abort());
+        client.close().await;
+        Ok(())
+    }
+
+    // The app can close the endpoint while the ALPN of a handshake is still to come: the
+    // ClientHello of a dialer spans two Initial packets, and the second is still in flight. The
+    // read of the ALPN then ends with `LocallyClosed`. The endpoint was closed on purpose, so
+    // the router must not warn about it, as it does not for a handshake that the close ends.
+    #[tokio::test]
+    async fn the_alpn_read_that_the_close_of_the_endpoint_ends_is_orderly() -> Result {
+        let endpoint = Endpoint::bind(presets::Minimal).await?;
+        let locally_closed = || {
+            e!(AlpnError::ConnectionError {
+                source: ConnectionError::LocallyClosed
+            })
+        };
+        assert!(
+            !is_orderly_alpn_end(&locally_closed(), &endpoint),
+            "an endpoint that is open did not end the read: that is a fault"
+        );
+
+        endpoint.close().await;
+
+        assert!(is_orderly_alpn_end(&locally_closed(), &endpoint));
+        assert!(
+            is_orderly_alpn_end(
+                &e!(AlpnError::ConnectionError {
+                    source: ConnectionError::TimedOut
+                }),
+                &endpoint
+            ),
+            "a dialer that went silent is orderly as before"
+        );
+        assert!(
+            !is_orderly_alpn_end(&e!(AlpnError::Unavailable), &endpoint),
+            "a handshake without an ALPN stays a warning"
+        );
+        Ok(())
     }
 }
