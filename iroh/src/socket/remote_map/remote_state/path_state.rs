@@ -177,6 +177,29 @@ impl RemotePathState {
         self.emit_pending_resolve_requests(result.err());
     }
 
+    /// For each custom transport, the address that was named or learned last. Addresses that
+    /// came in 1 batch have 1 time: an open one then wins over an unused one, and that one over
+    /// a closed one.
+    pub(super) fn latest_custom_addrs(&self) -> Vec<&transports::Addr> {
+        let mut latest = HashMap::new();
+        for (addr, state) in &self.paths {
+            let transports::Addr::Custom(custom) = addr else {
+                continue;
+            };
+            let status = match state.status {
+                PathStatus::Open => 2,
+                PathStatus::Unknown => 1,
+                PathStatus::Inactive(_) | PathStatus::Unusable => 0,
+            };
+            let rank = (state.sources.values().max().copied(), status);
+            let best = latest.entry(custom.id()).or_insert((rank, addr));
+            if rank > best.0 {
+                *best = (rank, addr);
+            }
+        }
+        latest.into_values().map(|(_, addr)| addr).collect()
+    }
+
     /// Returns an iterator over the addresses of all paths.
     pub(super) fn addrs(&self) -> impl Iterator<Item = &transports::Addr> {
         self.paths.keys()

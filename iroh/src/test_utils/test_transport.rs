@@ -1314,6 +1314,23 @@ mod tests {
         conn.paths().iter().any(|p| p.remote_addr().is_custom())
     }
 
+    #[tokio::test]
+    #[traced_test]
+    async fn test_new_relay_connection_opens_a_known_custom_address() -> Result<()> {
+        let (relay_map, relay_url, _guard) = run_relay_server().await?;
+        let (held, second, _dropped, router, _ep1) =
+            new_relay_connection_after_a_learned_custom_address(relay_map, relay_url, true).await?;
+        assert!(
+            wait_for(10, || has_custom_path(&second)).await,
+            "paths: {:?}",
+            second.paths()
+        );
+        second.close(0u32.into(), b"done");
+        held.close(0u32.into(), b"done");
+        router.shutdown().await.anyerr()?;
+        Ok(())
+    }
+
     /// The cost of an address that nothing answers: the connection works, it loses no path id
     /// to it, and the challenges slow down.
     #[tokio::test]
