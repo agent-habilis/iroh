@@ -353,7 +353,7 @@ impl CustomEndpoint for TestTransport {
 
 #[cfg(test)]
 mod tests {
-    use std::{sync::Arc, time::Duration};
+    use std::{net::SocketAddr, sync::Arc, time::Duration};
 
     use iroh_relay::RelayMap;
     use n0_error::{Result, StdResultExt};
@@ -375,10 +375,10 @@ mod tests {
 
     impl ProtocolHandler for Echo {
         async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
-            let (mut send, mut recv) = connection.accept_bi().await?;
-            tokio::io::copy(&mut recv, &mut send).await?;
-            send.finish()?;
-            connection.closed().await;
+            while let Ok((mut send, mut recv)) = connection.accept_bi().await {
+                tokio::io::copy(&mut recv, &mut send).await?;
+                send.finish()?;
+            }
             Ok(())
         }
     }
@@ -1834,5 +1834,388 @@ mod tests {
     #[traced_test]
     async fn test_late_relay_becomes_a_path_after_a_join_with_dead_relays() -> Result<()> {
         late_address_after_a_join_with_dead_relays(LateAddress::Relay).await
+    }
+
+    fn custom_only(id: EndpointId) -> EndpointAddr {
+        EndpointAddr::from_parts(id, [TransportAddr::Custom(to_custom_addr(id))])
+    }
+
+    /// The known custom address of a remote is opened on each new relay connection. A removed
+    /// one is not.
+    #[tokio::test]
+    #[traced_test]
+    async fn test_a_new_connection_does_not_open_a_removed_custom_address() -> Result<()> {
+        let (relay_map, relay_url, _guard) = run_relay_server().await?;
+        let network = TestNetwork::new();
+        let s1 = SecretKey::generate();
+        let s2 = SecretKey::generate();
+        let config = EndpointConfig::default().with_relay(relay_map);
+        let t1 = network.create_transport(s1.public())?;
+        let t2 = network.create_transport(s2.public())?;
+        let ep1 = endpoint_builder(s1, t1, config.clone()).bind().await?;
+        let ep2 = endpoint_builder(s2.clone(), t2, config).bind().await?;
+        ep1.online().await;
+        ep2.online().await;
+        let router = Router::builder(ep2.clone()).accept(ECHO_ALPN, Echo).spawn();
+        let relay_only = EndpointAddr::new(s2.public()).with_relay_url(relay_url.clone());
+
+        let held = ep1
+            .connect(relay_and_custom(&relay_url, s2.public()), ECHO_ALPN)
+            .await?;
+        assert!(
+            wait_for(10, || has_custom_path(&held)).await,
+            "{:?}",
+            held.paths()
+        );
+        ep1.remove_endpoint_addr(custom_only(s2.public())).await;
+        assert!(
+            wait_for(10, || !has_custom_path(&held)).await,
+            "{:?}",
+            held.paths()
+        );
+        verify_echo(&held, b"held").await?;
+
+        let next = ep1.connect(relay_only, ECHO_ALPN).await?;
+        assert!(
+            !wait_for(3, || has_custom_path(&next)).await,
+            "{:?}",
+            next.paths()
+        );
+        assert!(!has_custom_path(&held), "{:?}", held.paths());
+
+        held.close(0u32.into(), b"done");
+        next.close(0u32.into(), b"done");
+        router.shutdown().await.anyerr()?;
+        Ok(())
+    }
+
+    /// The only path of a connection stays, even if its address is removed.
+    #[tokio::test]
+    #[traced_test]
+    async fn test_a_removed_address_keeps_the_last_path_of_a_connection() -> Result<()> {
+        let (relay_map, relay_url, _guard) = run_relay_server().await?;
+        let network = TestNetwork::new();
+        let s1 = SecretKey::generate();
+        let s2 = SecretKey::generate();
+        let config = EndpointConfig::default().with_relay(relay_map);
+        let t1 = network.create_transport(s1.public())?;
+        let t2 = network.create_transport(s2.public())?;
+        let ep1 = endpoint_builder(s1, t1, config.clone()).bind().await?;
+        let ep2 = endpoint_builder(s2.clone(), t2, config).bind().await?;
+        ep1.online().await;
+        ep2.online().await;
+        let router = Router::builder(ep2.clone()).accept(ECHO_ALPN, Echo).spawn();
+        let relay_only = EndpointAddr::new(s2.public()).with_relay_url(relay_url.clone());
+
+        let conn = ep1.connect(relay_only.clone(), ECHO_ALPN).await?;
+        ep1.remove_endpoint_addr(relay_only).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(
+            conn.paths().iter().any(|p| p.remote_addr().is_relay()),
+            "{:?}",
+            conn.paths()
+        );
+        verify_echo(&conn, b"still here").await?;
+
+        conn.close(0u32.into(), b"done");
+        router.shutdown().await.anyerr()?;
+        Ok(())
+    }
+
+    /// Of 2 connections, the one with another path closes the removed one at once. The other
+    /// keeps it until a dial names the relay, which then becomes its path.
+    #[tokio::test]
+    #[traced_test]
+    async fn test_a_kept_path_closes_when_another_path_is_established() -> Result<()> {
+        kept_path(false).await
+    }
+
+    /// A removed address that is named again before the second path comes stays.
+    #[tokio::test]
+    #[traced_test]
+    async fn test_a_kept_path_stays_if_its_address_is_named_again() -> Result<()> {
+        kept_path(true).await
+    }
+
+    /// An echo on a connection that lost its last path can wait for a long time.
+    async fn echo_within(conn: &Connection, msg: &[u8]) -> Result<()> {
+        match tokio::time::timeout(Duration::from_secs(10), verify_echo(conn, msg)).await {
+            Ok(result) => result,
+            Err(_) => panic!("no echo in 10 s: {:?}", conn.paths()),
+        }
+    }
+
+    async fn kept_path(named_again: bool) -> Result<()> {
+        let (relay_map, relay_url, _guard) = run_relay_server().await?;
+        let network = TestNetwork::new();
+        let s1 = SecretKey::generate();
+        let s2 = SecretKey::generate();
+        let config = EndpointConfig::default().with_relay(relay_map);
+        let t1 = network.create_transport(s1.public())?;
+        let t2 = network.create_transport(s2.public())?;
+        let ep1 = endpoint_builder(s1, t1, config.clone()).bind().await?;
+        let ep2 = endpoint_builder(s2.clone(), t2, config).bind().await?;
+        ep1.online().await;
+        ep2.online().await;
+        let router = Router::builder(ep2.clone()).accept(ECHO_ALPN, Echo).spawn();
+        let has_relay_path =
+            |conn: &Connection| conn.paths().iter().any(|p| p.remote_addr().is_relay());
+
+        // The dial of `double` comes first: a dial that names the relay opens it on each
+        // connection. Without `double`, no other open of the address takes it out of the kept set.
+        let double = if named_again {
+            None
+        } else {
+            let double = ep1
+                .connect(relay_and_custom(&relay_url, s2.public()), ECHO_ALPN)
+                .await?;
+            assert!(
+                wait_for(10, || has_custom_path(&double) && has_relay_path(&double)).await,
+                "{:?}",
+                double.paths()
+            );
+            Some(double)
+        };
+
+        let single = ep1.connect(custom_only(s2.public()), ECHO_ALPN).await?;
+        echo_within(&single, b"single").await?;
+        assert!(!has_relay_path(&single), "{:?}", single.paths());
+
+        ep1.remove_endpoint_addr(custom_only(s2.public())).await;
+        if let Some(double) = &double {
+            assert!(
+                wait_for(10, || !has_custom_path(double)).await,
+                "{:?}",
+                double.paths()
+            );
+        }
+        assert!(has_custom_path(&single), "{:?}", single.paths());
+
+        let relay = EndpointAddr::new(s2.public()).with_relay_url(relay_url.clone());
+        let named = if named_again {
+            relay_and_custom(&relay_url, s2.public())
+        } else {
+            relay
+        };
+        ep1.inner()
+            .anyerr()?
+            .resolve_remote(named)
+            .await
+            .anyerr()?
+            .anyerr()?;
+        assert!(
+            wait_for(10, || has_relay_path(&single)).await,
+            "{:?}",
+            single.paths()
+        );
+        let gone = wait_for(3, || !has_custom_path(&single)).await;
+        assert_eq!(gone, !named_again, "{:?}", single.paths());
+        echo_within(&single, b"after").await?;
+
+        single.close(0u32.into(), b"done");
+        if let Some(double) = double {
+            double.close(0u32.into(), b"done");
+        }
+        tokio::time::timeout(Duration::from_secs(10), router.shutdown())
+            .await
+            .anyerr()?
+            .anyerr()?;
+        Ok(())
+    }
+
+    /// A connection has 13 path ids and each open takes 1. A removed path gives its id back, so
+    /// 30 rounds of add and remove do not end them.
+    #[tokio::test]
+    #[traced_test]
+    async fn test_added_and_removed_addresses_do_not_end_the_path_ids() -> Result<()> {
+        let (relay_map, relay_url, _guard) = run_relay_server().await?;
+        let network = TestNetwork::new();
+        let s1 = SecretKey::generate();
+        let s2 = SecretKey::generate();
+        let config = EndpointConfig::default().with_relay(relay_map);
+        let t1 = network.create_transport(s1.public())?;
+        let t2 = network.create_transport(s2.public())?;
+        let ep1 = endpoint_builder(s1, t1, config.clone()).bind().await?;
+        let ep2 = endpoint_builder(s2.clone(), t2, config).bind().await?;
+        ep1.online().await;
+        ep2.online().await;
+        let router = Router::builder(ep2.clone()).accept(ECHO_ALPN, Echo).spawn();
+        let relay_only = EndpointAddr::new(s2.public()).with_relay_url(relay_url.clone());
+
+        let conn = ep1.connect(relay_only, ECHO_ALPN).await?;
+        for round in 0..30 {
+            ep1.inner()
+                .anyerr()?
+                .resolve_remote(relay_and_custom(&relay_url, s2.public()))
+                .await
+                .anyerr()?
+                .anyerr()?;
+            assert!(
+                wait_for(10, || has_custom_path(&conn)).await,
+                "round {round}: no custom path: {:?}",
+                conn.paths()
+            );
+            for path in conn.paths().iter().filter(|p| p.remote_addr().is_custom()) {
+                info!(round, path_id = %path.id(), "custom path");
+            }
+            ep1.remove_endpoint_addr(custom_only(s2.public())).await;
+            assert!(
+                wait_for(10, || !has_custom_path(&conn)).await,
+                "round {round}: the path stays"
+            );
+        }
+
+        conn.close(0u32.into(), b"done");
+        router.shutdown().await.anyerr()?;
+        Ok(())
+    }
+
+    /// An open that is not answered yet must not bring a removed address back.
+    #[tokio::test]
+    #[traced_test]
+    async fn test_a_removed_pending_custom_path_does_not_come_back() -> Result<()> {
+        let (relay_map, relay_url, _guard) = run_relay_server().await?;
+        let network = TestNetwork::new();
+        let open = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let dropped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let bind = |key: SecretKey| {
+            let inner = network.create_transport(key.public())?;
+            n0_error::Ok(
+                Endpoint::builder(presets::N0)
+                    .secret_key(key)
+                    .relay_mode(RelayMode::Custom(relay_map.clone()))
+                    .ca_tls_config(crate::tls::CaTlsConfig::insecure_skip_verify())
+                    .add_custom_transport(Arc::new(Gate {
+                        open: open.clone(),
+                        dropped: dropped.clone(),
+                        targets: Default::default(),
+                        inner,
+                    }))
+                    .clear_ip_transports(),
+            )
+        };
+        let s2 = SecretKey::generate();
+        let ep1 = bind(SecretKey::generate())?.bind().await?;
+        let ep2 = bind(s2.clone())?.bind().await?;
+        ep1.online().await;
+        ep2.online().await;
+        let router = Router::builder(ep2.clone()).accept(ECHO_ALPN, Echo).spawn();
+        let relay_only = EndpointAddr::new(s2.public()).with_relay_url(relay_url.clone());
+
+        let conn = ep1.connect(relay_only, ECHO_ALPN).await?;
+        // An open before the remote issued ids for it waits, and sends nothing.
+        verify_echo(&conn, b"ids").await?;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let sent = conn.stats().frame_tx.path_challenge;
+        ep1.inner()
+            .anyerr()?
+            .resolve_remote(relay_and_custom(&relay_url, s2.public()))
+            .await
+            .anyerr()?
+            .anyerr()?;
+        assert!(
+            wait_for(5, || conn.stats().frame_tx.path_challenge > sent).await,
+            "the open is not sent"
+        );
+        ep1.remove_endpoint_addr(custom_only(s2.public())).await;
+        open.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            !wait_for(3, || has_custom_path(&conn)).await,
+            "{:?}",
+            conn.paths()
+        );
+        assert!(
+            conn.stats().frame_tx.path_abandon > 0,
+            "the pending path is not closed"
+        );
+        verify_echo(&conn, b"relay").await?;
+
+        conn.close(0u32.into(), b"done");
+        router.shutdown().await.anyerr()?;
+        Ok(())
+    }
+
+    /// Answers when it gets a permit, as a slow lookup does.
+    #[derive(Debug, Clone)]
+    struct HeldLookup {
+        answer: Arc<tokio::sync::Semaphore>,
+        addrs: Vec<SocketAddr>,
+    }
+
+    impl AddressLookup for HeldLookup {
+        fn resolve(
+            &self,
+            endpoint_id: EndpointId,
+        ) -> Option<n0_future::stream::Boxed<Result<Item, crate::address_lookup::Error>>> {
+            let data = EndpointData::from_iter(self.addrs.iter().copied().map(TransportAddr::Ip));
+            let item = Item::new(EndpointInfo { endpoint_id, data }, "held lookup", None);
+            let answer = self.answer.clone();
+            Some(Box::pin(n0_future::stream::once_future(async move {
+                answer.acquire().await.expect("open").forget();
+                Ok(item)
+            })))
+        }
+    }
+
+    /// Removes an address while a lookup that gives it runs, then lets the lookup answer.
+    /// Returns whether the address is known after that.
+    async fn known_after_a_late_lookup_answer(named_again: bool) -> Result<bool> {
+        let old: SocketAddr = "127.0.0.1:1111".parse().anyerr()?;
+        let new: SocketAddr = "127.0.0.1:2222".parse().anyerr()?;
+        let marker: SocketAddr = "127.0.0.1:3333".parse().anyerr()?;
+        let lookup = HeldLookup {
+            answer: Arc::new(tokio::sync::Semaphore::new(0)),
+            addrs: vec![old, marker],
+        };
+        let ep = Endpoint::builder(presets::Minimal)
+            .address_lookup(lookup.clone())
+            .bind()
+            .await?;
+        let remote = SecretKey::generate().public();
+        async fn name(ep: &Endpoint, remote: EndpointId, addr: SocketAddr) -> Result<()> {
+            ep.inner()
+                .anyerr()?
+                .resolve_remote(EndpointAddr::new(remote).with_ip_addr(addr))
+                .await
+                .anyerr()?
+                .anyerr()?;
+            Ok(())
+        }
+        name(&ep, remote, new).await?;
+        ep.remove_endpoint_addr(EndpointAddr::new(remote).with_ip_addr(old))
+            .await;
+        if named_again {
+            name(&ep, remote, old).await?;
+        }
+        lookup.answer.add_permits(1);
+
+        let known = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let info = ep.remote_info(remote).await.expect("the remote");
+                let knows = |addr| info.addrs().any(|a| a.addr() == &TransportAddr::Ip(addr));
+                if knows(marker) {
+                    break knows(old);
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .anyerr()?;
+        ep.close().await;
+        Ok(known)
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn test_a_running_lookup_does_not_bring_a_removed_address_back() -> Result<()> {
+        assert!(!known_after_a_late_lookup_answer(false).await?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn test_an_address_named_again_during_a_lookup_is_known() -> Result<()> {
+        assert!(known_after_a_late_lookup_answer(true).await?);
+        Ok(())
     }
 }

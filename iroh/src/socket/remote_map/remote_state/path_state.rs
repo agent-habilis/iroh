@@ -103,15 +103,7 @@ impl RemotePathState {
     pub(super) fn abandoned_path(&mut self, addr: &transports::Addr) {
         if let Some(state) = self.paths.get_mut(addr) {
             if matches!(state.status, PathStatus::Open) {
-                match addr {
-                    transports::Addr::Ip(_) => self.metrics.transport_ip_paths_removed.inc(),
-                    transports::Addr::Relay(_, _) => {
-                        self.metrics.transport_relay_paths_removed.inc()
-                    }
-                    transports::Addr::Custom(_) => {
-                        self.metrics.transport_custom_paths_removed.inc()
-                    }
-                };
+                count_removed(&self.metrics, addr);
             }
             match state.status {
                 PathStatus::Open | PathStatus::Inactive(_) => {
@@ -205,6 +197,15 @@ impl RemotePathState {
         self.paths.keys()
     }
 
+    /// Forgets an address. The close of its path finds no entry later, so it is counted here.
+    pub(super) fn remove(&mut self, addr: &transports::Addr) {
+        if let Some(state) = self.paths.remove(addr)
+            && matches!(state.status, PathStatus::Open)
+        {
+            count_removed(&self.metrics, addr);
+        }
+    }
+
     /// Returns whether this stores any addresses.
     pub(super) fn is_empty(&self) -> bool {
         self.paths.is_empty()
@@ -237,6 +238,14 @@ impl RemotePathState {
     pub(super) fn prune_paths(&mut self) {
         prune_non_relay_paths(&mut self.paths);
     }
+}
+
+fn count_removed(metrics: &SocketMetrics, addr: &transports::Addr) {
+    match addr {
+        transports::Addr::Ip(_) => metrics.transport_ip_paths_removed.inc(),
+        transports::Addr::Relay(_, _) => metrics.transport_relay_paths_removed.inc(),
+        transports::Addr::Custom(_) => metrics.transport_custom_paths_removed.inc(),
+    };
 }
 
 /// The state of a single path to the remote endpoint.
@@ -361,6 +370,18 @@ mod tests {
             sources: HashMap::new(),
             status: PathStatus::Unusable,
         }
+    }
+
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn a_removed_open_path_counts_as_removed() {
+        let metrics = Arc::new(SocketMetrics::default());
+        let mut state = RemotePathState::new(metrics.clone());
+        state.insert_open_path(ip_addr(1), Source::Connection);
+        state.remove(&ip_addr(1));
+        state.abandoned_path(&ip_addr(1));
+        assert_eq!(metrics.transport_ip_paths_added.get(), 1);
+        assert_eq!(metrics.transport_ip_paths_removed.get(), 1);
     }
 
     #[test]

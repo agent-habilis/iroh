@@ -166,8 +166,8 @@ struct State {
     pending_open_paths: VecDeque<transports::FourTuple>,
     /// The idle timeout of each path that is not established yet, taken off it at its open.
     unarmed_paths: std::collections::HashMap<(ConnId, PathId), Duration>,
-    /// The custom paths that were opened and are not known to be established or gone.
-    custom_opens: std::collections::HashMap<(ConnId, PathId), transports::FourTuple>,
+    /// The paths that were opened and are not known to be established or gone.
+    pending_opens: std::collections::HashMap<(ConnId, PathId), transports::FourTuple>,
 
     // Internal state - address lookup
     //
@@ -176,6 +176,14 @@ struct State {
 
     /// The path selector used to pick the preferred path among the candidates.
     path_selector: Arc<dyn PathSelector>,
+
+    /// The addresses that were removed while the current Address Lookup stream runs. A result
+    /// of that stream can be older than the removal.
+    removed_in_lookup: std::collections::HashSet<transports::Addr>,
+
+    /// The removed addresses to which a connection still has a path, because it had no other
+    /// established one. No path selection takes them.
+    removed_kept: std::collections::HashSet<transports::Addr>,
 }
 
 impl RemoteStateActor {
@@ -206,7 +214,9 @@ impl RemoteStateActor {
                 scheduled_open_path: None,
                 pending_open_paths: VecDeque::new(),
                 unarmed_paths: Default::default(),
-                custom_opens: Default::default(),
+                pending_opens: Default::default(),
+                removed_in_lookup: Default::default(),
+                removed_kept: Default::default(),
                 address_lookup_stream: None,
                 path_selector,
             },
@@ -377,6 +387,10 @@ impl RemoteStateActor {
                     self.open_path_on_all_conns(&addr);
                 }
             }
+            RemoteStateMessage::RemoveAddrs(addrs, tx) => {
+                self.handle_msg_remove_addrs(addrs);
+                tx.send(()).ok();
+            }
             RemoteStateMessage::RemoteInfo(tx) => {
                 let addrs = self.state.paths.to_remote_addrs();
                 let info = RemoteInfo {
@@ -484,6 +498,47 @@ impl RemoteStateActor {
         tx.send(path_state_receiver).ok();
     }
 
+    /// Handles [`RemoteStateMessage::RemoveAddrs`].
+    fn handle_msg_remove_addrs(&mut self, addrs: BTreeSet<TransportAddr>) {
+        let addrs: Vec<_> = to_transports_addr(self.state.endpoint_id, addrs).collect();
+        let removed = |tuple: &transports::FourTuple| addrs.contains(&tuple.remote());
+
+        for addr in &addrs {
+            self.state.paths.remove(addr);
+        }
+        if self.state.address_lookup_stream.is_some() {
+            self.state.removed_in_lookup.extend(addrs.iter().cloned());
+        }
+        self.state.pending_open_paths.retain(|addr| !removed(addr));
+        if self.state.selected_path.as_ref().is_some_and(removed) {
+            self.state.selected_path = None;
+        }
+
+        for (conn_id, conn_state) in self.connections.iter_mut() {
+            let Some(conn) = conn_state.handle.upgrade() else {
+                continue;
+            };
+            // An open that is not established yet would bring the address back if the remote
+            // answered it.
+            let pending = self
+                .state
+                .pending_opens
+                .iter()
+                .filter(|((id, path_id), addr)| {
+                    id == conn_id && removed(addr) && !conn_state.paths.contains_key(path_id)
+                })
+                .map(|((_, path_id), _)| *path_id)
+                .collect::<Vec<_>>();
+            for path_id in pending {
+                close_path(*conn_id, conn_state, &conn, path_id);
+            }
+            let kept = close_established(*conn_id, conn_state, &conn, removed);
+            self.state.removed_kept.extend(kept);
+        }
+        self.forget_unused_removed();
+        self.select_path();
+    }
+
     /// Handles [`RemoteStateMessage::NetworkChange`].
     fn handle_msg_network_change(&mut self, is_major: bool) {
         // Ping all the paths so loss-detection starts ASAP.
@@ -515,11 +570,12 @@ impl RemoteStateActor {
         );
 
         self.state.unarmed_paths.retain(|(id, _), _| *id != conn_id);
-        self.state.custom_opens.retain(|(id, _), _| *id != conn_id);
+        self.state.pending_opens.retain(|(id, _), _| *id != conn_id);
         if let Some(conn_state) = self.connections.remove(&conn_id) {
             self.state.metrics.num_conns_closed.inc();
             conn_state.path_state.close(closed);
         }
+        self.forget_unused_removed();
         if self.connections.is_empty() {
             trace!("last connection closed - clearing selected_path");
             self.state.selected_path = None;
@@ -623,6 +679,10 @@ impl RemoteStateActor {
         trace!("path event");
         match event {
             NoqPathEvent::Established { id: path_id, .. } => {
+                // The event can be older than the close of the path.
+                if conn_state.closing.contains(&path_id) {
+                    return;
+                }
                 let Some(path) = conn.path(path_id) else {
                     trace!("path open event for unknown path");
                     return;
@@ -630,11 +690,19 @@ impl RemoteStateActor {
 
                 self.state
                     .register_and_configure_path(conn_id, conn_state, &path);
+                // A removed path that stayed because it was the only one can close now.
+                let kept = &self.state.removed_kept;
+                if !kept.is_empty() {
+                    close_established(conn_id, conn_state, &conn, |tuple| {
+                        kept.contains(&tuple.remote())
+                    });
+                    self.forget_unused_removed();
+                }
                 self.select_path();
             }
             NoqPathEvent::Abandoned { id, reason, .. } => {
                 self.state.unarmed_paths.remove(&(conn_id, id));
-                self.state.custom_opens.remove(&(conn_id, id));
+                self.state.pending_opens.remove(&(conn_id, id));
                 // Remove abandoned path from the conn state.
                 let Some(network_path) = conn_state.remove_path(&id, &conn) else {
                     debug!(%id, "path not in path_id_map");
@@ -662,6 +730,8 @@ impl RemoteStateActor {
                     %network_path,
                     ?reason
                 );
+
+                self.forget_unused_removed();
 
                 // If the remote closed our selected path, select a new one.
                 self.select_path();
@@ -696,6 +766,8 @@ impl RemoteStateActor {
 
         if let Some(addr) = selected_addr
             && self.state.selected_path.as_ref() != Some(&addr)
+            // The last path of a connection can run to a removed address. A dial must not.
+            && !self.state.removed_kept.contains(&addr.remote())
         {
             let prev_remote = self.state.selected_path.replace(addr.clone());
             event!(
@@ -785,6 +857,16 @@ impl RemoteStateActor {
             // Record the new selected path in the path watcher.
             conn_state.path_state.record_selected(&selected);
         }
+    }
+
+    /// Forgets each removed address to which no connection has a path any more.
+    fn forget_unused_removed(&mut self) {
+        let connections = &self.connections;
+        self.state.removed_kept.retain(|addr| {
+            connections
+                .values()
+                .any(|conn| conn.live_paths().any(|(_, a)| a.remote() == *addr))
+        });
     }
 
     fn open_path_on_all_conns(&mut self, open_addr: &transports::FourTuple) {
@@ -926,6 +1008,10 @@ impl State {
             .filter(|addr| !matches!(addr, transports::Addr::Ip(_)))
             .map(|addr| transports::FourTuple::from_remote(addr.clone()))
             .collect();
+        for addr in &addrs {
+            self.removed_in_lookup.remove(addr);
+            self.removed_kept.remove(addr);
+        }
         self.paths.insert_multiple(addrs.into_iter(), Source::App);
         self.paths.resolve_remote(tx);
         // Start Address Lookup if we have no selected path.
@@ -965,6 +1051,7 @@ impl State {
             None => {
                 self.paths.address_lookup_finished(Ok(()));
                 self.address_lookup_stream = None;
+                self.removed_in_lookup.clear();
             }
             Some(Err(err)) => {
                 if let AddressLookupFailed::NoServiceConfigured { .. } = err {
@@ -974,6 +1061,7 @@ impl State {
                 }
                 self.paths.address_lookup_finished(Err(err));
                 self.address_lookup_stream = None;
+                self.removed_in_lookup.clear();
             }
             Some(Ok(item)) => {
                 if item.endpoint_id() != self.endpoint_id {
@@ -986,7 +1074,11 @@ impl State {
                         name: item.provenance().to_string(),
                     };
                     let addrs =
-                        to_transports_addr(self.endpoint_id, item.into_endpoint_addr().addrs);
+                        to_transports_addr(self.endpoint_id, item.into_endpoint_addr().addrs)
+                            .filter(|addr| !self.removed_in_lookup.contains(addr))
+                            .inspect(|addr| {
+                                self.removed_kept.remove(addr);
+                            });
                     self.paths.insert_multiple(addrs, source);
                 }
             }
@@ -1064,6 +1156,10 @@ impl State {
             path_id=%path.id(),
             %network_path,
         );
+        // A path that the remote opens from a removed address makes it known again.
+        if !conn_state.paths.contains_key(&path.id()) {
+            self.removed_kept.remove(&network_path.remote());
+        }
         conn_state.add_open_path(network_path.clone(), path.id(), &self.metrics);
         if let Some(configured) = self.unarmed_paths.remove(&(conn_id, path.id()))
             && let Err(e) = path.set_max_idle_timeout(Some(configured))
@@ -1136,10 +1232,15 @@ impl State {
         match fut.path_id() {
             Some(path_id) => {
                 trace!(%conn_id, %path_id, ?path_status, "opening new path");
+                self.pending_opens
+                    .insert((conn_id, path_id), open_4tuple.clone());
                 if transport.is_some() {
-                    self.custom_opens
-                        .insert((conn_id, path_id), open_4tuple.clone());
-                    trace!(custom_opens = self.custom_opens.len(), "custom path opened");
+                    let custom_opens = self
+                        .pending_opens
+                        .values()
+                        .filter(|addr| custom_transport(addr).is_some())
+                        .count();
+                    trace!(custom_opens, "custom path opened");
                 }
                 // An open that times out uses its path id for good. A custom path has no timer, so
                 // it stays pending, and the next open of the address finds it. A relay or IP open
@@ -1187,7 +1288,7 @@ impl State {
         self.pending_open_paths
             .retain(|addr| addr == next || custom_transport(addr) != Some(transport));
         let older = self
-            .custom_opens
+            .pending_opens
             .iter()
             .filter(|((id, _), addr)| {
                 *id == conn_id && *addr != next && custom_transport(addr) == Some(transport)
@@ -1210,7 +1311,7 @@ impl State {
                     }
                 }
             }
-            self.custom_opens.remove(&(conn_id, path_id));
+            self.pending_opens.remove(&(conn_id, path_id));
         }
     }
 
@@ -1234,6 +1335,49 @@ impl State {
             .map(|d| d.addr)
             .collect()
     }
+}
+
+fn close_path(
+    conn_id: ConnId,
+    conn_state: &mut ConnectionState,
+    conn: &noq::Connection,
+    path_id: PathId,
+) {
+    let Some(path) = conn.path(path_id) else {
+        return;
+    };
+    match path.close() {
+        Ok(()) | Err(noq_proto::ClosePathError::ClosedPath) => {
+            conn_state.closing.insert(path_id);
+        }
+        Err(err) => debug!(%conn_id, %path_id, ?err, "could not close a removed path"),
+    }
+}
+
+/// Closes the established paths of a connection that `removed` matches, but never the last
+/// established one. Returns the addresses of the paths that stay.
+fn close_established(
+    conn_id: ConnId,
+    conn_state: &mut ConnectionState,
+    conn: &noq::Connection,
+    removed: impl Fn(&transports::FourTuple) -> bool,
+) -> Vec<transports::Addr> {
+    let matching = conn_state
+        .live_paths()
+        .filter(|(_, tuple)| removed(tuple))
+        .map(|(path_id, tuple)| (*path_id, tuple.remote()))
+        .collect::<Vec<_>>();
+    for (path_id, _) in &matching {
+        // noq counts a pending path as open, so it does not protect the last established one.
+        if conn_state.live_paths().count() > 1 {
+            close_path(conn_id, conn_state, conn, *path_id);
+        }
+    }
+    matching
+        .into_iter()
+        .filter(|(path_id, _)| !conn_state.closing.contains(path_id))
+        .map(|(_, addr)| addr)
+        .collect()
 }
 
 /// Updates QNT's candidate addresses to be the current set of direct addresses.
@@ -1334,6 +1478,9 @@ pub(crate) enum RemoteStateMessage {
         BTreeSet<TransportAddr>,
         oneshot::Sender<Result<(), AddressLookupFailed>>,
     ),
+    /// Forgets these transport addresses of the remote, and closes the paths that run to them.
+    #[debug("RemoveAddrs(..)")]
+    RemoveAddrs(BTreeSet<TransportAddr>, oneshot::Sender<()>),
     /// Returns information about the remote.
     ///
     /// This currently only includes a list of all known transport addresses for the remote.

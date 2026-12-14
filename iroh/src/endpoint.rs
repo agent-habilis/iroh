@@ -1717,6 +1717,25 @@ impl Endpoint {
         self.inner.remote_info(endpoint_id).await
     }
 
+    /// Takes the transport addresses of `addr` out of what the endpoint knows about the remote
+    /// `addr.id`.
+    ///
+    /// A dial that follows does not try them, and the paths of the live connections to them are
+    /// closed. A connection keeps the path to such an address only while it has no other
+    /// established path.
+    ///
+    /// Nothing keeps an address from coming back: a later Address Lookup, a later dial that names
+    /// it, a path that the remote opens from it, or a hole punch to an address that the remote
+    /// advertises makes it known again. So change the source of the address before this call. An
+    /// Address Lookup that runs during this call does not bring the address back. An address
+    /// that is not known, and a remote that the endpoint knows nothing about, are not an error.
+    pub async fn remove_endpoint_addr(&self, addr: impl Into<EndpointAddr>) {
+        if self.is_closed() {
+            return;
+        }
+        self.inner.remove_remote_addrs(addr.into()).await;
+    }
+
     // # Methods for less common state updates.
 
     /// Notifies the system of potential network changes.
@@ -2172,7 +2191,9 @@ mod tests {
     use iroh_dns::endpoint_info::UserData;
     use iroh_relay::{RelayConfig, RelayQuicConfig, server::Access, tls::CaTlsConfig};
     use n0_error::{AnyError as Error, Result, StackResultExt, StdResultExt};
-    use n0_future::{BufferedStreamExt, StreamExt, future::now_or_never, stream, time};
+    use n0_future::{
+        BufferedStreamExt, StreamExt, future::now_or_never, stream, task::AbortOnDropHandle, time,
+    };
     use n0_tracing_test::traced_test;
     use n0_watcher::Watcher;
     use noq::PathStats;
@@ -4401,6 +4422,93 @@ mod tests {
             "{err}"
         );
 
+        Ok(())
+    }
+
+    /// Forwards to `to`, and holds each datagram of the dialer back for 200 ms, so that the other
+    /// address of a dial always answers first.
+    async fn slow_forwarder(to: SocketAddr) -> Result<(SocketAddr, AbortOnDropHandle<()>)> {
+        let socket = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.anyerr()?);
+        let addr = socket.local_addr().anyerr()?;
+        let task = tokio::spawn(async move {
+            let mut buf = vec![0; 65536];
+            let mut dialer = None;
+            while let Ok((len, from)) = socket.recv_from(&mut buf).await {
+                if from == to {
+                    if let Some(dialer) = dialer {
+                        socket.send_to(&buf[..len], dialer).await.ok();
+                    }
+                    continue;
+                }
+                dialer = Some(from);
+                let (socket, datagram) = (socket.clone(), buf[..len].to_vec());
+                tokio::spawn(async move {
+                    time::sleep(Duration::from_millis(200)).await;
+                    socket.send_to(&datagram, to).await.ok();
+                });
+            }
+        });
+        Ok((addr, AbortOnDropHandle::new(task)))
+    }
+
+    /// The remote moved, and another endpoint took its old port.
+    #[tokio::test]
+    #[traced_test]
+    async fn test_a_removed_address_does_not_fail_the_dial_after_a_move() -> Result {
+        let local = |builder: super::Builder| {
+            builder
+                .clear_ip_transports()
+                .bind_addr("127.0.0.1:0")
+                .expect("valid address")
+        };
+        let target = local(Endpoint::builder(presets::Minimal).alpns(vec![TEST_ALPN.to_vec()]))
+            .bind()
+            .await?;
+        let foreign = local(Endpoint::builder(presets::Minimal).alpns(vec![TEST_ALPN.to_vec()]))
+            .bind()
+            .await?;
+        let client = local(Endpoint::builder(presets::Minimal)).bind().await?;
+        let serve = |endpoint: Endpoint| {
+            AbortOnDropHandle::new(tokio::spawn(async move {
+                while let Some(incoming) = endpoint.accept().await {
+                    tokio::spawn(async move {
+                        if let Ok(conn) = incoming.await {
+                            conn.closed().await;
+                        }
+                    });
+                }
+            }))
+        };
+        let _target = serve(target.clone());
+        let _foreign = serve(foreign.clone());
+        let udp_addr = |endpoint: &Endpoint| {
+            endpoint
+                .bound_sockets()
+                .into_iter()
+                .find(|addr| addr.is_ipv4())
+                .expect("an IPv4 socket")
+        };
+        let old = udp_addr(&foreign);
+        let (new, _forwarder) = slow_forwarder(udp_addr(&target)).await?;
+        let dial = |addr: SocketAddr| {
+            let addr = EndpointAddr::new(target.id()).with_ip_addr(addr);
+            time::timeout(Duration::from_secs(5), client.connect(addr, TEST_ALPN))
+        };
+
+        let before = dial(old).await.std_context("the dial timed out")?;
+        assert!(before.is_err(), "the foreign endpoint has another key");
+        client
+            .remove_endpoint_addr(EndpointAddr::new(target.id()).with_ip_addr(old))
+            .await;
+        let conn = dial(new)
+            .await
+            .std_context("the dial timed out")?
+            .std_context("the dial after the move failed")?;
+        conn.close(0u8.into(), b"");
+
+        client.close().await;
+        foreign.close().await;
+        target.close().await;
         Ok(())
     }
 }
