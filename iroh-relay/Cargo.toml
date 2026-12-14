@@ -47,8 +47,8 @@ postcard = { version = "1.1", default-features = false, features = [
     "use-std",
     "experimental-derive",
 ] }
-noq = { version = "1.7.0", git = "https://github.com/agent-habilis/noq", rev = "b96bdff333e8c2ae34b449b4dc2421799f2effe6", default-features = false, features = ["rustls"] }
-noq-proto = { version = "1.7.0", git = "https://github.com/agent-habilis/noq", rev = "b96bdff333e8c2ae34b449b4dc2421799f2effe6", default-features = false }
+noq = { version = "1.7.0", git = "https://github.com/agent-habilis/noq", rev = "e833b9fb0da82eb059ffb0128f7171dd6c9e1100", default-features = false, features = ["rustls"] }
+noq-proto = { version = "1.7.0", git = "https://github.com/agent-habilis/noq", rev = "e833b9fb0da82eb059ffb0128f7171dd6c9e1100", default-features = false }
 rand = "0.10"
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
 rustls = { version = "0.23.46", default-features = false }
