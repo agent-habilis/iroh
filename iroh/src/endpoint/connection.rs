@@ -1238,7 +1238,7 @@ impl Connection<HandshakeCompleted> {
         self.inner.side()
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "unstable-custom-transports"))]
     pub(crate) fn noq(&self) -> &noq::Connection {
         &self.inner
     }
