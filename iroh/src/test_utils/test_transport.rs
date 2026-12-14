@@ -34,6 +34,7 @@ pub const TEST_TRANSPORT_ID: u64 = 0x20;
 pub(crate) struct Packet {
     pub(crate) data: Bytes,
     pub(crate) from: CustomAddr,
+    pub(crate) to: CustomAddr,
 }
 
 /// A test transport for use with [`TestNetwork`].
@@ -85,12 +86,30 @@ impl Preset for Arc<TestTransport> {
 #[derive(Debug, Clone, Default)]
 pub struct TestNetwork {
     inner: Arc<Mutex<TestNetworkInner>>,
+    transport_id: Option<u64>,
 }
 
 impl TestNetwork {
     /// Creates a new empty test network.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A network whose transports have this id, for a test with 2 custom transports.
+    #[cfg(test)]
+    pub(crate) fn with_transport_id(id: u64) -> Self {
+        Self {
+            transport_id: Some(id),
+            ..Default::default()
+        }
+    }
+
+    fn transport_id(&self) -> u64 {
+        self.transport_id.unwrap_or(TEST_TRANSPORT_ID)
+    }
+
+    fn custom_addr(&self, endpoint: EndpointId) -> CustomAddr {
+        CustomAddr::from((self.transport_id(), &endpoint.as_bytes()[..]))
     }
 
     /// Creates an address lookup service for this network.
@@ -104,7 +123,7 @@ impl TestNetwork {
     ///
     /// Returns an error if the ID already exists in the network.
     pub fn create_transport(&self, id: EndpointId) -> io::Result<Arc<TestTransport>> {
-        let id_custom = to_custom_addr(id);
+        let id_custom = self.custom_addr(id);
         let mut guard = self.inner.lock().expect("poisoned");
         if guard.channels.contains_key(&id) {
             return Err(io::Error::other("endpoint ID already exists in network"));
@@ -148,7 +167,7 @@ impl AddressLookup for TestAddrLookup {
                 EndpointInfo {
                     endpoint_id,
                     data: EndpointData::from_iter([TransportAddr::Custom(CustomAddr::from_parts(
-                        TEST_TRANSPORT_ID,
+                        self.network.transport_id(),
                         endpoint_id.as_bytes(),
                     ))]),
                 },
@@ -172,20 +191,23 @@ pub fn to_custom_addr(endpoint: EndpointId) -> CustomAddr {
     CustomAddr::from((TEST_TRANSPORT_ID, &endpoint.as_bytes()[..]))
 }
 
-fn try_parse_custom_addr(addr: &CustomAddr) -> io::Result<EndpointId> {
-    if addr.id() != TEST_TRANSPORT_ID {
+fn try_parse_custom_addr(addr: &CustomAddr, transport_id: u64) -> io::Result<EndpointId> {
+    if addr.id() != transport_id {
         return Err(io::Error::other("unexpected transport id"));
     }
+    // 1 more byte names a second route to the same endpoint
     let key_bytes: &[u8; 32] = addr
         .data()
-        .try_into()
-        .map_err(|_| io::Error::other("wrong key length"))?;
+        .get(..32)
+        .filter(|_| addr.data().len() <= 33)
+        .and_then(|key| key.try_into().ok())
+        .ok_or_else(|| io::Error::other("wrong key length"))?;
     EndpointId::from_bytes(key_bytes).map_err(|_| io::Error::other("KeyParseError"))
 }
 
 impl TestSender {
     fn send_sync(&self, dst: &CustomAddr, packets: Vec<Packet>) -> io::Result<()> {
-        let to_id = try_parse_custom_addr(dst)?;
+        let to_id = try_parse_custom_addr(dst, self.network.transport_id())?;
         let guard = self.network.inner.lock().expect("poisoned");
         let (s, _) = guard
             .channels
@@ -212,14 +234,24 @@ impl TestSender {
         Ok(())
     }
 
-    fn split(&self, transmit: &Transmit) -> impl Iterator<Item = Packet> {
-        let from = to_custom_addr(self.id);
+    fn split(
+        &self,
+        transmit: &Transmit,
+        to: &CustomAddr,
+        src: Option<&CustomAddr>,
+    ) -> impl Iterator<Item = Packet> {
+        // a reply leaves from the route that the peer dialed
+        let from = src
+            .cloned()
+            .unwrap_or_else(|| self.network.custom_addr(self.id));
+        let to = to.clone();
         let segment_size = transmit.segment_size.unwrap_or(transmit.contents.len());
         transmit
             .contents
             .chunks(segment_size)
             .map(move |slice| Packet {
                 from: from.clone(),
+                to: to.clone(),
                 data: Bytes::copy_from_slice(slice),
             })
     }
@@ -227,17 +259,17 @@ impl TestSender {
 
 impl CustomSender for TestSender {
     fn is_valid_send_addr(&self, addr: &CustomAddr) -> bool {
-        addr.id() == TEST_TRANSPORT_ID
+        addr.id() == self.network.transport_id()
     }
 
     fn poll_send(
         &self,
         _cx: &mut std::task::Context,
         dst: &CustomAddr,
-        _src: Option<&CustomAddr>,
+        src: Option<&CustomAddr>,
         transmit: &Transmit<'_>,
     ) -> Poll<io::Result<()>> {
-        let packets = self.split(transmit).collect();
+        let packets = self.split(transmit, dst, src).collect();
         Poll::Ready(self.send_sync(dst, packets))
     }
 }
@@ -296,7 +328,8 @@ impl CustomEndpoint for TestTransport {
             if buf.len() < packet.data.len() {
                 break;
             }
-            let from = try_parse_custom_addr(&packet.from).expect("valid custom addr");
+            let from = try_parse_custom_addr(&packet.from, self.network.transport_id())
+                .expect("valid custom addr");
             info!(
                 "recv {} -> {}: copying {} bytes",
                 from.fmt_short(),
@@ -304,7 +337,7 @@ impl CustomEndpoint for TestTransport {
                 packet.data.len()
             );
             buf[..packet.data.len()].copy_from_slice(&packet.data);
-            *recv_info = RecvInfo::new(packet.from, Some(to_custom_addr(self.id)));
+            *recv_info = RecvInfo::new(packet.from, Some(packet.to));
             meta.len = packet.data.len();
             meta.stride = packet.data.len();
             count += 1;
@@ -748,6 +781,7 @@ mod tests {
     struct Gate<T> {
         open: Arc<std::sync::atomic::AtomicBool>,
         dropped: Arc<std::sync::atomic::AtomicUsize>,
+        targets: Arc<std::sync::Mutex<std::collections::BTreeSet<CustomAddr>>>,
         inner: T,
     }
 
@@ -756,6 +790,7 @@ mod tests {
             Ok(Box::new(Gate {
                 open: self.open.clone(),
                 dropped: self.dropped.clone(),
+                targets: self.targets.clone(),
                 inner: self.inner.bind()?,
             }))
         }
@@ -770,6 +805,7 @@ mod tests {
             Arc::new(Gate {
                 open: self.open.clone(),
                 dropped: self.dropped.clone(),
+                targets: self.targets.clone(),
                 inner: self.inner.create_sender(),
             })
         }
@@ -797,6 +833,7 @@ mod tests {
             src: Option<&CustomAddr>,
             transmit: &Transmit<'_>,
         ) -> std::task::Poll<io::Result<()>> {
+            self.targets.lock().expect("targets").insert(dst.clone());
             if !self.open.load(std::sync::atomic::Ordering::SeqCst) {
                 self.dropped
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -851,6 +888,7 @@ mod tests {
                     .add_custom_transport(Arc::new(Gate {
                         open: open.clone(),
                         dropped: dropped.clone(),
+                        targets: Default::default(),
                         inner,
                     }))
                     .clear_ip_transports(),
@@ -949,6 +987,7 @@ mod tests {
                     .add_custom_transport(Arc::new(Gate {
                         open: open.clone(),
                         dropped: dropped.clone(),
+                        targets: Default::default(),
                         inner,
                     }))
                     .clear_ip_transports(),
@@ -1145,6 +1184,7 @@ mod tests {
                     .add_custom_transport(Arc::new(Gate {
                         open: open.clone(),
                         dropped: Default::default(),
+                        targets: Default::default(),
                         inner,
                     }))
                     .clear_ip_transports(),
@@ -1189,6 +1229,444 @@ mod tests {
         }
         first.close(0u32.into(), b"done");
         second.close(0u32.into(), b"done");
+        router.shutdown().await.anyerr()?;
+        Ok(())
+    }
+
+    /// Keeps the relay selected while a custom path exists, so that a new connection sends its
+    /// Initial to the relay only.
+    #[derive(Debug)]
+    struct RelayFirst;
+
+    impl crate::socket::remote_map::PathSelector for RelayFirst {
+        fn select(
+            &self,
+            ctx: &crate::socket::remote_map::PathSelectionContext<'_>,
+        ) -> crate::socket::remote_map::PathSelection {
+            let mut selection = crate::socket::remote_map::PathSelection::none();
+            if let Some(path) = ctx.paths().min_by_key(|path| {
+                !matches!(
+                    path.network_path().remote(),
+                    crate::socket::transports::Addr::Relay(..)
+                )
+            }) {
+                selection.set(&path);
+            }
+            selection
+        }
+    }
+
+    /// A connection made after the custom address was learned, born on the relay, with a dial
+    /// that names the relay only. `open` says whether the custom transport delivers.
+    async fn new_relay_connection_after_a_learned_custom_address(
+        relay_map: RelayMap,
+        relay_url: iroh_base::RelayUrl,
+        open: bool,
+    ) -> Result<(
+        Connection,
+        Connection,
+        Arc<std::sync::atomic::AtomicUsize>,
+        Router,
+        Endpoint,
+    )> {
+        let network = TestNetwork::new();
+        let gate = Arc::new(std::sync::atomic::AtomicBool::new(open));
+        let dropped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let bind = |key: SecretKey| {
+            let inner = network.create_transport(key.public())?;
+            n0_error::Ok(
+                Endpoint::builder(presets::N0)
+                    .secret_key(key)
+                    .relay_mode(RelayMode::Custom(relay_map.clone()))
+                    .ca_tls_config(crate::tls::CaTlsConfig::insecure_skip_verify())
+                    .add_custom_transport(Arc::new(Gate {
+                        open: gate.clone(),
+                        dropped: dropped.clone(),
+                        targets: Default::default(),
+                        inner,
+                    }))
+                    .path_selector(Arc::new(RelayFirst))
+                    .clear_ip_transports(),
+            )
+        };
+        let s2 = SecretKey::generate();
+        let ep1 = bind(SecretKey::generate())?.bind().await?;
+        let ep2 = bind(s2.clone())?.bind().await?;
+        ep1.online().await;
+        ep2.online().await;
+        let router = Router::builder(ep2.clone()).accept(ECHO_ALPN, Echo).spawn();
+
+        let relay_only = EndpointAddr::new(s2.public()).with_relay_url(relay_url.clone());
+        let held = ep1.connect(relay_only.clone(), ECHO_ALPN).await?;
+        ep1.inner()
+            .anyerr()?
+            .resolve_remote(relay_and_custom(&relay_url, s2.public()))
+            .await
+            .anyerr()?
+            .anyerr()?;
+        // the queued opens of that dial are done: a later dial must get no path from them
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let second = ep1.connect(relay_only, ECHO_ALPN).await?;
+        Ok((held, second, dropped, router, ep1))
+    }
+
+    fn has_custom_path(conn: &Connection) -> bool {
+        conn.paths().iter().any(|p| p.remote_addr().is_custom())
+    }
+
+    /// The cost of an address that nothing answers: the connection works, it loses no path id
+    /// to it, and the challenges slow down.
+    #[tokio::test]
+    #[traced_test]
+    async fn test_dead_custom_address_costs_a_new_connection_little() -> Result<()> {
+        let (relay_map, relay_url, _guard) = run_relay_server().await?;
+        let (held, second, dropped, router, ep1) =
+            new_relay_connection_after_a_learned_custom_address(relay_map, relay_url, false)
+                .await?;
+        let sent = || dropped.load(std::sync::atomic::Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let before = sent();
+        let start = tokio::time::Instant::now();
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        let count = sent() - before;
+        // a busy machine stretches the sleep, so the limit follows the time that passed
+        let elapsed = start.elapsed();
+        println!("N2 datagrams to the dead address, 2 connections: {count} in {elapsed:?}");
+        assert!(
+            count as f64 <= 2.0 * elapsed.as_secs_f64(),
+            "{count} datagrams in {elapsed:?}"
+        );
+        assert!(!has_custom_path(&second), "paths: {:?}", second.paths());
+        // a network change gives up each custom path, so 1 abandon for each change is right
+        let abandoned = second.stats().frame_tx.path_abandon;
+        let dialer = format!("id={}", ep1.id().fmt_short());
+        logs_assert(|lines: &[&str]| {
+            let changes = lines
+                .iter()
+                .filter(|line| line.contains(&dialer) && line.contains("link change detected"))
+                .count() as u64;
+            (abandoned <= changes)
+                .then_some(())
+                .ok_or(format!("{abandoned} abandons, {changes} network changes"))
+        });
+        verify_echo(&second, b"still good").await?;
+        second.close(0u32.into(), b"done");
+        held.close(0u32.into(), b"done");
+        router.shutdown().await.anyerr()?;
+        Ok(())
+    }
+
+    /// A pair with a direct path gets no custom path on a new connection.
+    #[tokio::test]
+    #[traced_test]
+    async fn test_new_direct_connection_opens_no_custom_address() -> Result<()> {
+        let (relay_map, _relay_url, _guard) = run_relay_server().await?;
+        let network = TestNetwork::new();
+        let s1 = SecretKey::generate();
+        let s2 = SecretKey::generate();
+        let t1 = network.create_transport(s1.public())?;
+        let t2 = network.create_transport(s2.public())?;
+        let config = EndpointConfig::default().with_ip().with_relay(relay_map);
+        let ep1 = endpoint_builder(s1, t1, config.clone()).bind().await?;
+        let ep2 = endpoint_builder(s2.clone(), t2, config).bind().await?;
+        ep1.online().await;
+        ep2.online().await;
+        let router = Router::builder(ep2.clone()).accept(ECHO_ALPN, Echo).spawn();
+
+        let ip_and_relay = EndpointAddr::from_parts(
+            s2.public(),
+            ep2.addr().addrs.iter().filter(|a| !a.is_custom()).cloned(),
+        );
+        let held = ep1.connect(ip_and_relay.clone(), ECHO_ALPN).await?;
+        assert!(
+            wait_for(10, || held
+                .paths()
+                .iter()
+                .any(|p| p.is_selected() && p.remote_addr().is_ip()))
+            .await,
+            "paths: {:?}",
+            held.paths()
+        );
+        ep1.inner()
+            .anyerr()?
+            .resolve_remote(mixed_addr(&ep2, s2.public()))
+            .await
+            .anyerr()?
+            .anyerr()?;
+        // the queued opens of that dial are done: a later dial must get no path from them
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let second = ep1.connect(ip_and_relay, ECHO_ALPN).await?;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert!(!has_custom_path(&second), "paths: {:?}", second.paths());
+        second.close(0u32.into(), b"done");
+        held.close(0u32.into(), b"done");
+        router.shutdown().await.anyerr()?;
+        Ok(())
+    }
+
+    /// A remote can have many addresses of 1 custom transport. A new connection tries 1 of them,
+    /// so that they do not use up the path ids that an IP path needs.
+    #[tokio::test]
+    #[traced_test]
+    async fn test_many_dead_custom_addresses_leave_room_for_an_ip_path() -> Result<()> {
+        let (relay_map, relay_url, _guard) = run_relay_server().await?;
+        let network = TestNetwork::new();
+        let targets = Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::new()));
+        let bind = |key: SecretKey| {
+            let inner = network.create_transport(key.public())?;
+            n0_error::Ok(
+                Endpoint::builder(presets::N0)
+                    .secret_key(key)
+                    .relay_mode(RelayMode::Custom(relay_map.clone()))
+                    .ca_tls_config(crate::tls::CaTlsConfig::insecure_skip_verify())
+                    .add_custom_transport(Arc::new(Gate {
+                        targets: targets.clone(),
+                        open: Default::default(),
+                        dropped: Default::default(),
+                        inner,
+                    })),
+            )
+        };
+        let s2 = SecretKey::generate();
+        let ep1 = bind(SecretKey::generate())?.bind().await?;
+        let ep2 = bind(s2.clone())?.bind().await?;
+        ep1.online().await;
+        ep2.online().await;
+        let router = Router::builder(ep2.clone()).accept(ECHO_ALPN, Echo).spawn();
+
+        let dead =
+            (0..20).map(|_| TransportAddr::Custom(to_custom_addr(SecretKey::generate().public())));
+        ep1.inner()
+            .anyerr()?
+            .resolve_remote(EndpointAddr::from_parts(
+                s2.public(),
+                dead.chain([TransportAddr::Relay(relay_url.clone())]),
+            ))
+            .await
+            .anyerr()?
+            .anyerr()?;
+        let relay_only = EndpointAddr::new(s2.public()).with_relay_url(relay_url.clone());
+        let conn = ep1.connect(relay_only, ECHO_ALPN).await?;
+        let ip = wait_for(15, || conn.paths().iter().any(|p| p.remote_addr().is_ip())).await;
+        // the Initial of the handshake went to each known address: count what comes after it
+        targets.lock().expect("targets").clear();
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let tried = targets.lock().expect("targets").len();
+        println!("N2 dead addresses tried after the handshake: {tried}, IP path: {ip}");
+        assert!(tried <= 1, "{tried} addresses of 1 transport tried");
+        assert!(ip, "no IP path: {:?}", conn.paths());
+        verify_echo(&conn, b"still good").await?;
+        conn.close(0u32.into(), b"done");
+        router.shutdown().await.anyerr()?;
+        Ok(())
+    }
+
+    /// Each dial that names a new address of 1 custom transport takes a path id while nothing
+    /// answers it. The address of another transport, named last, must still become a path.
+    #[tokio::test]
+    #[traced_test]
+    async fn test_dials_that_name_new_dead_addresses_leave_path_ids() -> Result<()> {
+        let (relay_map, relay_url, _guard) = run_relay_server().await?;
+        let dead_network = TestNetwork::new();
+        let live_network = TestNetwork::with_transport_id(TEST_TRANSPORT_ID + 1);
+        let bind = |key: SecretKey| {
+            let dead = dead_network.create_transport(key.public())?;
+            let live = live_network.create_transport(key.public())?;
+            n0_error::Ok(
+                Endpoint::builder(presets::N0)
+                    .secret_key(key)
+                    .relay_mode(RelayMode::Custom(relay_map.clone()))
+                    .ca_tls_config(crate::tls::CaTlsConfig::insecure_skip_verify())
+                    .add_custom_transport(Arc::new(Gate {
+                        targets: Default::default(),
+                        open: Default::default(),
+                        dropped: Default::default(),
+                        inner: dead,
+                    }))
+                    .add_custom_transport(live)
+                    .clear_ip_transports(),
+            )
+        };
+        let s2 = SecretKey::generate();
+        let ep1 = bind(SecretKey::generate())?.bind().await?;
+        let ep2 = bind(s2.clone())?.bind().await?;
+        ep1.online().await;
+        ep2.online().await;
+        let router = Router::builder(ep2.clone()).accept(ECHO_ALPN, Echo).spawn();
+
+        let relay_only = EndpointAddr::new(s2.public()).with_relay_url(relay_url.clone());
+        let held = ep1.connect(relay_only, ECHO_ALPN).await?;
+        let dial = async |custom: CustomAddr| {
+            let addr = EndpointAddr::from_parts(
+                s2.public(),
+                [
+                    TransportAddr::Relay(relay_url.clone()),
+                    TransportAddr::Custom(custom),
+                ],
+            );
+            ep1.inner()
+                .anyerr()?
+                .resolve_remote(addr)
+                .await
+                .anyerr()?
+                .anyerr()?;
+            n0_error::Ok(())
+        };
+        for _ in 0..10 {
+            dial(to_custom_addr(SecretKey::generate().public())).await?;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        dial(live_network.custom_addr(s2.public())).await?;
+        let named = std::time::Instant::now();
+        let live = wait_for(30, || {
+            held.paths().iter().any(|p| {
+                matches!(p.remote_addr(), TransportAddr::Custom(a) if a.id() == TEST_TRANSPORT_ID + 1)
+            })
+        })
+        .await;
+        println!(
+            "N2 live address after 10 dead ones: {live} after {:?}",
+            named.elapsed()
+        );
+        assert!(live, "paths: {:?}", held.paths());
+        verify_echo(&held, b"still good").await?;
+        held.close(0u32.into(), b"done");
+        router.shutdown().await.anyerr()?;
+        Ok(())
+    }
+
+    /// 2 routes of 1 transport are named in turns before either can answer. The rule replaces
+    /// each pending open with the next one, and must not starve a good route.
+    #[tokio::test]
+    #[traced_test]
+    async fn test_routes_named_in_turns_end_with_one_established() -> Result<()> {
+        let (relay_map, relay_url, _guard) = run_relay_server().await?;
+        let network = TestNetwork::new();
+        // closed while the routes are named, so that no open is established in between
+        let gate = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let bind = |key: SecretKey| {
+            let inner = network.create_transport(key.public())?;
+            n0_error::Ok(
+                Endpoint::builder(presets::N0)
+                    .secret_key(key)
+                    .relay_mode(RelayMode::Custom(relay_map.clone()))
+                    .ca_tls_config(crate::tls::CaTlsConfig::insecure_skip_verify())
+                    .add_custom_transport(Arc::new(Gate {
+                        targets: Default::default(),
+                        open: gate.clone(),
+                        dropped: Default::default(),
+                        inner,
+                    }))
+                    .clear_ip_transports(),
+            )
+        };
+        let s2 = SecretKey::generate();
+        let ep1 = bind(SecretKey::generate())?.bind().await?;
+        let ep2 = bind(s2.clone())?.bind().await?;
+        ep1.online().await;
+        ep2.online().await;
+        let router = Router::builder(ep2.clone()).accept(ECHO_ALPN, Echo).spawn();
+
+        let relay_only = EndpointAddr::new(s2.public()).with_relay_url(relay_url.clone());
+        let held = ep1.connect(relay_only, ECHO_ALPN).await?;
+        for route in [1u8, 2, 1, 2] {
+            let mut data = s2.public().as_bytes().to_vec();
+            data.push(route);
+            let addr = EndpointAddr::from_parts(
+                s2.public(),
+                [
+                    TransportAddr::Relay(relay_url.clone()),
+                    TransportAddr::Custom(CustomAddr::from((TEST_TRANSPORT_ID, &data[..]))),
+                ],
+            );
+            ep1.inner()
+                .anyerr()?
+                .resolve_remote(addr)
+                .await
+                .anyerr()?
+                .anyerr()?;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        gate.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            wait_for(30, || has_custom_path(&held)).await,
+            "paths: {:?}",
+            held.paths()
+        );
+        verify_echo(&held, b"still good").await?;
+        held.close(0u32.into(), b"done");
+        router.shutdown().await.anyerr()?;
+        Ok(())
+    }
+
+    /// A path that was abandoned leaves no entry behind, also when the same address is opened
+    /// again, round after round.
+    #[tokio::test]
+    #[traced_test]
+    async fn test_reopen_rounds_keep_no_entry_of_an_abandoned_path() -> Result<()> {
+        let (relay_map, relay_url, _guard) = run_relay_server().await?;
+        let network = TestNetwork::new();
+        let s2 = SecretKey::generate();
+        let bind = |key: SecretKey| {
+            let inner = network.create_transport(key.public())?;
+            n0_error::Ok(
+                Endpoint::builder(presets::N0)
+                    .secret_key(key)
+                    .relay_mode(RelayMode::Custom(relay_map.clone()))
+                    .ca_tls_config(crate::tls::CaTlsConfig::insecure_skip_verify())
+                    .add_custom_transport(inner)
+                    .path_selector(Arc::new(RelayFirst))
+                    .clear_ip_transports(),
+            )
+        };
+        let ep1 = bind(SecretKey::generate())?.bind().await?;
+        let ep2 = bind(s2.clone())?.bind().await?;
+        ep1.online().await;
+        ep2.online().await;
+        let router = Router::builder(ep2.clone()).accept(ECHO_ALPN, Echo).spawn();
+
+        let relay_only = EndpointAddr::new(s2.public()).with_relay_url(relay_url.clone());
+        let held = ep1.connect(relay_only, ECHO_ALPN).await?;
+        for round in 0..50 {
+            ep1.inner()
+                .anyerr()?
+                .resolve_remote(relay_and_custom(&relay_url, s2.public()))
+                .await
+                .anyerr()?
+                .anyerr()?;
+            assert!(
+                wait_for(10, || has_custom_path(&held)).await,
+                "round {round}: no custom path: {:?}",
+                held.paths()
+            );
+            let id = held
+                .paths()
+                .iter()
+                .find(|path| path.remote_addr().is_custom())
+                .map(|path| path.id())
+                .expect("the custom path");
+            held.noq()
+                .path(id)
+                .expect("the custom path of noq")
+                .close()
+                .anyerr()?;
+            assert!(
+                wait_for(10, || !has_custom_path(&held)).await,
+                "round {round}: the path stays"
+            );
+        }
+        logs_assert(|lines: &[&str]| {
+            let sizes = lines
+                .iter()
+                .filter_map(|line| line.split("custom_opens=").nth(1))
+                .filter_map(|rest| rest.split_whitespace().next()?.parse::<usize>().ok())
+                .collect::<Vec<_>>();
+            match sizes.iter().max() {
+                Some(&max) if max <= 1 && sizes.len() >= 50 => Ok(()),
+                max => Err(format!("{} opens, at most {max:?} entries", sizes.len())),
+            }
+        });
+        held.close(0u32.into(), b"done");
         router.shutdown().await.anyerr()?;
         Ok(())
     }

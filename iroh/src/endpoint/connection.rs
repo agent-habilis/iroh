@@ -1238,6 +1238,11 @@ impl Connection<HandshakeCompleted> {
         self.inner.side()
     }
 
+    #[cfg(test)]
+    pub(crate) fn noq(&self) -> &noq::Connection {
+        &self.inner
+    }
+
     /// Returns a [`WeakConnectionHandle`] for this connection.
     ///
     /// A [`WeakConnectionHandle`] does not keep the connection alive. It can be used to

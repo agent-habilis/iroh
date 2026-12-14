@@ -166,6 +166,8 @@ struct State {
     pending_open_paths: VecDeque<transports::FourTuple>,
     /// The idle timeout of each path that is not established yet, taken off it at its open.
     unarmed_paths: std::collections::HashMap<(ConnId, PathId), Duration>,
+    /// The custom paths that were opened and are not known to be established or gone.
+    custom_opens: std::collections::HashMap<(ConnId, PathId), transports::FourTuple>,
 
     // Internal state - address lookup
     //
@@ -204,6 +206,7 @@ impl RemoteStateActor {
                 scheduled_open_path: None,
                 pending_open_paths: VecDeque::new(),
                 unarmed_paths: Default::default(),
+                custom_opens: Default::default(),
                 address_lookup_stream: None,
                 path_selector,
             },
@@ -489,6 +492,7 @@ impl RemoteStateActor {
         );
 
         self.state.unarmed_paths.retain(|(id, _), _| *id != conn_id);
+        self.state.custom_opens.retain(|(id, _), _| *id != conn_id);
         if let Some(conn_state) = self.connections.remove(&conn_id) {
             self.state.metrics.num_conns_closed.inc();
             conn_state.path_state.close(closed);
@@ -607,6 +611,7 @@ impl RemoteStateActor {
             }
             NoqPathEvent::Abandoned { id, reason, .. } => {
                 self.state.unarmed_paths.remove(&(conn_id, id));
+                self.state.custom_opens.remove(&(conn_id, id));
                 // Remove abandoned path from the conn state.
                 let Some(network_path) = conn_state.remove_path(&id, &conn) else {
                     debug!(%id, "path not in path_id_map");
@@ -1086,6 +1091,11 @@ impl State {
             return;
         }
 
+        let transport = custom_transport(open_4tuple);
+        if let Some(transport) = transport {
+            self.give_up_pending_custom(conn_id, conn_state, conn, transport, open_4tuple);
+        }
+
         let mapped_4tuple = self.mapped_addrs.to_mapped_tuple(open_4tuple);
         let path_status = self.path_status_for_addr(open_4tuple);
 
@@ -1093,6 +1103,11 @@ impl State {
         match fut.path_id() {
             Some(path_id) => {
                 trace!(%conn_id, %path_id, ?path_status, "opening new path");
+                if transport.is_some() {
+                    self.custom_opens
+                        .insert((conn_id, path_id), open_4tuple.clone());
+                    trace!(custom_opens = self.custom_opens.len(), "custom path opened");
+                }
                 // An open that times out uses its path id for good. Without the timer it stays
                 // pending, and the next open of the address finds it.
                 if let Some(path) = conn.path(path_id)
@@ -1119,6 +1134,47 @@ impl State {
                     _ => warn!(?ret, "Opening path failed"),
                 }
             }
+        }
+    }
+
+    /// A connection has few path ids, and an open that nothing answers keeps its id. So a custom
+    /// transport has at most 1 path that is not established on a connection: the address that
+    /// is named now replaces the older one. An established path stays.
+    fn give_up_pending_custom(
+        &mut self,
+        conn_id: ConnId,
+        conn_state: &ConnectionState,
+        conn: &noq::Connection,
+        transport: u64,
+        next: &transports::FourTuple,
+    ) {
+        self.pending_open_paths
+            .retain(|addr| addr == next || custom_transport(addr) != Some(transport));
+        let older = self
+            .custom_opens
+            .iter()
+            .filter(|((id, _), addr)| {
+                *id == conn_id && *addr != next && custom_transport(addr) == Some(transport)
+            })
+            .map(|((_, path_id), _)| *path_id)
+            .collect::<Vec<_>>();
+        for path_id in older {
+            // The peer answered on it: it is established, even if its event is still on the way.
+            if !conn_state.paths.contains_key(&path_id)
+                && let Some(path) = conn.path(path_id)
+                && path.stats().udp_rx.datagrams == 0
+            {
+                // A refused close leaves the path pending: keep it, so that the next open tries
+                // again.
+                match path.close() {
+                    Ok(()) | Err(noq_proto::ClosePathError::ClosedPath) => {}
+                    Err(err) => {
+                        debug!(%conn_id, %path_id, ?err, "could not give up a pending custom path");
+                        continue;
+                    }
+                }
+            }
+            self.custom_opens.remove(&(conn_id, path_id));
         }
     }
 
@@ -1345,6 +1401,13 @@ impl ConnectionState {
         let addr = self.paths.remove(path_id)?;
         self.path_state.record_abandoned(*path_id, conn);
         Some(addr)
+    }
+}
+
+fn custom_transport(addr: &transports::FourTuple) -> Option<u64> {
+    match addr.remote() {
+        transports::Addr::Custom(custom) => Some(custom.id()),
+        transports::Addr::Ip(_) | transports::Addr::Relay(..) => None,
     }
 }
 
