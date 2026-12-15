@@ -23,6 +23,9 @@ pub struct Metrics {
     #[metrics(help = "Number of bytes received.")]
     pub bytes_recv: Counter,
 
+    /// HTTP connections that the client ended before the server was done with them.
+    pub http_connections_dropped: Counter,
+
     /// [`RelayToClientDatagram`] or [`RelayToClientDatagramBatch`] frames sent to a client.
     ///
     /// [`RelayToClientDatagram`]: crate::protos::common::FrameType::RelayToClientDatagram

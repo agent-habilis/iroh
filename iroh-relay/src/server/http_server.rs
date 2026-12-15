@@ -1369,22 +1369,23 @@ impl RelayService {
             .map_err(|_elapsed| e!(ServeConnectionError::EstablishTimeout))
             .flatten();
 
-        metrics.http_connections_closed.inc();
-
         if let Err(error) = res {
             match error {
                 ServeConnectionError::ManualAccept { source, .. }
                 | ServeConnectionError::LetsEncryptAccept { source, .. }
                     if source.kind() == std::io::ErrorKind::UnexpectedEof =>
                 {
+                    metrics.http_connections_dropped.inc();
                     debug!(reason=?source, "peer disconnected");
                 }
                 // From hyper: <https://github.com/hyperium/hyper/commit/271bba16672ff54a44e043c5cc1ae6b9345bb172>
                 // `hyper::Error::IncompleteMessage` is hyper's equivalent of UnexpectedEof
-                ServeConnectionError::Https { source, .. }
+                ServeConnectionError::ServeConnection { source, .. }
+                | ServeConnectionError::Https { source, .. }
                 | ServeConnectionError::Http { source, .. }
                     if source.is_incomplete_message() =>
                 {
+                    metrics.http_connections_dropped.inc();
                     debug!(reason=?source, "peer disconnected");
                 }
                 _ => {
@@ -1393,6 +1394,9 @@ impl RelayService {
                 }
             }
         }
+
+        // Counted last, so that the count says that the end of the connection is logged.
+        metrics.http_connections_closed.inc();
     }
 }
 
@@ -2263,6 +2267,86 @@ mod tests {
         info!("established connection survived past the timeout");
 
         client.close().await?;
+        server.shutdown();
+        Ok(())
+    }
+
+    // A client that drops the TCP connection in the middle of its request is not a fault of the
+    // server. hyper calls that an incomplete message, and the server logs it at debug.
+    #[tokio::test]
+    #[traced_test]
+    async fn a_client_that_drops_the_connection_mid_request_is_not_an_error() -> Result {
+        let metrics = Arc::new(Metrics::default());
+        let server = ServerBuilder::new(Bind::Addr("127.0.0.1:0".parse().unwrap()))
+            .metrics(metrics.clone())
+            .spawn()?;
+        let mut stream = tokio::net::TcpStream::connect(server.addr())
+            .await
+            .anyerr()?;
+        stream
+            .write_all(format!("GET /{RELAY_RELATIVE_PATH} HTTP/1.1\r\nHost: relay\r\n").as_bytes())
+            .await
+            .anyerr()?;
+        drop(stream);
+        // The server counts the connection as closed once it has logged how it ended.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while metrics.http_connections_closed.get() == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .std_context("the server did not see the end of the connection")?;
+
+        logs_assert(|lines: &[&str]| {
+            if lines.iter().any(|line| {
+                line.contains(" ERROR ") && line.contains("failed to handle connection")
+            }) {
+                Err("the server logged an error for a client that dropped its request".to_string())
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(metrics.http_connections_dropped.get(), 1);
+        server.shutdown();
+        Ok(())
+    }
+
+    // Only the end that the client causes by a close goes to debug: any other fault of a
+    // connection stays an error, and it is not counted as a drop.
+    #[tokio::test]
+    #[traced_test]
+    async fn a_fault_that_is_not_a_client_close_still_logs_an_error() -> Result {
+        let metrics = Arc::new(Metrics::default());
+        let server = ServerBuilder::new(Bind::Addr("127.0.0.1:0".parse().unwrap()))
+            .metrics(metrics.clone())
+            .spawn()?;
+        let mut stream = tokio::net::TcpStream::connect(server.addr())
+            .await
+            .anyerr()?;
+        // The client stays: the request is complete, and it is not a valid HTTP request.
+        stream
+            .write_all(b"\x16\x03\x01 not http\r\n\r\n")
+            .await
+            .anyerr()?;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while metrics.http_connections_closed.get() == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .std_context("the server did not see the end of the connection")?;
+
+        logs_assert(|lines: &[&str]| {
+            if lines.iter().any(|line| {
+                line.contains(" ERROR ") && line.contains("failed to handle connection")
+            }) {
+                Ok(())
+            } else {
+                Err("the server did not log an error for a fault that is not a close".to_string())
+            }
+        });
+        assert_eq!(metrics.http_connections_dropped.get(), 0);
+        assert_eq!(metrics.http_connections_errored.get(), 1);
         server.shutdown();
         Ok(())
     }
