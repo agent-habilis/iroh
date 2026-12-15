@@ -184,6 +184,20 @@ struct State {
     /// The removed addresses to which a connection still has a path, because it had no other
     /// established one. No path selection takes them.
     removed_kept: std::collections::HashSet<transports::Addr>,
+
+    /// The custom paths that broke, for each connection and address.
+    reopens: std::collections::HashMap<(ConnId, transports::Addr), Reopen>,
+}
+
+/// The reopen of a custom path that broke.
+#[derive(Debug, Clone, Copy)]
+struct Reopen {
+    /// When the last one was due.
+    at: Instant,
+    /// How many came in a row.
+    count: u32,
+    /// The one that is due at `at` did not run yet.
+    pending: bool,
 }
 
 impl RemoteStateActor {
@@ -217,6 +231,7 @@ impl RemoteStateActor {
                 pending_opens: Default::default(),
                 removed_in_lookup: Default::default(),
                 removed_kept: Default::default(),
+                reopens: Default::default(),
                 address_lookup_stream: None,
                 path_selector,
             },
@@ -278,6 +293,12 @@ impl RemoteStateActor {
                 None => MaybeFuture::None,
             };
             n0_future::pin!(scheduled_hp);
+            let reopens = self.state.reopens.values().filter(|r| r.pending);
+            let scheduled_reopen = match reopens.map(|r| r.at).min() {
+                Some(when) => MaybeFuture::Some(time::sleep_until(when)),
+                None => MaybeFuture::None,
+            };
+            n0_future::pin!(scheduled_reopen);
             if !self.is_idle(&inbox) {
                 idle_timeout
                     .as_mut()
@@ -324,6 +345,9 @@ impl RemoteStateActor {
                     while let Some(addr) = addrs.pop_front() {
                         self.open_path_on_all_conns(&addr);
                     }
+                }
+                _ = &mut scheduled_reopen => {
+                    self.reopen_custom_paths();
                 }
                 _ = &mut scheduled_hp => {
                     trace!("triggering scheduled holepunching");
@@ -535,6 +559,7 @@ impl RemoteStateActor {
             let kept = close_established(*conn_id, conn_state, &conn, removed);
             self.state.removed_kept.extend(kept);
         }
+        self.state.drop_unwanted_reopens();
         self.forget_unused_removed();
         self.select_path();
     }
@@ -571,6 +596,7 @@ impl RemoteStateActor {
 
         self.state.unarmed_paths.retain(|(id, _), _| *id != conn_id);
         self.state.pending_opens.retain(|(id, _), _| *id != conn_id);
+        self.state.reopens.retain(|(id, _), _| *id != conn_id);
         if let Some(conn_state) = self.connections.remove(&conn_id) {
             self.state.metrics.num_conns_closed.inc();
             conn_state.path_state.close(closed);
@@ -702,9 +728,19 @@ impl RemoteStateActor {
             }
             NoqPathEvent::Abandoned { id, reason, .. } => {
                 self.state.unarmed_paths.remove(&(conn_id, id));
-                self.state.pending_opens.remove(&(conn_id, id));
+                let pending = self.state.pending_opens.remove(&(conn_id, id));
                 // Remove abandoned path from the conn state.
-                let Some(network_path) = conn_state.remove_path(&id, &conn) else {
+                let removed = conn_state.remove_path(&id, &conn);
+                // A custom path that broke is opened again. noq replaces it after a network
+                // change, but with an idle timer, and the server can open no path.
+                if conn.side().is_client()
+                    && broke(&reason)
+                    && let Some(addr) = removed.as_ref().or(pending.as_ref())
+                    && custom_transport(addr).is_some()
+                {
+                    self.state.schedule_reopen(conn_id, addr.remote());
+                }
+                let Some(network_path) = removed else {
                     debug!(%id, "path not in path_id_map");
                     return;
                 };
@@ -748,6 +784,38 @@ impl RemoteStateActor {
                 // know how to handle.
                 #[cfg(test)]
                 panic!("Unhandled path event: {event:?}");
+            }
+        }
+    }
+
+    /// Opens each custom path that is due.
+    fn reopen_custom_paths(&mut self) {
+        self.state.drop_unwanted_reopens();
+        let now = Instant::now();
+        let mut due = Vec::new();
+        for (key, reopen) in &mut self.state.reopens {
+            if reopen.pending && reopen.at <= now {
+                reopen.pending = false;
+                due.push(key.clone());
+            }
+        }
+        for (conn_id, addr) in due {
+            let Some(conn_state) = self.connections.get(&conn_id) else {
+                continue;
+            };
+            let Some(conn) = conn_state.handle.upgrade() else {
+                continue;
+            };
+            let addr = transports::FourTuple::from_remote(addr);
+            // A newer address of the transport replaces this one.
+            let replaced = self.state.pending_opens.iter().any(|((id, _), other)| {
+                *id == conn_id
+                    && *other != addr
+                    && custom_transport(other) == custom_transport(&addr)
+            });
+            if !replaced {
+                self.state
+                    .open_path_on_conn(conn_id, conn_state, &conn, &addr);
             }
         }
     }
@@ -1203,6 +1271,39 @@ impl State {
         }
     }
 
+    /// The first reopen is at once. A path that breaks again soon after it waits 1, 2, 4 ..
+    /// seconds, so that a peer or a link that breaks each new path gets few opens.
+    fn schedule_reopen(&mut self, conn_id: ConnId, addr: transports::Addr) {
+        /// A path that lived this long after its reopen starts the count again.
+        const STABLE: Duration = Duration::from_secs(10);
+        let now = Instant::now();
+        let reopen = self.reopens.entry((conn_id, addr)).or_insert(Reopen {
+            at: now,
+            count: 0,
+            pending: false,
+        });
+        if now.saturating_duration_since(reopen.at) > STABLE {
+            reopen.count = 0;
+        }
+        let delay = match reopen.count {
+            0 => Duration::ZERO,
+            n => Duration::from_secs(1 << (n - 1).min(6)).min(UPGRADE_INTERVAL),
+        };
+        *reopen = Reopen {
+            at: now + delay,
+            count: reopen.count + 1,
+            pending: true,
+        };
+        self.drop_unwanted_reopens();
+    }
+
+    /// An address that is removed or forgotten is not opened again.
+    fn drop_unwanted_reopens(&mut self) {
+        let (paths, removed) = (&self.paths, &self.removed_kept);
+        self.reopens
+            .retain(|(_, addr), _| paths.addrs().any(|a| a == addr) && !removed.contains(addr));
+    }
+
     fn open_path_on_conn(
         &mut self,
         conn_id: ConnId,
@@ -1593,6 +1694,19 @@ impl ConnectionState {
         let addr = self.paths.remove(path_id)?;
         self.path_state.record_abandoned(*path_id, conn);
         Some(addr)
+    }
+}
+
+/// Whether a path ended because it stopped to work, and not because a side closed it on purpose.
+/// The peer sends 1 code for a network change and for a timeout.
+fn broke(reason: &noq_proto::PathAbandonReason) -> bool {
+    use noq_proto::{PathAbandonReason, TransportErrorCode};
+    match reason {
+        PathAbandonReason::UnusableAfterNetworkChange => true,
+        PathAbandonReason::RemoteAbandoned { error_code } => {
+            *error_code == TransportErrorCode::PATH_UNSTABLE_OR_POOR.into()
+        }
+        _ => false,
     }
 }
 

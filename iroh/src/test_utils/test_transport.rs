@@ -362,7 +362,7 @@ mod tests {
     use super::*;
     use crate::{
         Endpoint, EndpointAddr, RelayMode, SecretKey, TransportAddr,
-        endpoint::{Builder, Connection, presets, transports::AddrKind},
+        endpoint::{Builder, Connection, PathId, presets, transports::AddrKind},
         protocol::{AcceptError, ProtocolHandler, Router},
         socket::biased_rtt_path_selector::{BiasedRttPathSelector, TransportBias},
         test_utils::run_relay_server,
@@ -946,6 +946,254 @@ mod tests {
 
         conn.close(0u32.into(), b"done");
         router.shutdown().await.anyerr()?;
+        Ok(())
+    }
+
+    /// 2 endpoints that reach each other over a relay and over a custom transport behind a gate.
+    async fn gated_pair(
+        relay_map: RelayMap,
+        open: Arc<std::sync::atomic::AtomicBool>,
+        transport_config: impl Fn() -> crate::endpoint::QuicTransportConfig,
+    ) -> Result<(
+        Endpoint,
+        Endpoint,
+        SecretKey,
+        Arc<std::sync::atomic::AtomicUsize>,
+    )> {
+        let network = TestNetwork::new();
+        let dropped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let bind = |key: SecretKey| {
+            let inner = network.create_transport(key.public())?;
+            n0_error::Ok(
+                Endpoint::builder(presets::N0)
+                    .secret_key(key)
+                    .relay_mode(RelayMode::Custom(relay_map.clone()))
+                    .ca_tls_config(crate::tls::CaTlsConfig::insecure_skip_verify())
+                    .transport_config(transport_config())
+                    .add_custom_transport(Arc::new(Gate {
+                        open: open.clone(),
+                        dropped: dropped.clone(),
+                        targets: Default::default(),
+                        inner,
+                    }))
+                    .clear_ip_transports(),
+            )
+        };
+        let s2 = SecretKey::generate();
+        let ep1 = bind(SecretKey::generate())?.bind().await?;
+        let ep2 = bind(s2.clone())?.bind().await?;
+        ep1.online().await;
+        ep2.online().await;
+        Ok((ep1, ep2, s2, dropped))
+    }
+
+    fn custom_path_id(conn: &Connection) -> Option<PathId> {
+        conn.paths()
+            .iter()
+            .find(|p| p.remote_addr().is_custom())
+            .map(|p| p.id())
+    }
+
+    /// noq replaces the pending open after a network change. The replacement must wait for the
+    /// transport as long as the first open did.
+    #[tokio::test]
+    #[traced_test]
+    async fn test_a_pending_custom_open_survives_a_network_change() -> Result<()> {
+        let (relay_map, relay_url, _guard) = run_relay_server().await?;
+        let open = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        // A short idle timeout, so that a replacement that has one ends before the gate opens.
+        let config = || {
+            crate::endpoint::QuicTransportConfig::builder()
+                .default_path_max_idle_timeout(Duration::from_secs(1))
+                .initial_rtt(Duration::from_millis(10))
+                .build()
+        };
+        let (ep1, ep2, s2, dropped) = gated_pair(relay_map, open.clone(), config).await?;
+        let router = Router::builder(ep2.clone()).accept(ECHO_ALPN, Echo).spawn();
+        let relay_only = EndpointAddr::new(s2.public()).with_relay_url(relay_url.clone());
+        let conn = ep1.connect(relay_only, ECHO_ALPN).await?;
+        ep1.inner()
+            .anyerr()?
+            .resolve_remote(relay_and_custom(&relay_url, s2.public()))
+            .await
+            .anyerr()?
+            .anyerr()?;
+        assert!(wait_for(5, || dropped.load(std::sync::atomic::Ordering::SeqCst) > 0).await);
+
+        ep1.inner().anyerr()?.force_network_change(true).await;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        open.store(true, std::sync::atomic::Ordering::SeqCst);
+
+        assert!(
+            wait_for(5, || is_custom_selected(&conn)).await,
+            "{:?}",
+            conn.paths()
+        );
+        echo_within(&conn, b"after").await?;
+        conn.close(0u32.into(), b"done");
+        router.shutdown().await.anyerr()?;
+        Ok(())
+    }
+
+    struct CustomAndRelay {
+        ep1: Endpoint,
+        ep2: Endpoint,
+        s2: SecretKey,
+        conn: Connection,
+        router: Router,
+        relay_url: iroh_base::RelayUrl,
+        _relay: Box<dyn std::any::Any + Send>,
+    }
+
+    /// A connection with a selected custom path and a relay path.
+    async fn custom_and_relay() -> Result<CustomAndRelay> {
+        let (relay_map, relay_url, guard) = run_relay_server().await?;
+        let open = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let config = || crate::endpoint::QuicTransportConfig::builder().build();
+        let (ep1, ep2, s2, _) = gated_pair(relay_map, open, config).await?;
+        let router = Router::builder(ep2.clone()).accept(ECHO_ALPN, Echo).spawn();
+        let conn = ep1
+            .connect(relay_and_custom(&relay_url, s2.public()), ECHO_ALPN)
+            .await?;
+        assert!(wait_for(5, || is_custom_selected(&conn)).await);
+        let has_relay = || conn.paths().iter().any(|p| p.remote_addr().is_relay());
+        assert!(wait_for(5, has_relay).await);
+        Ok(CustomAndRelay {
+            ep1,
+            ep2,
+            s2,
+            conn,
+            router,
+            relay_url,
+            _relay: Box::new(guard),
+        })
+    }
+
+    /// The server can open no path: after it ends the custom one, the client opens it again.
+    async fn custom_path_returns_after_a_server_network_change(is_major: bool) -> Result<()> {
+        let pair = custom_and_relay().await?;
+        let old = custom_path_id(&pair.conn);
+
+        pair.ep2
+            .inner()
+            .anyerr()?
+            .force_network_change(is_major)
+            .await;
+
+        let returned = || {
+            custom_path_id(&pair.conn).is_some_and(|id| Some(id) != old)
+                && is_custom_selected(&pair.conn)
+        };
+        assert!(wait_for(5, returned).await, "{:?}", pair.conn.paths());
+        echo_within(&pair.conn, b"after").await?;
+        pair.conn.close(0u32.into(), b"done");
+        pair.router.shutdown().await.anyerr()?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn test_custom_path_returns_after_a_major_network_change_of_the_server() -> Result<()> {
+        custom_path_returns_after_a_server_network_change(true).await
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn test_custom_path_returns_after_a_minor_network_change_of_the_server() -> Result<()> {
+        custom_path_returns_after_a_server_network_change(false).await
+    }
+
+    /// Breaks the custom path 2 times, so that the reopen after the 2nd one waits 1 s.
+    async fn break_custom_path_twice(pair: &CustomAndRelay) -> Result<()> {
+        let old = custom_path_id(&pair.conn);
+        pair.ep2.inner().anyerr()?.force_network_change(false).await;
+        let returned = || custom_path_id(&pair.conn).is_some_and(|id| Some(id) != old);
+        assert!(wait_for(5, returned).await, "{:?}", pair.conn.paths());
+        pair.ep2.inner().anyerr()?.force_network_change(false).await;
+        assert!(wait_for(5, || custom_path_id(&pair.conn).is_none()).await);
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn test_a_removed_custom_address_is_not_opened_again() -> Result<()> {
+        let pair = custom_and_relay().await?;
+        break_custom_path_twice(&pair).await?;
+
+        pair.ep1
+            .remove_endpoint_addr(custom_only_addr(pair.s2.public()))
+            .await;
+
+        let opened = wait_for(2, || custom_path_id(&pair.conn).is_some()).await;
+        assert!(!opened, "{:?}", pair.conn.paths());
+        pair.conn.close(0u32.into(), b"done");
+        pair.router.shutdown().await.anyerr()?;
+        Ok(())
+    }
+
+    /// The reopen of an older address must not give up the pending open of a newer one.
+    #[tokio::test]
+    #[traced_test]
+    async fn test_a_reopen_does_not_replace_a_newer_custom_address() -> Result<()> {
+        let pair = custom_and_relay().await?;
+        break_custom_path_twice(&pair).await?;
+        let abandoned = pair.conn.stats().frame_tx.path_abandon;
+
+        // Nothing answers on the newer address, so its open stays pending.
+        let newer = EndpointAddr::from_parts(
+            pair.s2.public(),
+            [
+                TransportAddr::Relay(pair.relay_url.clone()),
+                TransportAddr::Custom(to_custom_addr(SecretKey::generate().public())),
+            ],
+        );
+        pair.ep1
+            .inner()
+            .anyerr()?
+            .resolve_remote(newer)
+            .await
+            .anyerr()?
+            .anyerr()?;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+
+        assert_eq!(pair.conn.stats().frame_tx.path_abandon, abandoned);
+        pair.conn.close(0u32.into(), b"done");
+        pair.router.shutdown().await.anyerr()?;
+        Ok(())
+    }
+
+    /// A peer that ends each new custom path at once.
+    #[tokio::test]
+    #[traced_test]
+    async fn test_reopens_of_a_custom_path_that_keeps_breaking_are_limited() -> Result<()> {
+        let pair = custom_and_relay().await?;
+        info!("the path starts to break");
+        let start = std::time::Instant::now();
+        while start.elapsed() < Duration::from_secs(5) {
+            pair.ep2.inner().anyerr()?.force_network_change(false).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        // At 0, 1 and 3 s.
+        logs_assert(|lines: &[&str]| {
+            let opens = lines
+                .iter()
+                .skip_while(|l| !l.contains("the path starts to break"))
+                .filter(|l| l.contains("custom path opened"))
+                .count();
+            if opens <= 4 {
+                Ok(())
+            } else {
+                Err(format!("{opens} opens in 5 s"))
+            }
+        });
+        assert!(
+            wait_for(10, || is_custom_selected(&pair.conn)).await,
+            "{:?}",
+            pair.conn.paths()
+        );
+        echo_within(&pair.conn, b"after").await?;
+        pair.conn.close(0u32.into(), b"done");
+        pair.router.shutdown().await.anyerr()?;
         Ok(())
     }
 
