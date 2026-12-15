@@ -904,7 +904,15 @@ mod tests {
         let relay_only = EndpointAddr::new(s2.public()).with_relay_url(relay_url.clone());
         let conn = ep1.connect(relay_only, ECHO_ALPN).await?;
         let ended = || conn.stats().frame_tx.path_abandon;
-        for _ in 0..8 {
+        for turn in 0..8 {
+            // A change of the network of the host can come at any time, and it ends the
+            // pending open. Force 1, so that the check below always meets it.
+            if turn == 1 {
+                let before = ended();
+                ep1.inner().anyerr()?.force_network_change(true).await;
+                ep2.inner().anyerr()?.force_network_change(true).await;
+                assert!(wait_for(5, || ended() > before).await, "no network change");
+            }
             let before = ended();
             ep1.inner()
                 .anyerr()?
@@ -916,11 +924,19 @@ mod tests {
             // event, so the good case waits the whole time.
             wait_for(2, || ended() > before).await;
         }
-        assert_eq!(
-            ended(),
-            0,
-            "an open to a dead address ended: it used a path id"
-        );
+        // An end uses a path id. The network change causes its own ends, no dial can cause them.
+        logs_assert(|lines: &[&str]| {
+            let ends = lines
+                .iter()
+                .filter(|l| l.ends_with("path event") && l.contains("Abandoned {"))
+                .filter(|l| !l.contains("UnusableAfterNetworkChange"))
+                .collect::<Vec<_>>();
+            if ends.is_empty() {
+                Ok(())
+            } else {
+                Err(format!("an open to a dead address ended: {ends:#?}"))
+            }
+        });
         open.store(true, std::sync::atomic::Ordering::SeqCst);
         assert!(
             wait_for(8, || is_custom_selected(&conn)).await,
