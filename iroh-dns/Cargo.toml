@@ -27,7 +27,7 @@ tracing = "0.1"
 url = "2.5.3"
 
 [target.'cfg(not(all(target_family = "wasm", target_os = "unknown")))'.dependencies]
-n0-dns-resolver = { git = "https://github.com/n0-computer/n0-dns-resolver", rev = "62294787d4e43461a3dd7263c7dd9f21ceea615b", version = "0.1", default-features = false, features = ["transport-tls", "transport-https"] }
+n0-dns-resolver = { version = "0.1", default-features = false, features = ["transport-tls", "transport-https"] }
 rustls = { version = "0.23.46", default-features = false }
 
 [build-dependencies]
