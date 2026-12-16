@@ -2980,4 +2980,199 @@ mod tests {
         router.shutdown().await.anyerr()?;
         Ok(())
     }
+
+    /// A TCP link to a relay that can go dead: the sockets stay open and nothing passes.
+    async fn relay_link(
+        relay: &iroh_base::RelayUrl,
+        dead: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<iroh_base::RelayUrl> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let target = format!("127.0.0.1:{}", relay.port().std_context("port")?);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .anyerr()?;
+        let port = listener.local_addr().anyerr()?.port();
+        tokio::spawn(async move {
+            while let Ok((client, _)) = listener.accept().await {
+                let Ok(server) = tokio::net::TcpStream::connect(&target).await else {
+                    break;
+                };
+                let (client_read, client_write) = client.into_split();
+                let (server_read, server_write) = server.into_split();
+                for (mut from, mut to) in [(client_read, server_write), (server_read, client_write)]
+                {
+                    let dead = dead.clone();
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        while let Ok(n @ 1..) = from.read(&mut buf).await {
+                            if dead.load(std::sync::atomic::Ordering::SeqCst) {
+                                std::future::pending::<()>().await;
+                            }
+                            if to.write_all(&buf[..n]).await.is_err() {
+                                break;
+                            }
+                        }
+                    });
+                }
+            }
+        });
+        format!("https://127.0.0.1:{port}").parse().anyerr()
+    }
+
+    /// The relay link is dead, but still selected for a remote with a live connection. A new dial
+    /// must get through on the custom address.
+    #[tokio::test]
+    #[traced_test]
+    async fn test_a_dial_over_a_dead_selected_relay_uses_the_custom_address() -> Result<()> {
+        let (_, direct_url, _guard) = run_relay_server().await?;
+        let dead = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let relay_url = relay_link(&direct_url, dead.clone()).await?;
+        let relay_map = RelayMap::from(relay_url.clone());
+        let network = TestNetwork::new();
+        let published = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let s2 = SecretKey::generate();
+        let lookup = LateLookup {
+            published: published.clone(),
+            id: s2.public(),
+            addr: to_custom_addr(s2.public()),
+            asked: Default::default(),
+        };
+        let bind = |key: SecretKey| {
+            let inner = network.create_transport(key.public())?;
+            n0_error::Ok(
+                Endpoint::builder(presets::Minimal)
+                    .secret_key(key)
+                    .relay_mode(RelayMode::Custom(relay_map.clone()))
+                    .ca_tls_config(crate::tls::CaTlsConfig::insecure_skip_verify())
+                    .add_custom_transport(inner)
+                    .address_lookup(lookup.clone())
+                    .path_selector(Arc::new(RelayFirst))
+                    .clear_ip_transports(),
+            )
+        };
+        let ep1 = bind(SecretKey::generate())?.bind().await?;
+        let ep2 = bind(s2.clone())?.bind().await?;
+        ep1.online().await;
+        ep2.online().await;
+        let router = Router::builder(ep2.clone()).accept(ECHO_ALPN, Echo).spawn();
+
+        let named = EndpointAddr::new(s2.public())
+            .with_relay_url(relay_url.clone())
+            .with_addrs([TransportAddr::Custom(to_custom_addr(s2.public()))]);
+        let held = ep1.connect(named, ECHO_ALPN).await?;
+        assert!(
+            wait_for(10, || has_custom_path(&held)).await,
+            "paths: {:?}",
+            held.paths()
+        );
+        // the case needs the relay to be selected when the link dies
+        assert!(
+            wait_for(10, || held
+                .paths()
+                .iter()
+                .any(|p| p.is_selected() && p.is_relay()))
+            .await,
+            "paths: {:?}",
+            held.paths()
+        );
+        dead.store(true, std::sync::atomic::Ordering::SeqCst);
+        let dial = async {
+            let conn = ep1
+                .connect(EndpointAddr::new(s2.public()), ECHO_ALPN)
+                .await?;
+            echo_within(&conn, b"over the custom address").await?;
+            n0_error::Ok(conn)
+        };
+        let conn = tokio::time::timeout(Duration::from_secs(8), dial)
+            .await
+            .std_context("the dial took more than 8 s")??;
+        conn.close(0u32.into(), b"done");
+        held.close(0u32.into(), b"done");
+        router.shutdown().await.anyerr()?;
+        Ok(())
+    }
+
+    #[derive(Debug, Clone)]
+    struct CountingEcho(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl ProtocolHandler for CountingEcho {
+        async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Echo.accept(connection).await
+        }
+    }
+
+    /// With a live relay the server gets the same Initial on 2 paths.
+    #[tokio::test]
+    #[traced_test]
+    async fn test_an_initial_on_relay_and_custom_makes_one_connection() -> Result<()> {
+        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (relay_map, relay_url, _guard) = run_relay_server().await?;
+        let network = TestNetwork::new();
+        let published = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let s2 = SecretKey::generate();
+        let lookup = LateLookup {
+            published: published.clone(),
+            id: s2.public(),
+            addr: to_custom_addr(s2.public()),
+            asked: Default::default(),
+        };
+        let bind = |key: SecretKey| {
+            let inner = network.create_transport(key.public())?;
+            n0_error::Ok(
+                Endpoint::builder(presets::Minimal)
+                    .secret_key(key)
+                    .relay_mode(RelayMode::Custom(relay_map.clone()))
+                    .ca_tls_config(crate::tls::CaTlsConfig::insecure_skip_verify())
+                    .add_custom_transport(inner)
+                    .address_lookup(lookup.clone())
+                    .path_selector(Arc::new(RelayFirst))
+                    .clear_ip_transports(),
+            )
+        };
+        let ep1 = bind(SecretKey::generate())?.bind().await?;
+        let ep2 = bind(s2.clone())?.bind().await?;
+        ep1.online().await;
+        ep2.online().await;
+        let router = Router::builder(ep2.clone())
+            .accept(ECHO_ALPN, CountingEcho(accepted.clone()))
+            .spawn();
+
+        let named = EndpointAddr::new(s2.public())
+            .with_relay_url(relay_url.clone())
+            .with_addrs([TransportAddr::Custom(to_custom_addr(s2.public()))]);
+        let held = ep1.connect(named, ECHO_ALPN).await?;
+        assert!(
+            wait_for(10, || held
+                .paths()
+                .iter()
+                .any(|p| p.is_selected() && p.is_relay()))
+            .await,
+            "paths: {:?}",
+            held.paths()
+        );
+        let conn = ep1
+            .connect(EndpointAddr::new(s2.public()), ECHO_ALPN)
+            .await?;
+        echo_within(&conn, b"hello").await?;
+        assert!(logs_contain("copying the Initial to the custom addresses"));
+        // the second copy arrives after the handshake of the first one started
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 2);
+        logs_assert(|lines| {
+            let bad = lines.iter().find(|line| {
+                (line.contains(" WARN ") && !line.contains("Insecure TLS config"))
+                    || (line.contains(" ERROR ") && !line.contains("Endpoint dropped without"))
+            });
+            match bad {
+                Some(line) => Err(line.to_string()),
+                None => Ok(()),
+            }
+        });
+        conn.close(0u32.into(), b"done");
+        held.close(0u32.into(), b"done");
+        router.shutdown().await.anyerr()?;
+        ep1.close().await;
+        Ok(())
+    }
 }

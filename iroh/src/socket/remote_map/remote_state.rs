@@ -1054,6 +1054,12 @@ impl RemoteStateActor {
     }
 }
 
+/// Whether a datagram starts with a QUIC version 1 Initial packet.
+fn is_initial(datagram: &[u8]) -> bool {
+    // Long header bit, and packet type 0. The fixed bit can be greased.
+    datagram.first().is_some_and(|first| first & 0xb0 == 0x80)
+}
+
 impl State {
     /// Handles [`RemoteStateMessage::SendDatagram`].
     fn handle_msg_send_datagram(
@@ -1074,7 +1080,19 @@ impl State {
             // TODO(Frando): We might want to include a local IP here in the future, if we confidently
             // know that it is the correct one.
             // See https://github.com/n0-computer/iroh/issues/4280.
-            smallvec![transports::FourTuple::from_remote(addr.remote())]
+            let mut targets = smallvec![transports::FourTuple::from_remote(addr.remote())];
+            // A relay link can be dead while it is still selected. The copy of an Initial on
+            // the custom address keeps a new dial working.
+            if addr.remote().is_relay() && is_initial(&transmit.contents) {
+                trace!("copying the Initial to the custom addresses");
+                targets.extend(
+                    self.paths
+                        .latest_custom_addrs()
+                        .into_iter()
+                        .map(|addr| transports::FourTuple::from_remote(addr.clone())),
+                );
+            }
+            targets
         } else {
             trace!(
                 paths = ?self.paths.addrs().collect::<Vec<_>>(),
