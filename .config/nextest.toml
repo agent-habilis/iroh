@@ -14,6 +14,16 @@ filter = 'test(::run_in_isolation::)'
 test-group = 'run-in-isolation'
 threads-required = 32
 
+[[profile.ci.overrides]]
+# This test waits 20 s for the outage, more than the default 30 s limit allows.
+filter = 'test(test_a_custom_open_that_waited_through_an_outage_completes)'
+slow-timeout = { period = "30s", terminate-after = 2 }
+
+[[profile.default.overrides]]
+# This test waits 20 s for the outage, more than the default 30 s limit allows.
+filter = 'test(test_a_custom_open_that_waited_through_an_outage_completes)'
+slow-timeout = { period = "30s", terminate-after = 2 }
+
 [profile.default]
 default-filter = 'not binary(patchbay)'
 slow-timeout = { period = "10s", terminate-after = 3 }

@@ -1198,6 +1198,34 @@ mod tests {
         Ok(())
     }
 
+    /// A custom address that is dead for 20 s, longer than the 10 challenges that fill the
+    /// initial congestion window of an unvalidated path: its open must complete when the
+    /// address works again.
+    #[tokio::test]
+    #[traced_test]
+    async fn test_a_custom_open_that_waited_through_an_outage_completes() -> Result<()> {
+        let client = crate::endpoint::QuicTransportConfig::builder()
+            .default_path_keep_alive_interval(Duration::from_millis(500))
+            .default_path_max_idle_timeout(Duration::from_secs(2))
+            .build();
+        let pair = custom_and_relay_with(client).await?;
+        let old = custom_path_id(&pair.conn);
+
+        pair.open.store(false, std::sync::atomic::Ordering::SeqCst);
+        let ended = || custom_path_id(&pair.conn) != old;
+        assert!(wait_for(10, ended).await, "{:?}", pair.conn.paths());
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        pair.open.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            wait_for(15, || is_custom_selected(&pair.conn)).await,
+            "{:?}",
+            pair.conn.paths()
+        );
+        pair.conn.close(0u32.into(), b"done");
+        pair.router.shutdown().await.anyerr()?;
+        Ok(())
+    }
+
     #[tokio::test]
     #[traced_test]
     async fn test_a_removed_custom_address_is_not_opened_again() -> Result<()> {
