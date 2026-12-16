@@ -169,7 +169,8 @@ impl RemotePathState {
         self.emit_pending_resolve_requests(result.err());
     }
 
-    /// For each custom transport, the address that was named or learned last. Addresses that
+    /// For each custom transport, the address that was named or learned last. An address that
+    /// a dial named wins over one that only a lookup or a connection gave. Addresses that
     /// came in 1 batch have 1 time: an open one then wins over an unused one, and that one over
     /// a closed one.
     pub(super) fn latest_custom_addrs(&self) -> Vec<&transports::Addr> {
@@ -183,7 +184,8 @@ impl RemotePathState {
                 PathStatus::Unknown => 1,
                 PathStatus::Inactive(_) | PathStatus::Unusable => 0,
             };
-            let rank = (state.sources.values().max().copied(), status);
+            let named = state.sources.contains_key(&Source::App);
+            let rank = (named, state.sources.values().max().copied(), status);
             let best = latest.entry(custom.id()).or_insert((rank, addr));
             if rank > best.0 {
                 *best = (rank, addr);
@@ -730,5 +732,18 @@ mod tests {
             resolved,
             Err(AddressLookupFailed::NoResults { .. })
         ));
+    }
+
+    #[test]
+    fn a_named_custom_address_wins_over_a_later_one_of_a_lookup() {
+        let mut state = RemotePathState::new(Default::default());
+        let custom = |n| transports::Addr::Custom(iroh_base::CustomAddr::from_parts(1, &[n]));
+        state.insert_multiple([custom(1)].into_iter(), Source::App);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let lookup = Source::AddressLookup {
+            name: "late".to_string(),
+        };
+        state.insert_multiple([custom(2)].into_iter(), lookup);
+        assert_eq!(state.latest_custom_addrs(), vec![&custom(1)]);
     }
 }

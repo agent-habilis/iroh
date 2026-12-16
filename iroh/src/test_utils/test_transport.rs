@@ -2640,4 +2640,344 @@ mod tests {
         router.shutdown().await.anyerr()?;
         Ok(())
     }
+
+    /// A lookup that knows the custom address of 1 endpoint only from the time it is published.
+    #[derive(Debug, Clone)]
+    struct LateLookup {
+        published: Arc<std::sync::atomic::AtomicBool>,
+        id: EndpointId,
+        addr: CustomAddr,
+        asked: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl AddressLookup for LateLookup {
+        fn publish(&self, _data: &EndpointData) {}
+
+        fn resolve(
+            &self,
+            endpoint_id: EndpointId,
+        ) -> Option<n0_future::stream::Boxed<Result<Item, crate::address_lookup::Error>>> {
+            self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let known =
+                endpoint_id == self.id && self.published.load(std::sync::atomic::Ordering::SeqCst);
+            known.then(|| {
+                let data = EndpointData::from_iter([TransportAddr::Custom(self.addr.clone())]);
+                let info = EndpointInfo { endpoint_id, data };
+                Box::pin(n0_future::stream::once(Ok(Item::new(info, "late", None)))) as _
+            })
+        }
+    }
+
+    /// The pair signalled over the relay, so the relay is selected. The session address is then
+    /// only in the lookup. A dial by id alone must still find it.
+    #[tokio::test]
+    #[traced_test]
+    async fn test_dial_by_id_with_a_relay_selected_asks_the_lookup() -> Result<()> {
+        let (relay_map, relay_url, _guard) = run_relay_server().await?;
+        let network = TestNetwork::new();
+        let published = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let s2 = SecretKey::generate();
+        let lookup = LateLookup {
+            published: published.clone(),
+            id: s2.public(),
+            addr: to_custom_addr(s2.public()),
+            asked: Default::default(),
+        };
+        let bind = |key: SecretKey| {
+            let inner = network.create_transport(key.public())?;
+            n0_error::Ok(
+                Endpoint::builder(presets::Minimal)
+                    .secret_key(key)
+                    .relay_mode(RelayMode::Custom(relay_map.clone()))
+                    .ca_tls_config(crate::tls::CaTlsConfig::insecure_skip_verify())
+                    .add_custom_transport(inner)
+                    .address_lookup(lookup.clone())
+                    .clear_ip_transports(),
+            )
+        };
+        let ep1 = bind(SecretKey::generate())?.bind().await?;
+        let ep2 = bind(s2.clone())?.bind().await?;
+        ep1.online().await;
+        ep2.online().await;
+        let router = Router::builder(ep2.clone()).accept(ECHO_ALPN, Echo).spawn();
+
+        let relay_only = EndpointAddr::new(s2.public()).with_relay_url(relay_url.clone());
+        let held = ep1.connect(relay_only, ECHO_ALPN).await?;
+        published.store(true, std::sync::atomic::Ordering::SeqCst);
+        // longer than the pause between 2 lookups of a remote
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let by_id = ep1
+            .connect(EndpointAddr::new(s2.public()), ECHO_ALPN)
+            .await?;
+        assert!(
+            wait_for(10, || has_custom_path(&by_id)).await,
+            "paths: {:?}",
+            by_id.paths()
+        );
+        assert!(
+            wait_for(10, || has_custom_path(&held)).await,
+            "paths of the held connection: {:?}",
+            held.paths()
+        );
+        by_id.close(0u32.into(), b"done");
+        held.close(0u32.into(), b"done");
+        router.shutdown().await.anyerr()?;
+        Ok(())
+    }
+
+    /// The dial named a custom address, and the lookup has another one of the same transport.
+    #[tokio::test]
+    #[traced_test]
+    async fn test_a_lookup_result_does_not_replace_a_named_custom_address() -> Result<()> {
+        let (relay_map, relay_url, _guard) = run_relay_server().await?;
+        let network = TestNetwork::new();
+        let published = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let s2 = SecretKey::generate();
+        let lookup = LateLookup {
+            published: published.clone(),
+            id: s2.public(),
+            addr: to_custom_addr(SecretKey::generate().public()),
+            asked: Default::default(),
+        };
+        let bind = |key: SecretKey| {
+            let inner = network.create_transport(key.public())?;
+            n0_error::Ok(
+                Endpoint::builder(presets::Minimal)
+                    .secret_key(key)
+                    .relay_mode(RelayMode::Custom(relay_map.clone()))
+                    .ca_tls_config(crate::tls::CaTlsConfig::insecure_skip_verify())
+                    .add_custom_transport(inner)
+                    .address_lookup(lookup.clone())
+                    .path_selector(Arc::new(RelayFirst))
+                    .clear_ip_transports(),
+            )
+        };
+        let ep1 = bind(SecretKey::generate())?.bind().await?;
+        let ep2 = bind(s2.clone())?.bind().await?;
+        ep1.online().await;
+        ep2.online().await;
+        let router = Router::builder(ep2.clone()).accept(ECHO_ALPN, Echo).spawn();
+
+        let relay_only = EndpointAddr::new(s2.public()).with_relay_url(relay_url.clone());
+        let held = ep1.connect(relay_only, ECHO_ALPN).await?;
+        ep1.inner()
+            .anyerr()?
+            .resolve_remote(relay_and_custom(&relay_url, s2.public()))
+            .await
+            .anyerr()?
+            .anyerr()?;
+        assert!(
+            wait_for(10, || has_custom_path(&held)).await,
+            "paths: {:?}",
+            held.paths()
+        );
+        published.store(true, std::sync::atomic::Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        ep1.inner()
+            .anyerr()?
+            .resolve_remote(EndpointAddr::new(s2.public()))
+            .await
+            .anyerr()?
+            .anyerr()?;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        logs_assert(|lines: &[&str]| {
+            match lines
+                .iter()
+                .filter(|l| l.contains("custom path opened"))
+                .count()
+            {
+                1 => Ok(()),
+                n => Err(format!("{n} custom paths opened")),
+            }
+        });
+        held.close(0u32.into(), b"done");
+        router.shutdown().await.anyerr()?;
+        Ok(())
+    }
+
+    /// A path that this side closed has no reopen. A lookup that still has its address opens it.
+    #[tokio::test]
+    #[traced_test]
+    async fn test_a_lookup_opens_a_known_address_whose_path_was_closed() -> Result<()> {
+        let (relay_map, relay_url, _guard) = run_relay_server().await?;
+        let network = TestNetwork::new();
+        let published = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let s2 = SecretKey::generate();
+        let lookup = LateLookup {
+            published: published.clone(),
+            id: s2.public(),
+            addr: to_custom_addr(s2.public()),
+            asked: Default::default(),
+        };
+        let bind = |key: SecretKey| {
+            let inner = network.create_transport(key.public())?;
+            n0_error::Ok(
+                Endpoint::builder(presets::Minimal)
+                    .secret_key(key)
+                    .relay_mode(RelayMode::Custom(relay_map.clone()))
+                    .ca_tls_config(crate::tls::CaTlsConfig::insecure_skip_verify())
+                    .add_custom_transport(inner)
+                    .address_lookup(lookup.clone())
+                    .path_selector(Arc::new(RelayFirst))
+                    .clear_ip_transports(),
+            )
+        };
+        let ep1 = bind(SecretKey::generate())?.bind().await?;
+        let ep2 = bind(s2.clone())?.bind().await?;
+        ep1.online().await;
+        ep2.online().await;
+        let router = Router::builder(ep2.clone()).accept(ECHO_ALPN, Echo).spawn();
+
+        let relay_only = EndpointAddr::new(s2.public()).with_relay_url(relay_url.clone());
+        let held = ep1.connect(relay_only, ECHO_ALPN).await?;
+        ep1.inner()
+            .anyerr()?
+            .resolve_remote(relay_and_custom(&relay_url, s2.public()))
+            .await
+            .anyerr()?
+            .anyerr()?;
+        assert!(
+            wait_for(10, || has_custom_path(&held)).await,
+            "paths: {:?}",
+            held.paths()
+        );
+        let custom = held
+            .paths()
+            .iter()
+            .find(|p| p.remote_addr().is_custom())
+            .map(|p| p.id())
+            .anyerr()?;
+        held.noq().path(custom).anyerr()?.close().anyerr()?;
+        assert!(
+            wait_for(10, || !has_custom_path(&held)).await,
+            "paths: {:?}",
+            held.paths()
+        );
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        published.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(!has_custom_path(&held), "paths: {:?}", held.paths());
+        ep1.inner()
+            .anyerr()?
+            .resolve_remote(EndpointAddr::new(s2.public()))
+            .await
+            .anyerr()?
+            .anyerr()?;
+        assert!(
+            wait_for(10, || has_custom_path(&held)).await,
+            "paths: {:?}",
+            held.paths()
+        );
+        held.close(0u32.into(), b"done");
+        router.shutdown().await.anyerr()?;
+        Ok(())
+    }
+
+    /// The address appears just after a lookup ended. The next dial must still get it soon.
+    #[tokio::test]
+    #[traced_test]
+    async fn test_a_dial_inside_the_lookup_pause_still_finds_a_new_address() -> Result<()> {
+        let (relay_map, relay_url, _guard) = run_relay_server().await?;
+        let network = TestNetwork::new();
+        let published = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let s2 = SecretKey::generate();
+        let lookup = LateLookup {
+            published: published.clone(),
+            id: s2.public(),
+            addr: to_custom_addr(s2.public()),
+            asked: Default::default(),
+        };
+        let bind = |key: SecretKey| {
+            let inner = network.create_transport(key.public())?;
+            n0_error::Ok(
+                Endpoint::builder(presets::Minimal)
+                    .secret_key(key)
+                    .relay_mode(RelayMode::Custom(relay_map.clone()))
+                    .ca_tls_config(crate::tls::CaTlsConfig::insecure_skip_verify())
+                    .add_custom_transport(inner)
+                    .address_lookup(lookup.clone())
+                    .path_selector(Arc::new(RelayFirst))
+                    .clear_ip_transports(),
+            )
+        };
+        let ep1 = bind(SecretKey::generate())?.bind().await?;
+        let ep2 = bind(s2.clone())?.bind().await?;
+        ep1.online().await;
+        ep2.online().await;
+        let router = Router::builder(ep2.clone()).accept(ECHO_ALPN, Echo).spawn();
+
+        let relay_only = EndpointAddr::new(s2.public()).with_relay_url(relay_url.clone());
+        let held = ep1.connect(relay_only, ECHO_ALPN).await?;
+        published.store(true, std::sync::atomic::Ordering::SeqCst);
+        ep1.inner()
+            .anyerr()?
+            .resolve_remote(EndpointAddr::new(s2.public()))
+            .await
+            .anyerr()?
+            .anyerr()?;
+        assert!(
+            wait_for(10, || has_custom_path(&held)).await,
+            "paths: {:?}",
+            held.paths()
+        );
+        held.close(0u32.into(), b"done");
+        router.shutdown().await.anyerr()?;
+        Ok(())
+    }
+
+    /// A pair on the relay dials often, and a lookup can be a DHT query.
+    #[tokio::test]
+    #[traced_test]
+    async fn test_many_dials_on_the_relay_ask_the_lookup_seldom() -> Result<()> {
+        let (relay_map, relay_url, _guard) = run_relay_server().await?;
+        let network = TestNetwork::new();
+        let published = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let s2 = SecretKey::generate();
+        let lookup = LateLookup {
+            published: published.clone(),
+            id: s2.public(),
+            addr: to_custom_addr(s2.public()),
+            asked: Default::default(),
+        };
+        let bind = |key: SecretKey| {
+            let inner = network.create_transport(key.public())?;
+            n0_error::Ok(
+                Endpoint::builder(presets::Minimal)
+                    .secret_key(key)
+                    .relay_mode(RelayMode::Custom(relay_map.clone()))
+                    .ca_tls_config(crate::tls::CaTlsConfig::insecure_skip_verify())
+                    .add_custom_transport(inner)
+                    .address_lookup(lookup.clone())
+                    .path_selector(Arc::new(RelayFirst))
+                    .clear_ip_transports(),
+            )
+        };
+        let ep1 = bind(SecretKey::generate())?.bind().await?;
+        let ep2 = bind(s2.clone())?.bind().await?;
+        ep1.online().await;
+        ep2.online().await;
+        let router = Router::builder(ep2.clone()).accept(ECHO_ALPN, Echo).spawn();
+
+        let relay_only = EndpointAddr::new(s2.public()).with_relay_url(relay_url.clone());
+        let held = ep1.connect(relay_only, ECHO_ALPN).await?;
+        let before = lookup.asked.load(std::sync::atomic::Ordering::SeqCst);
+        for _ in 0..100 {
+            ep1.inner()
+                .anyerr()?
+                .resolve_remote(EndpointAddr::new(s2.public()))
+                .await
+                .anyerr()?
+                .anyerr()?;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let lookups = lookup.asked.load(std::sync::atomic::Ordering::SeqCst) - before;
+        println!("lookups for 100 dials in 10 s: {lookups}");
+        assert!(
+            (2..=15).contains(&lookups),
+            "{lookups} lookups for 100 dials"
+        );
+        assert!(!has_custom_path(&held), "paths: {:?}", held.paths());
+        held.close(0u32.into(), b"done");
+        router.shutdown().await.anyerr()?;
+        Ok(())
+    }
 }

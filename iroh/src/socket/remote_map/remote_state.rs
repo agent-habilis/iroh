@@ -73,6 +73,9 @@ const UPGRADE_INTERVAL: Duration = Duration::from_secs(60);
 /// in a high frequency, and to keep data about previous path around for subsequent connections.
 const ACTOR_MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// The time from the end of an Address Lookup to the next one while a relay is selected.
+const LOOKUP_PAUSE: Duration = Duration::from_secs(1);
+
 // QUIC retransmits dropped Initials; a blocked transport must not retain them indefinitely.
 const DATAGRAM_SEND_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_DATAGRAM_SEND_TASKS: usize = 16;
@@ -180,6 +183,10 @@ struct State {
     /// The addresses that were removed while the current Address Lookup stream runs. A result
     /// of that stream can be older than the removal.
     removed_in_lookup: std::collections::HashSet<transports::Addr>,
+    /// When the last Address Lookup ended.
+    lookup_ended: Option<Instant>,
+    /// When to run the Address Lookup that a pause deferred.
+    lookup_due: Option<Instant>,
 
     /// The removed addresses to which a connection still has a path, because it had no other
     /// established one. No path selection takes them.
@@ -230,6 +237,8 @@ impl RemoteStateActor {
                 unarmed_paths: Default::default(),
                 pending_opens: Default::default(),
                 removed_in_lookup: Default::default(),
+                lookup_ended: None,
+                lookup_due: None,
                 removed_kept: Default::default(),
                 reopens: Default::default(),
                 address_lookup_stream: None,
@@ -299,6 +308,11 @@ impl RemoteStateActor {
                 None => MaybeFuture::None,
             };
             n0_future::pin!(scheduled_reopen);
+            let deferred_lookup = match self.state.lookup_due {
+                Some(when) => MaybeFuture::Some(time::sleep_until(when)),
+                None => MaybeFuture::None,
+            };
+            n0_future::pin!(deferred_lookup);
             if !self.is_idle(&inbox) {
                 idle_timeout
                     .as_mut()
@@ -359,6 +373,10 @@ impl RemoteStateActor {
                         self.open_path_on_all_conns(&addr);
                     }
                 }
+                _ = &mut deferred_lookup => {
+                    self.state.lookup_due = None;
+                    self.state.trigger_address_lookup();
+                }
                 _ = &mut scheduled_reopen => {
                     self.reopen_custom_paths();
                 }
@@ -368,7 +386,9 @@ impl RemoteStateActor {
                     self.trigger_holepunching();
                 }
                 Some(item) = maybe_next(self.state.address_lookup_stream.as_mut()), if self.state.address_lookup_stream.is_some() => {
-                    self.state.handle_address_lookup_item(item);
+                    for addr in self.state.handle_address_lookup_item(item) {
+                        self.open_looked_up_path(&addr);
+                    }
                 }
                 _ = check_connections.tick() => {
                     self.check_connections();
@@ -960,6 +980,42 @@ impl RemoteStateActor {
         }
     }
 
+    /// Opens an address of a lookup result on each connection that does not have it and does not
+    /// wait for it. It does not replace a custom path that a connection has or waits for.
+    fn open_looked_up_path(&mut self, open_addr: &transports::FourTuple) {
+        let transport = custom_transport(open_addr);
+        for (conn_id, conn_state) in self.connections.iter() {
+            let taken = transport.is_some()
+                && (conn_state
+                    .live_paths()
+                    .any(|(_, addr)| custom_transport(addr) == transport)
+                    || self.state.pending_opens.iter().any(|((id, _), addr)| {
+                        id == conn_id && custom_transport(addr) == transport
+                    }));
+            if taken {
+                continue;
+            }
+            let waits = self
+                .state
+                .pending_opens
+                .iter()
+                .any(|((id, _), addr)| id == conn_id && addr == open_addr)
+                || self
+                    .state
+                    .reopens
+                    .get(&(*conn_id, open_addr.remote()))
+                    .is_some_and(|reopen| reopen.pending);
+            if waits {
+                continue;
+            }
+            let Some(conn) = conn_state.handle.upgrade() else {
+                continue;
+            };
+            self.state
+                .open_path_on_conn(*conn_id, conn_state, &conn, open_addr);
+        }
+    }
+
     /// Handles regularly checking if any paths need hole punching currently
     ///
     /// Currently we need to have 1 IP path, with a good enough latency.
@@ -1102,12 +1158,25 @@ impl State {
 
     /// Triggers Address Lookup for the remote endpoint, if needed.
     ///
-    /// Does not start Address Lookup if we have a selected path or if Address Lookup is
-    /// currently running.
+    /// Does not start Address Lookup while one is running, or if the selected path is IP or
+    /// custom. A selected relay does not stop it: the lookup can know a better address. It then
+    /// starts at most once in [`LOOKUP_PAUSE`]: a call inside the pause runs it at the end.
     fn trigger_address_lookup(&mut self) {
-        if self.selected_path.is_some() || self.address_lookup_stream.is_some() {
+        if self.address_lookup_stream.is_some() {
             return;
         }
+        if let Some(selected) = &self.selected_path {
+            if !selected.remote().is_relay() {
+                return;
+            }
+            if let Some(ended) = self.lookup_ended
+                && ended.elapsed() < LOOKUP_PAUSE
+            {
+                self.lookup_due = Some(ended + LOOKUP_PAUSE);
+                return;
+            }
+        }
+        self.lookup_due = None;
         let stream = self.address_lookup.resolve(self.endpoint_id);
         let stream = stream.filter_map(|item| match item {
             // We don't care about errors from individual services, we just continue.
@@ -1123,15 +1192,18 @@ impl State {
     /// Handles an address lookup result.
     ///
     /// All address lookup results end up being sent here. It takes care of updating the
-    /// [`RemotePathState`] with the results.
+    /// [`RemotePathState`] with the results. Returns the addresses to open: each custom and
+    /// each relay address of the item.
     fn handle_address_lookup_item(
         &mut self,
         item: Option<Result<AddressLookupItem, AddressLookupFailed>>,
-    ) {
+    ) -> Vec<transports::FourTuple> {
+        let mut to_open = Vec::new();
         match item {
             None => {
                 self.paths.address_lookup_finished(Ok(()));
                 self.address_lookup_stream = None;
+                self.lookup_ended = Some(Instant::now());
                 self.removed_in_lookup.clear();
             }
             Some(Err(err)) => {
@@ -1142,6 +1214,7 @@ impl State {
                 }
                 self.paths.address_lookup_finished(Err(err));
                 self.address_lookup_stream = None;
+                self.lookup_ended = Some(Instant::now());
                 self.removed_in_lookup.clear();
             }
             Some(Ok(item)) => {
@@ -1157,13 +1230,18 @@ impl State {
                     let addrs =
                         to_transports_addr(self.endpoint_id, item.into_endpoint_addr().addrs)
                             .filter(|addr| !self.removed_in_lookup.contains(addr))
-                            .inspect(|addr| {
-                                self.removed_kept.remove(addr);
-                            });
-                    self.paths.insert_multiple(addrs, source);
+                            .collect::<Vec<_>>();
+                    for addr in &addrs {
+                        self.removed_kept.remove(addr);
+                        if !matches!(addr, transports::Addr::Ip(_)) {
+                            to_open.push(transports::FourTuple::from_remote(addr.clone()));
+                        }
+                    }
+                    self.paths.insert_multiple(addrs.into_iter(), source);
                 }
             }
         }
+        to_open
     }
 
     /// Unconditionally perform holepunching.
