@@ -1711,7 +1711,7 @@ impl ConnectionState {
 fn broke(reason: &noq_proto::PathAbandonReason) -> bool {
     use noq_proto::{PathAbandonReason, TransportErrorCode};
     match reason {
-        PathAbandonReason::UnusableAfterNetworkChange => true,
+        PathAbandonReason::UnusableAfterNetworkChange | PathAbandonReason::TimedOut => true,
         PathAbandonReason::RemoteAbandoned { error_code } => {
             *error_code == TransportErrorCode::PATH_UNSTABLE_OR_POOR.into()
         }

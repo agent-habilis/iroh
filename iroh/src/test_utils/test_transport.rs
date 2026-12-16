@@ -1157,6 +1157,47 @@ mod tests {
         Ok(())
     }
 
+    /// An outage that the client sees first. It ends the path for its own timeout, and the
+    /// server, which has a longer one, can open no path.
+    #[tokio::test]
+    #[traced_test]
+    async fn test_custom_path_returns_after_the_client_timed_it_out() -> Result<()> {
+        let client = crate::endpoint::QuicTransportConfig::builder()
+            .default_path_keep_alive_interval(Duration::from_millis(500))
+            .default_path_max_idle_timeout(Duration::from_secs(2))
+            .build();
+        let pair = custom_and_relay_with(client).await?;
+        let old = custom_path_id(&pair.conn);
+        let server = pair.conn.remote_id().fmt_short().to_string();
+
+        pair.open.store(false, std::sync::atomic::Ordering::SeqCst);
+        let ended = || custom_path_id(&pair.conn) != old;
+        assert!(wait_for(10, ended).await, "{:?}", pair.conn.paths());
+        pair.open.store(true, std::sync::atomic::Ordering::SeqCst);
+
+        assert!(
+            wait_for(10, || is_custom_selected(&pair.conn)).await,
+            "{:?}",
+            pair.conn.paths()
+        );
+        logs_assert(|lines: &[&str]| {
+            let client_span = format!("RemoteStateActor{{remote={server}");
+            if lines.iter().any(|l| {
+                l.contains(&client_span)
+                    && l.contains("reason: TimedOut")
+                    && l.ends_with("path event")
+            }) {
+                Ok(())
+            } else {
+                Err("the client did not end the path for its own timeout".into())
+            }
+        });
+        echo_within(&pair.conn, b"after").await?;
+        pair.conn.close(0u32.into(), b"done");
+        pair.router.shutdown().await.anyerr()?;
+        Ok(())
+    }
+
     #[tokio::test]
     #[traced_test]
     async fn test_a_removed_custom_address_is_not_opened_again() -> Result<()> {
