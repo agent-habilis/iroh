@@ -472,17 +472,11 @@ impl ClientBuilder {
         })?;
         // The relay URL is exchanged with the http(s) scheme in tickets and similar.
         // We need to use the ws:// or wss:// schemes when connecting with websockets, though.
-        dial_url
-            .set_scheme(match self.url.scheme() {
-                "http" => "ws",
-                "ws" => "ws",
-                _ => "wss",
+        browser_websocket_url(&mut dial_url, self.url.scheme()).map_err(|_| {
+            e!(ConnectError::InvalidWebsocketUrl {
+                url: dial_url.clone()
             })
-            .map_err(|_| {
-                e!(ConnectError::InvalidWebsocketUrl {
-                    url: dial_url.clone()
-                })
-            })?;
+        })?;
 
         if let Some(token) = self.auth_token.as_ref() {
             dial_url
@@ -638,8 +632,27 @@ impl Stream for ClientStream {
     }
 }
 
+/// Makes the URL that a browser dials from the HTTP URL of a relay endpoint.
+#[cfg(any(wasm_browser, test))]
+fn browser_websocket_url(url: &mut url::Url, relay_scheme: &str) -> Result<(), ()> {
+    url.set_scheme(match relay_scheme {
+        "http" => "ws",
+        "ws" => "ws",
+        _ => "wss",
+    })?;
+    crate::http::remove_trailing_host_dot(url);
+    Ok(())
+}
+
 #[cfg(all(test, feature = "server"))]
 mod tests {
+    #[test]
+    fn a_browser_dials_the_relay_without_the_trailing_dot() {
+        let mut url: url::Url = "https://relay.example./relay".parse().unwrap();
+        super::browser_websocket_url(&mut url, "https").unwrap();
+        assert_eq!(url.as_str(), "wss://relay.example/relay");
+    }
+
     use std::{net::Ipv4Addr, time::Duration};
 
     use n0_future::{SinkExt, StreamExt};
