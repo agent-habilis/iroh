@@ -3234,4 +3234,148 @@ mod tests {
         router.shutdown().await.anyerr()?;
         Ok(())
     }
+
+    fn custom_addr(transport_id: u64, endpoint: EndpointId) -> CustomAddr {
+        CustomAddr::from((transport_id, &endpoint.as_bytes()[..]))
+    }
+
+    const LOW_ID: u64 = TEST_TRANSPORT_ID;
+
+    const HIGH_ID: u64 = TEST_TRANSPORT_ID + 1;
+
+    /// Two endpoints that each have two custom transports.
+    ///
+    /// The transport with `HIGH_ID` has a 10 s RTT advantage over the one with `LOW_ID`.
+    struct TwoCustom {
+        ep1: Endpoint,
+        router: Router,
+        id2: EndpointId,
+    }
+
+    impl TwoCustom {
+        async fn new() -> Result<Self> {
+            let low_network = TestNetwork::with_transport_id(LOW_ID);
+            let high_network = TestNetwork::with_transport_id(HIGH_ID);
+            let build = |secret_key: SecretKey| {
+                let low = low_network.create_transport(secret_key.public())?;
+                let high = high_network.create_transport(secret_key.public())?;
+                let selector = BiasedRttPathSelector::default().with_bias(
+                    AddrKind::Custom(HIGH_ID),
+                    TransportBias::primary().with_rtt_advantage(Duration::from_secs(10)),
+                );
+                n0_error::Ok(
+                    Endpoint::builder(presets::N0)
+                        .secret_key(secret_key)
+                        .relay_mode(RelayMode::Disabled)
+                        .ca_tls_config(crate::tls::CaTlsConfig::insecure_skip_verify())
+                        .add_custom_transport(low)
+                        .add_custom_transport(high)
+                        .path_selector(Arc::new(selector))
+                        .clear_ip_transports(),
+                )
+            };
+            let s2 = SecretKey::generate();
+            let ep1 = build(SecretKey::generate())?.bind().await?;
+            let ep2 = build(s2.clone())?.bind().await?;
+            let router = Router::builder(ep2).accept(ECHO_ALPN, Echo).spawn();
+            Ok(Self {
+                ep1,
+                router,
+                id2: s2.public(),
+            })
+        }
+
+        fn addr(&self, transport_ids: &[u64]) -> EndpointAddr {
+            EndpointAddr::from_parts(
+                self.id2,
+                transport_ids
+                    .iter()
+                    .map(|id| TransportAddr::Custom(custom_addr(*id, self.id2))),
+            )
+        }
+
+        /// Learns the addresses without opening a connection, because a new connection
+        /// runs the path selector and would hide a missing path.
+        async fn learn(&self, transport_ids: &[u64]) -> Result<()> {
+            self.ep1
+                .inner()
+                .anyerr()?
+                .resolve_remote(self.addr(transport_ids))
+                .await
+                .anyerr()?
+                .anyerr()?;
+            Ok(())
+        }
+    }
+
+    fn is_custom_id_selected(conn: &Connection, id: u64) -> bool {
+        conn.paths().iter().any(|p| {
+            p.is_selected() && matches!(p.remote_addr(), TransportAddr::Custom(a) if a.id() == id)
+        })
+    }
+
+    /// A connection selected on a low-bias custom transport must open and select the
+    /// high-bias custom transport once its address is learned later.
+    #[tokio::test]
+    #[traced_test]
+    async fn test_late_high_bias_custom_transport_wins_over_selected_custom() -> Result<()> {
+        let t = TwoCustom::new().await?;
+        let conn = t.ep1.connect(t.addr(&[LOW_ID]), ECHO_ALPN).await?;
+        assert!(
+            is_custom_id_selected(&conn, LOW_ID),
+            "low-bias path is selected first"
+        );
+
+        t.learn(&[LOW_ID, HIGH_ID]).await?;
+
+        let promoted = tokio::time::timeout(Duration::from_secs(5), async {
+            while !is_custom_id_selected(&conn, HIGH_ID) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await;
+        assert!(
+            promoted.is_ok(),
+            "high-bias custom path must become selected, paths: {:?}",
+            conn.paths()
+        );
+
+        verify_echo(&conn, b"late high bias").await?;
+        conn.close(0u32.into(), b"done");
+        t.router.shutdown().await.anyerr()?;
+        Ok(())
+    }
+
+    /// A late low-bias address must not displace the selected high-bias path.
+    /// The cost is a backup path on the low-bias transport.
+    #[tokio::test]
+    #[traced_test]
+    async fn test_late_low_bias_custom_transport_stays_backup() -> Result<()> {
+        let t = TwoCustom::new().await?;
+        let conn = t.ep1.connect(t.addr(&[HIGH_ID]), ECHO_ALPN).await?;
+        assert!(
+            is_custom_id_selected(&conn, HIGH_ID),
+            "high-bias path is selected first"
+        );
+
+        t.learn(&[LOW_ID, HIGH_ID]).await?;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+
+        assert!(
+            is_custom_id_selected(&conn, HIGH_ID),
+            "high-bias path stays selected, paths: {:?}",
+            conn.paths()
+        );
+        assert_eq!(
+            conn.paths().len(),
+            2,
+            "the low-bias path is open as a backup, paths: {:?}",
+            conn.paths()
+        );
+
+        verify_echo(&conn, b"low bias is backup").await?;
+        conn.close(0u32.into(), b"done");
+        t.router.shutdown().await.anyerr()?;
+        Ok(())
+    }
 }

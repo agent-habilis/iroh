@@ -2262,4 +2262,160 @@ mod tests {
         router.shutdown().await.anyerr()?;
         Ok(())
     }
+
+    /// Closes the endpoint of a router while the handshake of `client` is open: the proxy passes
+    /// only the first datagram of the client.
+    ///
+    /// Such a handshake ends with `LocallyClosed`, a moment before the router cancels it. The
+    /// app closed the endpoint on purpose, so the router must not warn about it. A handler that
+    /// is slow to shut down makes that moment long enough to see.
+    async fn close_the_router_in_the_handshake_of(client: Endpoint) -> Result {
+        #[derive(Debug)]
+        struct SlowToShutDown;
+
+        impl ProtocolHandler for SlowToShutDown {
+            async fn accept(&self, _connection: Connection) -> Result<(), AcceptError> {
+                Ok(())
+            }
+
+            async fn shutdown(&self) {
+                n0_future::time::sleep(Duration::from_millis(500)).await;
+            }
+        }
+
+        let server = Endpoint::bind(presets::Minimal).await?;
+        let router = Router::builder(server.clone())
+            .accept(ECHO_ALPN, SlowToShutDown)
+            .spawn();
+        let (proxy_addr, proxy, _replied) = proxy_to_first_packet_only(ipv4_addr(&server)).await?;
+        let addr = iroh_base::EndpointAddr::new(server.id())
+            .with_addrs([iroh_base::TransportAddr::Ip(proxy_addr)]);
+
+        let dialing = tokio::spawn({
+            let client = client.clone();
+            async move { client.connect(addr, ECHO_ALPN).await }
+        });
+        n0_future::time::sleep(Duration::from_millis(500)).await;
+
+        server.close().await;
+        n0_future::time::sleep(Duration::from_millis(200)).await;
+
+        dialing.abort();
+        proxy.iter().for_each(|task| task.abort());
+        client.close().await;
+        router.shutdown().await.anyerr()?;
+        Ok(())
+    }
+
+    // The same misconfiguration with the default, post-quantum client. Only a ClientHello of more
+    // than one datagram reaches the read of the ALPN with this error, so the line also proves
+    // that the post-quantum path ran.
+    #[cfg(any(feature = "tls-ring-ml-kem", feature = "tls-aws-lc-rs"))]
+    #[tokio::test]
+    #[traced_test]
+    async fn a_post_quantum_dialer_with_an_unknown_alpn_makes_the_router_warn() -> Result {
+        let server = Endpoint::bind(presets::Minimal).await?;
+        let router = Router::builder(server.clone())
+            .accept(ECHO_ALPN, Echo)
+            .spawn();
+        let client = Endpoint::bind(presets::Minimal).await?;
+
+        let res = client.connect(server.addr(), b"/iroh/other/1").await;
+        assert!(res.is_err(), "the router serves no such ALPN");
+        n0_future::time::sleep(Duration::from_millis(300)).await;
+
+        logs_assert(|lines: &[&str]| {
+            let warned = lines.iter().any(|line| {
+                line.contains(" WARN ")
+                    && line.contains("Ignoring connection: invalid handshake")
+                    && line.contains("peer doesn't support any known protocol")
+            });
+            if warned {
+                Ok(())
+            } else {
+                Err("the router did not warn about a dialer with an unknown ALPN".to_string())
+            }
+        });
+        client.close().await;
+        router.shutdown().await.anyerr()?;
+        Ok(())
+    }
+
+    // The default, post-quantum client needs two datagrams for its ClientHello, and the proxy
+    // passes one. The router waits for the rest in the read of the ALPN, and the idle timeout
+    // ends the handshake there. A client with a one-datagram ClientHello does not stop at that
+    // point, so the line also proves that the post-quantum path ran.
+    #[cfg(any(feature = "tls-ring-ml-kem", feature = "tls-aws-lc-rs"))]
+    #[tokio::test]
+    #[traced_test]
+    async fn a_post_quantum_dialer_that_goes_silent_does_not_make_the_router_warn() -> Result {
+        let short_idle = crate::endpoint::QuicTransportConfig::builder()
+            .max_idle_timeout(Some(
+                crate::endpoint::IdleTimeout::try_from(Duration::from_secs(1)).anyerr()?,
+            ))
+            .build();
+        let server = Endpoint::builder(presets::Minimal)
+            .transport_config(short_idle)
+            .bind()
+            .await?;
+        let router = Router::builder(server.clone())
+            .accept(ECHO_ALPN, Echo)
+            .spawn();
+        let (proxy_addr, proxy, _replied) = proxy_to_first_packet_only(ipv4_addr(&server)).await?;
+        let client = Endpoint::bind(presets::Minimal).await?;
+        let addr = iroh_base::EndpointAddr::new(server.id())
+            .with_addrs([iroh_base::TransportAddr::Ip(proxy_addr)]);
+
+        let dialing = tokio::spawn({
+            let client = client.clone();
+            async move { client.connect(addr, ECHO_ALPN).await }
+        });
+        n0_future::time::sleep(Duration::from_secs(4)).await;
+
+        assert_no_warning!(
+            "Ignoring connection",
+            "a dialer that went silent in the handshake"
+        );
+        logs_assert(|lines: &[&str]| {
+            let timed_out = lines.iter().any(|line| {
+                line.contains(" DEBUG ") && line.contains("Ignoring connection: invalid handshake")
+            });
+            if timed_out {
+                Ok(())
+            } else {
+                Err("the router did not log the timeout of the handshake at debug".to_string())
+            }
+        });
+        dialing.abort();
+        proxy.iter().for_each(|task| task.abort());
+        client.close().await;
+        router.shutdown().await.anyerr()?;
+        Ok(())
+    }
+
+    // A post-quantum ClientHello is half there, so the close ends the read of the ALPN.
+    #[cfg(any(feature = "tls-ring-ml-kem", feature = "tls-aws-lc-rs"))]
+    #[tokio::test]
+    #[traced_test]
+    async fn a_post_quantum_handshake_that_the_close_ends_does_not_make_the_router_warn() -> Result
+    {
+        close_the_router_in_the_handshake_of(Endpoint::bind(presets::Minimal).await?).await?;
+
+        assert_no_warning!(
+            "Ignoring connection: invalid handshake",
+            "a handshake that the close of the endpoint ended"
+        );
+        // Without this line the test would pass when the handshake stops at another step.
+        logs_assert(|lines: &[&str]| {
+            let ended = lines.iter().any(|line| {
+                line.contains(" DEBUG ") && line.contains("Ignoring connection: invalid handshake")
+            });
+            if ended {
+                Ok(())
+            } else {
+                Err("the router did not log the end of the handshake at debug".to_string())
+            }
+        });
+        Ok(())
+    }
 }

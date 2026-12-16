@@ -797,4 +797,20 @@ mod tests {
             ));
         }
     }
+
+    #[test]
+    fn a_message_to_a_relay_actor_with_a_full_inbox_is_a_warning() {
+        let (sender, _receiver) = change_sender(1);
+        sender.actor_stop.cancel();
+
+        let warns = warns_during(|| {
+            sender.rebind().expect("rebind");
+            sender.rebind().expect("rebind");
+        });
+
+        assert!(
+            warns.contains("dropping message for relay actor, channel is full"),
+            "{warns}"
+        );
+    }
 }

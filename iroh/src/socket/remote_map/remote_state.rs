@@ -2494,4 +2494,149 @@ mod tests {
             "the only open path is hidden after noq refused to close it"
         );
     }
+
+    // A connection with no free path id queues the address for a later attempt. The timer opens
+    // the queued addresses on all connections of the remote, and each one that is still
+    // exhausted queues the address again. A queued copy is enough, or the queue grows without
+    // bound.
+    #[cfg(with_crypto_provider)]
+    #[tokio::test]
+    async fn exhausted_connections_do_not_grow_the_retry_queue() {
+        let mut paths = three_paths().await;
+        let conn = paths.conn.clone();
+        let id = ConnId(conn.stable_id());
+        let ip = |port| {
+            transports::FourTuple::from_remote(transports::Addr::Ip(std::net::SocketAddr::from((
+                [127, 0, 0, 1],
+                port,
+            ))))
+        };
+        let mut open = |addr: &transports::FourTuple| {
+            let conn_state = paths.actor.connections.get(&id).expect("registered");
+            paths
+                .actor
+                .state
+                .open_path_on_conn(id, conn_state, &conn, addr);
+            paths.actor.state.pending_open_paths.clone()
+        };
+        let full = (5000..5032)
+            .map(ip)
+            .find(|addr| !open(addr).is_empty())
+            .expect("the connection runs out of path ids");
+
+        for _ in 0..3 {
+            open(&full);
+        }
+
+        assert_eq!(open(&full), [full], "one address queued, once");
+    }
+
+    #[cfg(not(wasm_browser))]
+    // A relay whose queue is full keeps each send to it pending. Such a send cannot come from a
+    // custom transport: iroh drops a transmit that a custom sender does not take.
+    #[tokio::test]
+    async fn a_full_relay_queue_does_not_delay_the_selected_path() {
+        use std::pin::Pin;
+
+        use iroh_base::{RelayUrl, SecretKey};
+
+        use crate::socket::{
+            biased_rtt_path_selector::BiasedRttPathSelector,
+            transports::{IpConfig, Transmit},
+        };
+
+        let receiver = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let selected = transports::Addr::Ip(receiver.local_addr().expect("local addr"));
+        let endpoint_id = SecretKey::from_bytes(&[1u8; 32]).public();
+        let relay_url: RelayUrl = "https://relay.example.invalid".parse().expect("url");
+        let relay = transports::Addr::Relay(relay_url.clone(), endpoint_id);
+
+        let ip = IpConfig::V4 {
+            ip_net: ipnet::Ipv4Net::new([127, 0, 0, 1].into(), 8).expect("prefix"),
+            port: 0,
+            is_required: true,
+            is_default: true,
+        };
+        let (mut sender, _relay_queue) =
+            TransportsSender::with_bounded_relay(1, std::iter::once(ip));
+        let queued = Transmit {
+            ecn: None,
+            contents: b"queued",
+            segment_size: None,
+        };
+        let relay_path = transports::FourTuple::Relay {
+            url: relay_url,
+            endpoint_id,
+        };
+        n0_future::future::poll_fn(|cx| Pin::new(&mut sender).poll_send(cx, &relay_path, &queued))
+            .await
+            .expect("fill the relay queue");
+
+        // A new socket reports that it is not writable until the reactor saw it, and 2 sends
+        // that wait at the same time share 1 waker. The socket of an endpoint is past that.
+        let selected_path = transports::FourTuple::from_remote(selected.clone());
+        n0_future::future::poll_fn(|cx| {
+            Pin::new(&mut sender).poll_send(cx, &selected_path, &queued)
+        })
+        .await
+        .expect("first send");
+        receiver.recv(&mut [0u8; 16]).await.expect("first receive");
+
+        let local_direct_addrs = n0_watcher::Watchable::new(BTreeSet::new());
+        let mut actor = RemoteStateActor::new(
+            endpoint_id,
+            local_direct_addrs.watch(),
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            Arc::new(BiasedRttPathSelector::default()),
+        );
+        actor.state.paths.insert_open_path(relay, Source::App);
+        actor
+            .state
+            .paths
+            .insert_open_path(selected.clone(), Source::App);
+        actor.state.selected_path = Some(selected_path);
+
+        // More datagrams than there are send slots, all within the time for which a send to
+        // the full queue holds its slot.
+        let count = MAX_DATAGRAM_SEND_TASKS + 8;
+        let mut send_tasks = new_send_tasks();
+        // In pairs, as the 2 datagrams of a post-quantum ClientHello arrive.
+        for _ in 0..count / 2 {
+            for _ in 0..2 {
+                let transmit = OwnedTransmit {
+                    ecn: None,
+                    contents: bytes::Bytes::from_static(b"initial"),
+                    segment_size: None,
+                };
+                actor.state.handle_msg_send_datagram(
+                    Box::new(sender.clone()),
+                    transmit,
+                    &mut send_tasks,
+                );
+            }
+            // Lets the sends that can finish do so.
+            time::timeout(Duration::from_millis(20), async {
+                while send_tasks.next().await.is_some() {}
+            })
+            .await
+            .ok();
+        }
+
+        let mut received = 0;
+        let mut buf = [0u8; 16];
+        while time::timeout(Duration::from_millis(500), receiver.recv(&mut buf))
+            .await
+            .is_ok()
+        {
+            received += 1;
+        }
+        assert_eq!(
+            received, count,
+            "the full relay queue delayed the selected path"
+        );
+    }
 }

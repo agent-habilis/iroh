@@ -4610,4 +4610,469 @@ mod tests {
         target.close().await;
         Ok(())
     }
+
+    /// Counts the warnings of noq-proto. `logs_contain` sees only the lines that carry the span
+    /// of the test, and the timers of noq run outside of it.
+    #[derive(Debug, Clone, Default)]
+    struct NoqWarnings(Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl NoqWarnings {
+        /// Counts the path faults of noq-proto on this thread until the guard is dropped.
+        fn install(&self) -> tracing::subscriber::DefaultGuard {
+            use tracing_subscriber::layer::SubscriberExt;
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(self.clone()))
+        }
+
+        fn count(&self) -> usize {
+            self.0.lock().expect("lock").len()
+        }
+    }
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for NoqWarnings {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            let meta = event.metadata();
+            if meta.target().starts_with("noq_proto") {
+                let mut text = String::new();
+                event.record(
+                    &mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                        text.push_str(&format!("{}={value:?} ", field.name()));
+                    },
+                );
+                // noq logs an idle timer on the last open path at debug, and it is the fault
+                // that the path idle timeout of iroh must not cause.
+                if *meta.level() == tracing::Level::WARN
+                    || text.contains("idle timer fired on the last open path")
+                {
+                    self.0.lock().expect("lock").push(text);
+                }
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum ShortIdleOn {
+        /// The config of the connection that the client opens.
+        ConnectOptions,
+        /// The config of the connection that the server accepts.
+        AcceptWith,
+    }
+
+    /// Opens a connection over an IP path and a relay path, with a path idle timeout of 15 s on
+    /// the endpoints and a short one on a single side. Returns whether the IP path idled out
+    /// beside the relay path within 8 s.
+    async fn ip_path_idles_out_with_a_short_timeout_on(side: ShortIdleOn) -> Result<bool> {
+        let (relay_map, _relay_url, _relay_guard) = run_relay_server().await?;
+        let short = super::QuicTransportConfig::builder()
+            .default_path_max_idle_timeout(Duration::from_secs(1))
+            .build();
+        let server = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Custom(relay_map.clone()))
+            .alpns(vec![TEST_ALPN.to_vec()])
+            .ca_tls_config(CaTlsConfig::insecure_skip_verify())
+            .bind()
+            .await?;
+        server.online().await;
+        let client = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Custom(relay_map))
+            .ca_tls_config(CaTlsConfig::insecure_skip_verify())
+            .bind()
+            .await?;
+        client.online().await;
+        let accepting = tokio::spawn({
+            let server = server.clone();
+            let short = short.clone();
+            async move {
+                let mut kept = Vec::new();
+                while let Some(incoming) = server.accept().await {
+                    let accepted = if side == ShortIdleOn::AcceptWith {
+                        let config = server
+                            .create_server_config_builder(vec![TEST_ALPN.to_vec()])
+                            .set_transport_config(short.clone())
+                            .build();
+                        incoming
+                            .accept_with(Arc::new(config))
+                            .expect("accept with a config")
+                            .await
+                    } else {
+                        incoming.await
+                    };
+                    if let Ok(conn) = accepted {
+                        kept.push(conn);
+                    }
+                }
+            }
+        });
+        let conn = if side == ShortIdleOn::ConnectOptions {
+            let opts = super::ConnectOptions::new().with_transport_config(short);
+            client
+                .connect_with_opts(server.addr(), TEST_ALPN, opts)
+                .await?
+                .await?
+        } else {
+            client.connect(server.addr(), TEST_ALPN).await?
+        };
+
+        let mut paths = conn.paths_stream();
+        let mut had_two = false;
+        let mut idled_out = false;
+        time::timeout(Duration::from_secs(8), async {
+            while let Some(infos) = paths.next().await {
+                let has_ip = infos.iter().any(|info| info.is_ip());
+                let has_relay = infos.iter().any(|info| info.is_relay());
+                had_two |= has_ip && has_relay;
+                if had_two && !has_ip && has_relay {
+                    idled_out = true;
+                    break;
+                }
+            }
+        })
+        .await
+        .ok();
+        assert!(
+            had_two,
+            "the connection never had an IP path and a relay path"
+        );
+        conn.close(0u8.into(), b"");
+        accepting.abort();
+        client.close().await;
+        server.close().await;
+        Ok(idled_out)
+    }
+
+    // A pair that was dialed before the dialer knew the relay of the remote has no relay path on
+    // that connection. When the relay is learned later, the live connection must get a relay path
+    // as a fallback, and the IP path must stay the selected one.
+    #[tokio::test]
+    #[traced_test]
+    async fn a_relay_added_after_the_dial_becomes_a_path_of_the_live_connection() -> Result {
+        let (relay_map, _relay_url, _guard) = run_relay_server().await?;
+        let server = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Custom(relay_map.clone()))
+            .alpns(vec![TEST_ALPN.to_vec()])
+            .ca_tls_config(CaTlsConfig::insecure_skip_verify())
+            .bind()
+            .await?;
+        server.online().await;
+        let client = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Custom(relay_map))
+            .ca_tls_config(CaTlsConfig::insecure_skip_verify())
+            .bind()
+            .await?;
+        let kept = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let accepting = tokio::spawn({
+            let (server, kept) = (server.clone(), kept.clone());
+            async move {
+                while let Some(incoming) = server.accept().await {
+                    if let Ok(conn) = incoming.await {
+                        kept.lock().expect("lock").push(conn);
+                    }
+                }
+            }
+        });
+
+        // The dial carries IP addresses only: no relay url.
+        let full = server.addr();
+        let ip_only = EndpointAddr::new(full.id).with_addrs(
+            full.ip_addrs()
+                .map(|addr| crate::TransportAddr::Ip(*addr))
+                .collect::<Vec<_>>(),
+        );
+        let conn = client.connect(ip_only, TEST_ALPN).await?;
+        assert!(
+            conn.paths().iter().all(|path| !path.is_relay()),
+            "dialed with no relay url, the connection starts on IP only"
+        );
+
+        // The relay url is learned, without a dial.
+        client.add_endpoint_addr(full).await?;
+
+        let mut paths = conn.paths_stream();
+        let relay_is_a_fallback = time::timeout(Duration::from_secs(5), async move {
+            while let Some(infos) = paths.next().await {
+                if infos.iter().any(|info| info.is_relay()) {
+                    let relay_selected = infos
+                        .iter()
+                        .any(|info| info.is_relay() && info.is_selected());
+                    let ip_selected = infos.iter().any(|info| info.is_ip() && info.is_selected());
+                    return ip_selected && !relay_selected;
+                }
+            }
+            false
+        })
+        .await
+        .expect("no relay path opened on the live connection");
+        assert!(
+            relay_is_a_fallback,
+            "the relay path must not be selected while the IP path is"
+        );
+
+        conn.close(0u8.into(), b"");
+        client.close().await;
+        server.close().await;
+        accepting.abort();
+        Ok(())
+    }
+
+    // A client that closes its endpoint ends its relay connection. The relay server sees the
+    // end of the stream. It is a normal end, and the server must not log it as a warning.
+    #[tokio::test]
+    #[traced_test]
+    async fn a_client_that_closes_cleanly_does_not_make_the_relay_server_warn() -> Result {
+        let (relay_map, _relay_url, _guard) = run_relay_server().await?;
+        for _ in 0..5 {
+            let client = Endpoint::builder(presets::Minimal)
+                .relay_mode(RelayMode::Custom(relay_map.clone()))
+                .ca_tls_config(CaTlsConfig::insecure_skip_verify())
+                .bind()
+                .await?;
+            client.online().await;
+            client.close().await;
+        }
+        time::sleep(Duration::from_millis(500)).await;
+        assert!(
+            !logs_contain("actor errored"),
+            "the relay server warned about a clean close of a client"
+        );
+        Ok(())
+    }
+
+    // The idle timer of a path cannot close the last path of a connection: noq keeps it, and
+    // the connection idle timeout governs the connection.
+    #[tokio::test]
+    async fn the_last_path_of_a_connection_outlives_its_idle_timeout() -> Result {
+        let local = |builder: super::Builder| {
+            builder
+                .clear_ip_transports()
+                .bind_addr("127.0.0.1:0")
+                .expect("valid address")
+        };
+        let short_idle = super::QuicTransportConfig::builder()
+            .default_path_max_idle_timeout(Duration::from_secs(1))
+            .build();
+        let server = local(Endpoint::builder(presets::Minimal).alpns(vec![TEST_ALPN.to_vec()]))
+            .transport_config(short_idle.clone())
+            .bind()
+            .await?;
+        let client = local(Endpoint::builder(presets::Minimal))
+            .transport_config(short_idle)
+            .bind()
+            .await?;
+        let accepting = tokio::spawn({
+            let server = server.clone();
+            async move {
+                let mut kept = Vec::new();
+                while let Some(incoming) = server.accept().await {
+                    if let Ok(conn) = incoming.await {
+                        let echo = conn.clone();
+                        tokio::spawn(async move {
+                            while let Ok((mut send, mut recv)) = echo.accept_bi().await {
+                                let data = recv.read_to_end(64).await.expect("read");
+                                send.write_all(&data).await.expect("write");
+                                send.finish().expect("finish");
+                            }
+                        });
+                        kept.push(conn);
+                    }
+                }
+            }
+        });
+        let conn = client.connect(server.addr(), TEST_ALPN).await?;
+        assert_eq!(
+            conn.paths().iter().count(),
+            1,
+            "the connection has one path"
+        );
+
+        time::sleep(Duration::from_secs(4)).await;
+
+        let (mut send, mut recv) = conn.open_bi().await.anyerr()?;
+        send.write_all(b"alive").await.anyerr()?;
+        send.finish().anyerr()?;
+        assert_eq!(recv.read_to_end(64).await.anyerr()?, b"alive");
+        assert!(conn.close_reason().is_none(), "the connection lives");
+        assert_eq!(conn.paths().iter().count(), 1, "the path lives");
+        conn.close(0u8.into(), b"");
+        accepting.abort();
+        client.close().await;
+        server.close().await;
+        Ok(())
+    }
+
+    // A dial of an id tries every address that the endpoint knows for it. A listener of another
+    // identity on one of them, or one that serves another ALPN, answers the dial first and fails
+    // it as a whole. An address that the caller took out is not tried any more.
+    #[tokio::test]
+    async fn a_dial_does_not_try_an_address_that_was_removed() -> Result {
+        let local = |builder: super::Builder| {
+            builder
+                .clear_ip_transports()
+                .bind_addr("127.0.0.1:0")
+                .expect("valid address")
+        };
+        let target = local(Endpoint::builder(presets::Minimal).alpns(vec![TEST_ALPN.to_vec()]))
+            .bind()
+            .await?;
+        let foreign = local(Endpoint::builder(presets::Minimal).alpns(vec![b"other".to_vec()]))
+            .bind()
+            .await?;
+        let client = local(Endpoint::builder(presets::Minimal)).bind().await?;
+        // One task per dial: a dial that the client gave up must not hold back the next one.
+        let serving = tokio::spawn({
+            let target = target.clone();
+            async move {
+                while let Some(incoming) = target.accept().await {
+                    tokio::spawn(async move {
+                        if let Ok(conn) = incoming.await {
+                            conn.closed().await;
+                        }
+                    });
+                }
+            }
+        });
+        let answering = tokio::spawn({
+            let foreign = foreign.clone();
+            async move {
+                while let Some(incoming) = foreign.accept().await {
+                    let _ = incoming.accept();
+                }
+            }
+        });
+        let udp_port = |endpoint: &Endpoint| {
+            endpoint
+                .bound_sockets()
+                .into_iter()
+                .find(|addr| addr.is_ipv4())
+                .expect("an IPv4 socket")
+        };
+        let foreign_addr = udp_port(&foreign);
+        let addr = EndpointAddr::new(target.id())
+            .with_ip_addr(foreign_addr)
+            .with_ip_addr(udp_port(&target));
+
+        // The dials that learn both addresses. Some of them fail, and which ones does not matter.
+        for _ in 0..3 {
+            let _ = time::timeout(
+                Duration::from_secs(3),
+                client.connect(addr.clone(), TEST_ALPN),
+            )
+            .await;
+        }
+        client
+            .remove_endpoint_addr(EndpointAddr::new(target.id()).with_ip_addr(foreign_addr))
+            .await;
+
+        for attempt in 0..6 {
+            let conn = time::timeout(
+                Duration::from_secs(3),
+                client.connect(EndpointAddr::new(target.id()), TEST_ALPN),
+            )
+            .await
+            .std_context("the dial timed out")?
+            .std_context(format!("dial {attempt} after the removal failed"))?;
+            conn.close(0u8.into(), b"");
+        }
+        serving.abort();
+        answering.abort();
+        client.close().await;
+        foreign.close().await;
+        target.close().await;
+        Ok(())
+    }
+
+    // With a second path the idle timeout applies again: the IP path of a connection with a
+    // relay path idles out, because nothing keeps it alive within the short timeout, and the
+    // relay path takes over. The last path stays open, with no warning of noq.
+    #[tokio::test]
+    async fn the_idle_timeout_comes_back_when_a_second_path_opens() -> Result {
+        let warnings = NoqWarnings::default();
+        let _guard = warnings.install();
+        let (relay_map, _relay_url, _relay_guard) = run_relay_server().await?;
+        let short_idle = super::QuicTransportConfig::builder()
+            .default_path_max_idle_timeout(Duration::from_secs(1))
+            .build();
+        let server = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Custom(relay_map.clone()))
+            .alpns(vec![TEST_ALPN.to_vec()])
+            .ca_tls_config(CaTlsConfig::insecure_skip_verify())
+            .transport_config(short_idle.clone())
+            .bind()
+            .await?;
+        server.online().await;
+        let client = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Custom(relay_map))
+            .ca_tls_config(CaTlsConfig::insecure_skip_verify())
+            .transport_config(short_idle)
+            .bind()
+            .await?;
+        client.online().await;
+        let accepting = tokio::spawn({
+            let server = server.clone();
+            async move {
+                let mut kept = Vec::new();
+                while let Some(incoming) = server.accept().await {
+                    if let Ok(conn) = incoming.await {
+                        kept.push(conn);
+                    }
+                }
+            }
+        });
+        let conn = client.connect(server.addr(), TEST_ALPN).await?;
+
+        let mut paths = conn.paths_stream();
+        let mut had_two = false;
+        let mut idled_out = false;
+        let watching = time::timeout(Duration::from_secs(8), async {
+            while let Some(infos) = paths.next().await {
+                let has_ip = infos.iter().any(|info| info.is_ip());
+                let has_relay = infos.iter().any(|info| info.is_relay());
+                had_two |= has_ip && has_relay;
+                if had_two && !has_ip && has_relay {
+                    idled_out = true;
+                    break;
+                }
+            }
+        })
+        .await;
+        println!("watch finished in time: {}", watching.is_ok());
+        assert!(
+            had_two,
+            "the connection never had an IP path and a relay path"
+        );
+        assert!(
+            idled_out,
+            "the IP path never idled out beside the relay path"
+        );
+        assert_eq!(warnings.count(), 0, "noq warned about a path");
+        conn.close(0u8.into(), b"");
+        accepting.abort();
+        client.close().await;
+        server.close().await;
+        Ok(())
+    }
+
+    // The path idle timeout of the config of one connection counts, and not the one of the
+    // endpoint. The client has 15 s on its endpoint and 1 s in the options of the connection, and
+    // the server keeps 15 s, so only the client closes the idle IP path.
+    #[tokio::test]
+    async fn the_path_idle_timeout_of_the_connect_options_is_used() -> Result {
+        assert!(
+            ip_path_idles_out_with_a_short_timeout_on(ShortIdleOn::ConnectOptions).await?,
+            "the IP path did not idle out with a short timeout in the connect options"
+        );
+        Ok(())
+    }
+
+    // The same on the server: 1 s in the server config of `accept_with`, 15 s on the client.
+    #[tokio::test]
+    async fn the_path_idle_timeout_of_accept_with_is_used() -> Result {
+        assert!(
+            ip_path_idles_out_with_a_short_timeout_on(ShortIdleOn::AcceptWith).await?,
+            "the IP path did not idle out with a short timeout in the server config"
+        );
+        Ok(())
+    }
 }
