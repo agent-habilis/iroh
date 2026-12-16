@@ -1317,6 +1317,11 @@ mod tests {
     use super::*;
 
     impl TransportsSender {
+        pub(in crate::socket) fn with_custom(mut self, custom: Arc<dyn CustomSender>) -> Self {
+            self.custom = vec![custom];
+            self
+        }
+
         pub(in crate::socket) fn with_bounded_relay(
             capacity: usize,
             #[cfg(not(wasm_browser))] ip_configs: impl Iterator<Item = IpConfig>,

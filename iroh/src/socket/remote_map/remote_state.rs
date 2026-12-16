@@ -79,6 +79,8 @@ const LOOKUP_PAUSE: Duration = Duration::from_secs(1);
 // QUIC retransmits dropped Initials; a blocked transport must not retain them indefinitely.
 const DATAGRAM_SEND_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_DATAGRAM_SEND_TASKS: usize = 16;
+// Slots that only the copy of an Initial can use: sends to a dead relay link hold the others.
+const RESERVED_COPY_TASKS: usize = 4;
 
 /// A stream of events from all paths for all connections.
 ///
@@ -281,7 +283,7 @@ impl RemoteStateActor {
         shutdown_token: CancellationToken,
     ) -> (EndpointId, Vec<RemoteStateMessage>) {
         trace!("actor started");
-        let mut send_tasks = FuturesUnorderedBounded::new(MAX_DATAGRAM_SEND_TASKS);
+        let mut send_tasks = new_send_tasks();
         for msg in initial_msgs {
             self.handle_message(msg, &mut send_tasks);
         }
@@ -1054,6 +1056,31 @@ impl RemoteStateActor {
     }
 }
 
+fn new_send_tasks() -> FuturesUnorderedBounded<Boxed<()>> {
+    FuturesUnorderedBounded::new(MAX_DATAGRAM_SEND_TASKS + RESERVED_COPY_TASKS)
+}
+
+fn send_task(
+    sender: Box<TransportsSender>,
+    transmit: OwnedTransmit,
+    targets: SmallVec<[transports::FourTuple; 8]>,
+) -> Boxed<()> {
+    Box::pin(
+        async move {
+            if time::timeout(
+                DATAGRAM_SEND_TIMEOUT,
+                send_datagram_to_targets(sender, transmit, targets),
+            )
+            .await
+            .is_err()
+            {
+                debug!("Datagram send timed out");
+            }
+        }
+        .instrument(Span::current()),
+    )
+}
+
 /// Whether a datagram starts with a QUIC version 1 Initial packet.
 fn is_initial(datagram: &[u8]) -> bool {
     // Long header bit, and packet type 0. The fixed bit can be greased.
@@ -1074,18 +1101,19 @@ impl State {
         // though we might not have a relay transport or ip-capable transport set up.
         // So these errors must not be fatal for this actor (or even this operation).
 
+        let mut copies = SmallVec::new();
         let targets = if let Some(addr) = self.selected_path.as_ref() {
             trace!(?addr, "sending datagram to selected path");
 
             // TODO(Frando): We might want to include a local IP here in the future, if we confidently
             // know that it is the correct one.
             // See https://github.com/n0-computer/iroh/issues/4280.
-            let mut targets = smallvec![transports::FourTuple::from_remote(addr.remote())];
+            let targets = smallvec![transports::FourTuple::from_remote(addr.remote())];
             // A relay link can be dead while it is still selected. The copy of an Initial on
             // the custom address keeps a new dial working.
             if addr.remote().is_relay() && is_initial(&transmit.contents) {
                 trace!("copying the Initial to the custom addresses");
-                targets.extend(
+                copies.extend(
                     self.paths
                         .latest_custom_addrs()
                         .into_iter()
@@ -1131,21 +1159,18 @@ impl State {
         if targets.is_empty() {
             return;
         }
-        let send = Box::pin(
-            async move {
-                if time::timeout(
-                    DATAGRAM_SEND_TIMEOUT,
-                    send_datagram_to_targets(sender, transmit, targets),
-                )
-                .await
+        if !copies.is_empty()
+            && send_tasks
+                .try_push(send_task(sender.clone(), transmit.clone(), copies))
                 .is_err()
-                {
-                    debug!("Datagram send timed out");
-                }
-            }
-            .instrument(Span::current()),
-        );
-        if send_tasks.try_push(send).is_err() {
+        {
+            debug!("dropping the copy of an Initial: send task limit reached");
+        }
+        if send_tasks.len() >= MAX_DATAGRAM_SEND_TASKS
+            || send_tasks
+                .try_push(send_task(sender, transmit, targets))
+                .is_err()
+        {
             debug!("dropping datagram: send task limit reached");
         }
     }
@@ -2133,6 +2158,87 @@ mod tests {
                 assert_eq!(&buf[..len], b"initial");
             }
         }
+    }
+
+    #[derive(Debug, Default, Clone)]
+    struct Recording(Arc<std::sync::Mutex<Vec<Vec<u8>>>>);
+
+    impl crate::socket::transports::custom::CustomSender for Recording {
+        fn is_valid_send_addr(&self, _addr: &iroh_base::CustomAddr) -> bool {
+            true
+        }
+
+        fn poll_send(
+            &self,
+            _cx: &mut std::task::Context,
+            _dst: &iroh_base::CustomAddr,
+            _src: Option<&iroh_base::CustomAddr>,
+            transmit: &crate::socket::transports::Transmit<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            self.0.lock().unwrap().push(transmit.contents.to_vec());
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// A dead relay link fills the relay queue, and each send to it then waits in a send slot.
+    /// The copy of an Initial to the custom address must still leave.
+    #[cfg(not(wasm_browser))]
+    #[tokio::test]
+    async fn stuck_relay_sends_do_not_stop_the_copy_of_an_initial() {
+        let endpoint_id = iroh_base::SecretKey::from_bytes(&[1; 32]).public();
+        let relay = transports::FourTuple::Relay {
+            url: "https://relay.example.invalid".parse().unwrap(),
+            endpoint_id,
+        };
+        let recording = Recording::default();
+        let (sender, _relay_queue) = TransportsSender::with_bounded_relay(1, std::iter::empty());
+        let mut sender = sender.with_custom(Arc::new(recording.clone()));
+        let datagram = |contents: &'static [u8]| OwnedTransmit {
+            ecn: None,
+            contents: bytes::Bytes::from_static(contents),
+            segment_size: None,
+        };
+        // fills the queue
+        send_datagram(&mut sender, relay.clone(), datagram(b"queued"))
+            .await
+            .unwrap();
+
+        let mut actor = RemoteStateActor::new(
+            endpoint_id,
+            n0_watcher::Watchable::new(BTreeSet::new()).watch(),
+            MappedAddrs::default(),
+            Arc::new(SocketMetrics::default()),
+            AddressLookupServices::default(),
+            Arc::new(crate::socket::biased_rtt_path_selector::BiasedRttPathSelector::default()),
+        );
+        let custom = transports::Addr::Custom(iroh_base::CustomAddr::from_parts(1, &[1]));
+        actor
+            .state
+            .paths
+            .insert_multiple([custom].into_iter(), Source::App);
+        actor.state.selected_path = Some(relay);
+
+        let mut send_tasks = new_send_tasks();
+        for _ in 0..MAX_DATAGRAM_SEND_TASKS + 8 {
+            // a short header: not an Initial
+            actor.state.handle_msg_send_datagram(
+                Box::new(sender.clone()),
+                datagram(b"\x40data"),
+                &mut send_tasks,
+            );
+        }
+        assert_eq!(send_tasks.len(), MAX_DATAGRAM_SEND_TASKS);
+        actor.state.handle_msg_send_datagram(
+            Box::new(sender),
+            datagram(b"\xc0initial"),
+            &mut send_tasks,
+        );
+        // the stuck sends stay, the copy runs
+        let _ = time::timeout(Duration::from_millis(200), async {
+            while send_tasks.next().await.is_some() {}
+        })
+        .await;
+        assert_eq!(*recording.0.lock().unwrap(), vec![b"\xc0initial".to_vec()]);
     }
 
     /// A client connection with 3 paths to 1 server on raw noq, so that no actor of iroh acts
