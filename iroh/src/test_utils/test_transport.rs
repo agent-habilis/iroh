@@ -1760,7 +1760,13 @@ mod tests {
         let t1 = network.create_transport(s1.public())?;
         let t2 = network.create_transport(s2.public())?;
         let config = EndpointConfig::default().with_ip().with_relay(relay_map);
-        let ep1 = endpoint_builder(s1, t1, config.clone()).bind().await?;
+        // IP stays the selected path: a faster custom path would be a legal selection, and the
+        // next dial would follow it. Then a custom path of `second` can only be a leak.
+        let ip_usable = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let ep1 = endpoint_builder(s1, t1, config.clone())
+            .path_selector(Arc::new(IpUntilCut { ip_usable }))
+            .bind()
+            .await?;
         let ep2 = endpoint_builder(s2.clone(), t2, config).bind().await?;
         ep1.online().await;
         ep2.online().await;
