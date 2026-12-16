@@ -782,12 +782,14 @@ async fn handle_connection(
     in_a_row: Arc<AtomicUsize>,
     shutdown: CancellationToken,
 ) {
+    let remote_addr = incoming.remote_addr();
     let mut accepting = match incoming.accept() {
         Ok(conn) => conn,
         Err(err) => {
             count_orderly_end(&err, &endpoint, &in_a_row);
             log_unless_orderly!(
                 is_orderly_end(&err),
+                ?remote_addr,
                 "Ignoring connection: accepting failed: {err:#}"
             );
             return;
@@ -2044,6 +2046,59 @@ mod tests {
         dialing.abort();
         proxy.iter().for_each(|task| task.abort());
         client.close().await;
+        Ok(())
+    }
+
+    // A handshake that the router takes up after its timeout fails at accept. The line must say
+    // who sent it.
+    #[tokio::test]
+    #[traced_test]
+    async fn a_refused_incoming_connection_is_logged_with_its_sender() -> Result {
+        let short_idle = crate::endpoint::QuicTransportConfig::builder()
+            .max_idle_timeout(Some(
+                crate::endpoint::IdleTimeout::try_from(Duration::from_millis(200)).anyerr()?,
+            ))
+            .build();
+        let server = Endpoint::builder(presets::Minimal)
+            .transport_config(short_idle)
+            .alpns(vec![ECHO_ALPN.to_vec()])
+            .bind()
+            .await?;
+        let client = Endpoint::bind(presets::Minimal).await?;
+        let addr = iroh_base::EndpointAddr::new(server.id())
+            .with_addrs([iroh_base::TransportAddr::Ip(ipv4_addr(&server))]);
+        let dialing = tokio::spawn({
+            let client = client.clone();
+            async move { client.connect(addr, ECHO_ALPN).await }
+        });
+        let incoming = server
+            .accept()
+            .await
+            .std_context("no incoming connection")?;
+        n0_future::time::sleep(Duration::from_millis(600)).await;
+        handle_connection(
+            incoming,
+            Default::default(),
+            server.clone(),
+            Default::default(),
+            CancellationToken::new(),
+        )
+        .await;
+
+        logs_assert(|lines: &[&str]| {
+            let line = lines
+                .iter()
+                .find(|line| line.contains("Ignoring connection: accepting failed"))
+                .ok_or("accept did not fail")?;
+            if line.contains("remote_addr=") {
+                Ok(())
+            } else {
+                Err(format!("the line does not name the sender: {line}"))
+            }
+        });
+        dialing.abort();
+        client.close().await;
+        server.close().await;
         Ok(())
     }
 }
