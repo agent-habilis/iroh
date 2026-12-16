@@ -315,7 +315,20 @@ impl RemoteStateActor {
                 Some(()) = send_tasks.next(), if !send_tasks.is_empty() => {}
                 msg = inbox.recv() => {
                     match msg {
-                        Some(msg) => self.handle_message(msg, &mut send_tasks),
+                        Some(msg) => {
+                            // A handshake in flight has no connection yet, so its datagrams keep
+                            // the actor: the end of the actor frees the addr that noq sends to.
+                            if matches!(
+                                msg,
+                                RemoteStateMessage::SendDatagram(..)
+                                    | RemoteStateMessage::ResolveRemote(..)
+                            ) {
+                                idle_timeout
+                                    .as_mut()
+                                    .reset(Instant::now() + ACTOR_MAX_IDLE_TIMEOUT);
+                            }
+                            self.handle_message(msg, &mut send_tasks)
+                        }
                         None => break,
                     }
                 }

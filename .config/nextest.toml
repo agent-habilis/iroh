@@ -24,6 +24,16 @@ slow-timeout = { period = "30s", terminate-after = 2 }
 filter = 'test(test_a_custom_open_that_waited_through_an_outage_completes)'
 slow-timeout = { period = "30s", terminate-after = 2 }
 
+# Waits past the 60 s RemoteStateActor idle timeout; noq retransmits on the real
+# clock, so the paused test clock cannot shorten it.
+[[profile.ci.overrides]]
+filter = 'test(=socket::tests::test_mapped_addr_survives_handshake_to_unreachable_remote)'
+slow-timeout = { period = "30s", terminate-after = 3 }
+
+[[profile.default.overrides]]
+filter = 'test(=socket::tests::test_mapped_addr_survives_handshake_to_unreachable_remote)'
+slow-timeout = { period = "30s", terminate-after = 3 }
+
 [profile.default]
 default-filter = 'not binary(patchbay)'
 slow-timeout = { period = "10s", terminate-after = 3 }

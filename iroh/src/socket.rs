@@ -3121,4 +3121,56 @@ mod tests {
         assert!(logs_contain("unexpected error in task shutdown"));
         Ok(())
     }
+
+    /// Regression test: the `RemoteStateActor` must not idle out while noq still
+    /// retransmits handshake packets to its mapped address. Its shutdown evicts the
+    /// mapped address, and every later retransmit logs "unknown NodeIdMappedAddr".
+    #[tokio::test(start_paused = true)]
+    #[traced_test]
+    async fn test_mapped_addr_survives_handshake_to_unreachable_remote() {
+        let secret_key_1 = SecretKey::from_bytes(&[1u8; 32]);
+        let endpoint_id_2 = SecretKey::from_bytes(&[2u8; 32]).public();
+        let sock_1 = socket_ep(secret_key_1.clone()).await.unwrap();
+
+        let unreachable_addr_2 = EndpointAddr::from_parts(
+            endpoint_id_2,
+            [TransportAddr::Ip(
+                // Reserved IP range for documentation (unreachable)
+                SocketAddrV4::new([192, 0, 2, 1].into(), 12345).into(),
+            )],
+        );
+        let addr_2 = sock_1
+            .resolve_remote(unreachable_addr_2)
+            .await
+            .unwrap()
+            .unwrap();
+
+        // 1 datagram, as a retransmitted Initial, at 50 s of the 60 s idle timeout of the actor.
+        // Not a dial of noq: it sends its probes in pairs, and the second one waits in the inbox
+        // of the actor and keeps the actor alive by itself.
+        time::sleep(Duration::from_secs(50)).await;
+        let (sender, _relay_queue) =
+            super::transports::TransportsSender::with_bounded_relay(1, std::iter::empty());
+        sock_1
+            .try_send_remote_state_msg(
+                endpoint_id_2,
+                super::RemoteStateMessage::SendDatagram(
+                    Box::new(sender),
+                    super::transports::OwnedTransmit {
+                        ecn: None,
+                        contents: bytes::Bytes::from_static(b"initial"),
+                        segment_size: None,
+                    },
+                ),
+            )
+            .expect("the actor takes the datagram");
+
+        // 30 s after the datagram, and 80 s after the address was added.
+        time::sleep(Duration::from_secs(30)).await;
+
+        assert_eq!(
+            sock_1.mapped_addrs.endpoint_addrs.lookup(&addr_2),
+            Some(endpoint_id_2)
+        );
+    }
 }
