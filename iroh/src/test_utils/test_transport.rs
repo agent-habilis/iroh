@@ -3175,4 +3175,63 @@ mod tests {
         ep1.close().await;
         Ok(())
     }
+
+    /// A custom address that a dial names late becomes a backup path of a direct pair. A new
+    /// connection of such a pair opens none.
+    #[tokio::test]
+    #[traced_test]
+    async fn test_late_custom_address_opens_as_backup_while_ip_selected() -> Result<()> {
+        let network = TestNetwork::new();
+        let s1 = SecretKey::generate();
+        let s2 = SecretKey::generate();
+        let t1 = network.create_transport(s1.public())?;
+        let t2 = network.create_transport(s2.public())?;
+
+        // Strong RTT disadvantage for custom transport
+        let custom_bias = TransportBias::primary().with_rtt_disadvantage(Duration::from_secs(10));
+        let config = EndpointConfig::default()
+            .with_ip()
+            .with_custom_bias(custom_bias);
+        let ep1 = endpoint_builder(s1, t1, config.clone()).bind().await?;
+        let ep2 = endpoint_builder(s2.clone(), t2, config).bind().await?;
+        let router = Router::builder(ep2.clone()).accept(ECHO_ALPN, Echo).spawn();
+
+        let ip_only = EndpointAddr::from_parts(
+            s2.public(),
+            ep2.addr().addrs.iter().filter(|a| a.is_ip()).cloned(),
+        );
+        let conn = ep1.connect(ip_only, ECHO_ALPN).await?;
+        assert!(
+            conn.paths()
+                .iter()
+                .any(|p| p.is_selected() && p.remote_addr().is_ip()),
+            "IP path is selected first"
+        );
+
+        ep1.inner()
+            .anyerr()?
+            .resolve_remote(mixed_addr(&ep2, s2.public()))
+            .await
+            .anyerr()?
+            .anyerr()?;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !conn.paths().iter().any(|p| p.remote_addr().is_custom()) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the custom path opens");
+        assert!(
+            conn.paths()
+                .iter()
+                .any(|p| p.is_selected() && p.remote_addr().is_ip()),
+            "IP stays selected, paths: {:?}",
+            conn.paths()
+        );
+
+        verify_echo(&conn, b"ip stays").await?;
+        conn.close(0u32.into(), b"done");
+        router.shutdown().await.anyerr()?;
+        Ok(())
+    }
 }
