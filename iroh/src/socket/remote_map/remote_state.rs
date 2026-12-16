@@ -1234,6 +1234,8 @@ impl State {
         {
             debug!(?e, "failed to restore path idle timeout");
         }
+        // A path that is established is never unarmed: the restore above is the only way out.
+        debug_assert!(!self.unarmed_paths.contains_key(&(conn_id, path.id())));
         if network_path.is_relay()
             && let Err(e) = path.set_max_idle_timeout(Some(RELAY_PATH_MAX_IDLE_TIMEOUT))
         {
@@ -1332,6 +1334,12 @@ impl State {
         let fut = conn.open_path_ensure(mapped_4tuple, path_status);
         match fut.path_id() {
             Some(path_id) => {
+                // noq answers with the path that has this address already, as the path of the
+                // dial. It is not new: its idle timeout stays armed.
+                if conn_state.paths.contains_key(&path_id) {
+                    trace!(%conn_id, %path_id, "the address is an established path");
+                    return;
+                }
                 trace!(%conn_id, %path_id, ?path_status, "opening new path");
                 self.pending_opens
                     .insert((conn_id, path_id), open_4tuple.clone());
@@ -1351,6 +1359,7 @@ impl State {
                     && let Some(path) = conn.path(path_id)
                     && let Ok(Some(configured)) = path.set_max_idle_timeout(None)
                 {
+                    debug_assert!(!conn_state.paths.contains_key(&path_id));
                     self.unarmed_paths.insert((conn_id, path_id), configured);
                 }
             }

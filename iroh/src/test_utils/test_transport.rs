@@ -953,7 +953,7 @@ mod tests {
     async fn gated_pair(
         relay_map: RelayMap,
         open: Arc<std::sync::atomic::AtomicBool>,
-        transport_config: impl Fn() -> crate::endpoint::QuicTransportConfig,
+        [client, server]: [crate::endpoint::QuicTransportConfig; 2],
     ) -> Result<(
         Endpoint,
         Endpoint,
@@ -962,14 +962,14 @@ mod tests {
     )> {
         let network = TestNetwork::new();
         let dropped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let bind = |key: SecretKey| {
+        let bind = |key: SecretKey, transport_config| {
             let inner = network.create_transport(key.public())?;
             n0_error::Ok(
                 Endpoint::builder(presets::N0)
                     .secret_key(key)
                     .relay_mode(RelayMode::Custom(relay_map.clone()))
                     .ca_tls_config(crate::tls::CaTlsConfig::insecure_skip_verify())
-                    .transport_config(transport_config())
+                    .transport_config(transport_config)
                     .add_custom_transport(Arc::new(Gate {
                         open: open.clone(),
                         dropped: dropped.clone(),
@@ -980,8 +980,8 @@ mod tests {
             )
         };
         let s2 = SecretKey::generate();
-        let ep1 = bind(SecretKey::generate())?.bind().await?;
-        let ep2 = bind(s2.clone())?.bind().await?;
+        let ep1 = bind(SecretKey::generate(), client)?.bind().await?;
+        let ep2 = bind(s2.clone(), server)?.bind().await?;
         ep1.online().await;
         ep2.online().await;
         Ok((ep1, ep2, s2, dropped))
@@ -1008,7 +1008,8 @@ mod tests {
                 .initial_rtt(Duration::from_millis(10))
                 .build()
         };
-        let (ep1, ep2, s2, dropped) = gated_pair(relay_map, open.clone(), config).await?;
+        let (ep1, ep2, s2, dropped) =
+            gated_pair(relay_map, open.clone(), [config(), config()]).await?;
         let router = Router::builder(ep2.clone()).accept(ECHO_ALPN, Echo).spawn();
         let relay_only = EndpointAddr::new(s2.public()).with_relay_url(relay_url.clone());
         let conn = ep1.connect(relay_only, ECHO_ALPN).await?;
@@ -1042,15 +1043,22 @@ mod tests {
         conn: Connection,
         router: Router,
         relay_url: iroh_base::RelayUrl,
+        open: Arc<std::sync::atomic::AtomicBool>,
         _relay: Box<dyn std::any::Any + Send>,
     }
 
     /// A connection with a selected custom path and a relay path.
     async fn custom_and_relay() -> Result<CustomAndRelay> {
+        custom_and_relay_with(crate::endpoint::QuicTransportConfig::builder().build()).await
+    }
+
+    async fn custom_and_relay_with(
+        client: crate::endpoint::QuicTransportConfig,
+    ) -> Result<CustomAndRelay> {
         let (relay_map, relay_url, guard) = run_relay_server().await?;
         let open = Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let config = || crate::endpoint::QuicTransportConfig::builder().build();
-        let (ep1, ep2, s2, _) = gated_pair(relay_map, open, config).await?;
+        let server = crate::endpoint::QuicTransportConfig::builder().build();
+        let (ep1, ep2, s2, _) = gated_pair(relay_map, open.clone(), [client, server]).await?;
         let router = Router::builder(ep2.clone()).accept(ECHO_ALPN, Echo).spawn();
         let conn = ep1
             .connect(relay_and_custom(&relay_url, s2.public()), ECHO_ALPN)
@@ -1065,6 +1073,7 @@ mod tests {
             conn,
             router,
             relay_url,
+            open,
             _relay: Box::new(guard),
         })
     }
@@ -1111,6 +1120,40 @@ mod tests {
         assert!(wait_for(5, returned).await, "{:?}", pair.conn.paths());
         pair.ep2.inner().anyerr()?.force_network_change(false).await;
         assert!(wait_for(5, || custom_path_id(&pair.conn).is_none()).await);
+        Ok(())
+    }
+
+    /// The idle timeout of the path that a dial starts on stays armed when the address of
+    /// that path is opened again. A path of a dead address ends for the timeout of its own side.
+    #[tokio::test]
+    #[traced_test]
+    async fn test_the_dial_path_keeps_its_idle_timeout() -> Result<()> {
+        let client = crate::endpoint::QuicTransportConfig::builder()
+            .default_path_keep_alive_interval(Duration::from_millis(500))
+            .default_path_max_idle_timeout(Duration::from_secs(2))
+            .build();
+        let pair = custom_and_relay_with(client).await?;
+        let old = custom_path_id(&pair.conn);
+        let server = pair.conn.remote_id().fmt_short().to_string();
+
+        pair.open.store(false, std::sync::atomic::Ordering::SeqCst);
+        let ended = || custom_path_id(&pair.conn) != old;
+        assert!(wait_for(10, ended).await, "{:?}", pair.conn.paths());
+
+        logs_assert(|lines: &[&str]| {
+            let client_span = format!("RemoteStateActor{{remote={server}");
+            if lines.iter().any(|l| {
+                l.contains(&client_span)
+                    && l.contains("reason: TimedOut")
+                    && l.ends_with("path event")
+            }) {
+                Ok(())
+            } else {
+                Err("the client did not end the path for its own timeout".into())
+            }
+        });
+        pair.conn.close(0u32.into(), b"done");
+        pair.router.shutdown().await.anyerr()?;
         Ok(())
     }
 
