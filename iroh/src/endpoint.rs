@@ -4495,6 +4495,71 @@ mod tests {
         Ok(())
     }
 
+    /// Verifies that an endpoint configured with [`RelayConfig::with_client_identity`]
+    /// sends the identity as the `User-Agent` of the relay upgrade request, and
+    /// that an endpoint without one sends none.
+    #[tokio::test]
+    #[traced_test]
+    async fn test_endpoint_relay_client_identity() -> Result {
+        use std::sync::Mutex;
+
+        /// Records the `User-Agent` headers of each admitted connection.
+        #[derive(Debug, Default)]
+        struct RecordAccess(Arc<Mutex<Vec<Vec<String>>>>);
+
+        impl iroh_relay::server::AccessControl for RecordAccess {
+            async fn on_connect(&self, request: &iroh_relay::server::ClientRequest) -> Access {
+                let values = request
+                    .headers()
+                    .get_all(http::header::USER_AGENT)
+                    .iter()
+                    .map(|v| v.to_str().unwrap().to_owned())
+                    .collect();
+                self.0.lock().unwrap().push(values);
+                Access::Allow
+            }
+        }
+
+        let record = RecordAccess::default();
+        let seen = record.0.clone();
+        let (_relay_map, relay_url, _guard) =
+            run_relay_server_with_access(false, Arc::new(record)).await?;
+
+        // Without an identity.
+        let map: RelayMap = RelayConfig::new(relay_url.clone(), None).into();
+        let ep = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Custom(map))
+            .ca_tls_config(CaTlsConfig::insecure_skip_verify())
+            .bind()
+            .await?;
+        tokio::time::timeout(Duration::from_secs(5), ep.online())
+            .await
+            .std_context("waiting for endpoint to come online")?;
+        ep.close().await;
+
+        // With an identity.
+        let identity = iroh_relay::ClientIdentity::new("agent-gossip", "0.21.0")
+            .std_context("valid identity")?;
+        let map: RelayMap = RelayConfig::new(relay_url, None)
+            .with_client_identity(identity)
+            .into();
+        let ep = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Custom(map))
+            .ca_tls_config(CaTlsConfig::insecure_skip_verify())
+            .bind()
+            .await?;
+        tokio::time::timeout(Duration::from_secs(5), ep.online())
+            .await
+            .std_context("waiting for endpoint to come online")?;
+        ep.close().await;
+
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        assert!(seen[0].is_empty(), "unexpected User-Agent: {:?}", seen[0]);
+        assert_eq!(seen[1], vec!["agent-gossip/0.21.0".to_string()]);
+        Ok(())
+    }
+
     /// Verifies that [`RelayStatus::is_protocol_incompatible`] reports a home relay that
     /// does not support the endpoint's minimum relay protocol version.
     #[tokio::test]
