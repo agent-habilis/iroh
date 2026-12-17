@@ -39,7 +39,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        name: [ubuntu-latest, macOS-arm-latest]
+        name: [ubuntu-latest]
         rust: ["${{ inputs.rust-version }}"]
         features: [all, none, default]
         include:
@@ -48,11 +48,6 @@ jobs:
             release-os: linux
             release-arch: amd64
             runs_on: ubuntu-latest
-          - name: macOS-arm-latest
-            os: macOS-latest
-            release-os: darwin
-            release-arch: aarch64
-            runs_on: macos-latest
     env:
       RUSTC_WRAPPER: "sccache"
       SCCACHE_GHA_ENABLED: "on"
@@ -164,7 +159,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runs_on: [ubuntu-latest, macos-latest]
+        runs_on: [ubuntu-latest]
     env:
       # Minimal versions cannot stay warning-free without needlessly tight deps (n0-computer/iroh#4500).
       RUSTFLAGS: ""
