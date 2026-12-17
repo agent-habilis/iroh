@@ -932,7 +932,11 @@ impl RelayServiceWithNotify {
             async move {
                 // After the WebSocket upgrade, the HTTP timeout no longer covers this socket.
                 // Give the client a deadline to finish authentication and the access check.
-                if tokio::time::timeout_at(deadline, establish).await.is_err() {
+                // Boxed, so that the task stays small: the handshake future is large.
+                if tokio::time::timeout_at(deadline, Box::pin(establish))
+                    .await
+                    .is_err()
+                {
                     debug!("relay connection establishment timed out");
                 }
             }
