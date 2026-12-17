@@ -26,7 +26,7 @@ use url::Url;
 
 pub use self::conn::{RecvError, SendError};
 use crate::{
-    KeyCache,
+    ClientIdentity, KeyCache,
     http::{ProtocolVersion, RELAY_PATH},
     protos::{
         handshake,
@@ -157,6 +157,12 @@ pub struct ClientBuilder {
     /// Sent as an `Authorization: Bearer` header on native targets and as
     /// a `?token=` query parameter under Wasm. See [`ClientBuilder::auth_token`].
     auth_token: Option<String>,
+    /// Optional identity of this client.
+    ///
+    /// Sent as the `User-Agent` header of the WebSocket upgrade on native targets.
+    /// See [`ClientBuilder::client_identity`].
+    #[cfg_attr(wasm_browser, allow(dead_code))]
+    client_identity: Option<ClientIdentity>,
     #[cfg(not(wasm_browser))]
     dns_resolver: DnsResolver,
     /// Cache for public keys of remote endpoints.
@@ -180,6 +186,7 @@ impl ClientBuilder {
             dns_resolver,
             key_cache: KeyCache::new(128),
             auth_token: None,
+            client_identity: None,
         }
     }
 
@@ -246,6 +253,19 @@ impl ClientBuilder {
         self
     }
 
+    /// Sets the identity of this client.
+    ///
+    /// On native targets, the identity is sent as the `User-Agent` header of the
+    /// WebSocket upgrade request that establishes the relay connection, as
+    /// `<name>/<version>`. No other request carries it.
+    ///
+    /// Nothing is sent when compiled to WebAssembly, since browsers don't allow
+    /// setting headers on WebSocket requests.
+    pub fn client_identity(mut self, identity: ClientIdentity) -> Self {
+        self.client_identity = Some(identity);
+        self
+    }
+
     /// Set the capacity of the cache for public keys.
     pub fn key_cache_capacity(mut self, capacity: usize) -> Self {
         self.key_cache = KeyCache::new(capacity);
@@ -255,7 +275,7 @@ impl ClientBuilder {
     /// Establishes a new connection to the relay server.
     #[cfg(not(wasm_browser))]
     pub async fn connect(&self) -> Result<Client, ConnectError> {
-        use http::header::{AUTHORIZATION, HeaderValue, SEC_WEBSOCKET_PROTOCOL};
+        use http::header::{AUTHORIZATION, HeaderValue, SEC_WEBSOCKET_PROTOCOL, USER_AGENT};
         use n0_error::StdResultExt;
         use tls::MaybeTlsStreamBuilder;
 
@@ -322,6 +342,13 @@ impl ClientBuilder {
                 .map_err(|_| e!(ConnectError::InvalidAuthToken))?;
             builder = builder
                 .add_header(AUTHORIZATION, value)
+                .expect("valid header name");
+        }
+
+        #[cfg(not(wasm_browser))]
+        if let Some(identity) = self.client_identity.as_ref() {
+            builder = builder
+                .add_header(USER_AGENT, identity.header_value())
                 .expect("valid header name");
         }
 
