@@ -59,7 +59,7 @@ use url::Url;
 
 use self::{
     remote_map::{RemoteMap, RemoteStateMessage},
-    transports::{RelayActorConfig, Transports},
+    transports::{ClientIdentityFn, RelayActorConfig, Transports},
 };
 #[cfg(not(wasm_browser))]
 use crate::dns::DnsResolver;
@@ -178,6 +178,9 @@ pub(crate) struct Options {
 
     /// Proxy configuration.
     pub(crate) proxy_url: Option<Url>,
+
+    /// Chooses the relay client identity for relays without one in their config.
+    pub(crate) relay_client_identity_fn: Option<ClientIdentityFn>,
 
     /// Minimum relay protocol version allowed during negotiation for all relay connections.
     pub(crate) min_relay_protocol_version: crate::RelayProtocolVersion,
@@ -883,6 +886,7 @@ impl EndpointInner {
             #[cfg(not(wasm_browser))]
             dns_resolver,
             proxy_url,
+            relay_client_identity_fn,
             min_relay_protocol_version,
             server_config,
             tls_config,
@@ -934,6 +938,7 @@ impl EndpointInner {
             tls_config: tls_config.clone(),
             metrics: metrics.socket.clone(),
             relay_map: relay_map.clone(),
+            client_identity_fn: relay_client_identity_fn,
         };
 
         let shutdown_state = ShutdownState::default();
@@ -2249,6 +2254,7 @@ mod tests {
             ],
             secret_key,
             proxy_url: None,
+            relay_client_identity_fn: None,
             min_relay_protocol_version: crate::RelayProtocolVersion::OLDEST,
             dns_resolver: DnsResolver::new(),
             server_config,
@@ -2669,6 +2675,7 @@ mod tests {
             address_lookup_user_data: None,
             dns_resolver,
             proxy_url: None,
+            relay_client_identity_fn: None,
             min_relay_protocol_version: crate::RelayProtocolVersion::OLDEST,
             server_config,
             tls_config: CaTlsConfig::default()

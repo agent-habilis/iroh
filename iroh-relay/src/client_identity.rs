@@ -22,8 +22,11 @@ const MAX_NAME_LEN: usize = 32;
 /// - The whole identity is at most 64 bytes.
 ///
 /// Set it per relay with [`RelayConfig::with_client_identity`], or on a single
-/// connection with [`ClientBuilder::client_identity`]. It is not sent from
-/// browsers (Wasm), which cannot set the `User-Agent` header.
+/// connection with [`ClientBuilder::client_identity`]. An iroh `Endpoint` builder
+/// can also choose it by relay URL, for relays that have no identity in their
+/// config or are not in the relay map: see `Builder::relay_client_identity_fn`
+/// in the `iroh` crate. It is not sent from browsers (Wasm), which cannot set the
+/// `User-Agent` header.
 ///
 /// [`RelayConfig::with_client_identity`]: crate::RelayConfig::with_client_identity
 /// [`ClientBuilder::client_identity`]: crate::client::ClientBuilder::client_identity

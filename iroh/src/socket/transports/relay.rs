@@ -24,7 +24,8 @@ use crate::endpoint::RelayStatus;
 mod actor;
 
 pub(crate) use self::actor::{
-    Config as RelayActorConfig, HomeRelayWatch, RelayConnectionFailure, RelayConnectionState,
+    ClientIdentityFn, Config as RelayActorConfig, HomeRelayWatch, RelayConnectionFailure,
+    RelayConnectionState,
 };
 use self::actor::{RelayActor, RelayActorMessage, RelayRecvDatagram, RelaySendItem};
 
@@ -588,6 +589,7 @@ mod tests {
                 .expect("infallible"),
             metrics: Default::default(),
             relay_map: RelayMap::empty(),
+            client_identity_fn: None,
         };
         let mut transport = RelayTransport::new(config, CancellationToken::new());
         let (sender, receiver) = mpsc::channel(16);

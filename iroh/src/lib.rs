@@ -289,7 +289,9 @@ pub use iroh_base::{
 #[cfg(not(wasm_browser))]
 pub use iroh_dns::dns;
 pub use iroh_dns::endpoint_info;
-pub use iroh_relay::{RelayConfig, RelayMap, http::ProtocolVersion as RelayProtocolVersion};
+pub use iroh_relay::{
+    ClientIdentity, RelayConfig, RelayMap, http::ProtocolVersion as RelayProtocolVersion,
+};
 pub use n0_watcher::Watcher;
 pub use net_report::{NetReportConfig, TIMEOUT as NET_REPORT_TIMEOUT};
 
