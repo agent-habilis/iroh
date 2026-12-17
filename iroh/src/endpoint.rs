@@ -16,7 +16,7 @@ use std::{collections::BTreeSet, net::SocketAddr, pin::Pin, sync::Arc};
 #[cfg(not(wasm_browser))]
 use ipnet::{Ipv4Net, Ipv6Net};
 use iroh_base::{EndpointAddr, EndpointId, RelayUrl, SecretKey, TransportAddr};
-use iroh_relay::{RelayConfig, RelayMap, tls::CaTlsConfig};
+use iroh_relay::{ClientIdentity, RelayConfig, RelayMap, tls::CaTlsConfig};
 #[cfg(not(wasm_browser))]
 use n0_error::bail;
 use n0_error::{AnyError, e, ensure, stack_error};
@@ -74,8 +74,10 @@ use crate::{
     metrics::EndpointMetrics,
     socket::{
         self, EndpointInner, RemoteStateActorStoppedError, StaticConfig,
-        biased_rtt_path_selector::BiasedRttPathSelector, mapped_addrs::MappedAddr,
-        remote_map::PathSelector, transports::RelayConnectionState,
+        biased_rtt_path_selector::BiasedRttPathSelector,
+        mapped_addrs::MappedAddr,
+        remote_map::PathSelector,
+        transports::{ClientIdentityFn, RelayConnectionState},
     },
     tls::{self, DEFAULT_MAX_TLS_TICKETS, misc::RustlsTokenKey},
 };
@@ -137,6 +139,7 @@ pub struct Builder {
     /// [`Builder::address_lookup`].
     addr_filter: Option<AddrFilter>,
     proxy_url: Option<Url>,
+    relay_client_identity_fn: Option<ClientIdentityFn>,
     ca_tls_config: Option<CaTlsConfig>,
     #[cfg(not(wasm_browser))]
     dns_resolver: Option<DnsResolver>,
@@ -205,6 +208,7 @@ impl Builder {
             address_lookup_user_data: Default::default(),
             addr_filter: None,
             proxy_url: None,
+            relay_client_identity_fn: None,
             ca_tls_config: None,
             #[cfg(not(wasm_browser))]
             dns_resolver: None,
@@ -268,6 +272,7 @@ impl Builder {
             secret_key,
             address_lookup_user_data: self.address_lookup_user_data,
             proxy_url: self.proxy_url,
+            relay_client_identity_fn: self.relay_client_identity_fn,
             #[cfg(not(wasm_browser))]
             dns_resolver,
             server_config,
@@ -689,6 +694,32 @@ impl Builder {
     /// Sets an explicit proxy url to proxy all HTTP(S) traffic through.
     pub fn proxy_url(mut self, url: Url) -> Self {
         self.proxy_url.replace(url);
+        self
+    }
+
+    /// Sets a function that chooses the [`ClientIdentity`] to send to a relay, by its URL.
+    ///
+    /// The identity is sent as the `User-Agent` header of the WebSocket upgrade request
+    /// that opens a relay connection. It tells the operator of the relay which
+    /// application and version connect. See [`ClientIdentity`] for the format.
+    ///
+    /// The function is called each time a relay connection is started, with the URL
+    /// of the relay. This also covers relays that are not in the relay map of the
+    /// endpoint, such as the home relay of a peer that the endpoint dials. Return
+    /// `None` for a relay that should not learn the identity: the identity reaches
+    /// only the relays for which the function returns it.
+    ///
+    /// The identity of a [`RelayConfig`] set with [`RelayConfig::with_client_identity`]
+    /// takes precedence. This function is only asked for relays whose config has no
+    /// identity, or that have no config. With neither, no `User-Agent` is sent.
+    ///
+    /// The identity is not sent when compiled to WebAssembly, since browsers don't
+    /// allow setting headers on WebSocket requests.
+    pub fn relay_client_identity_fn(
+        mut self,
+        f: impl Fn(&RelayUrl) -> Option<ClientIdentity> + Send + Sync + 'static,
+    ) -> Self {
+        self.relay_client_identity_fn = Some(ClientIdentityFn::new(f));
         self
     }
 
@@ -4351,6 +4382,209 @@ mod tests {
             .await
             .std_context("waiting for endpoint to come online")?;
 
+        Ok(())
+    }
+
+    /// Verifies that an endpoint configured with [`RelayConfig::with_client_identity`]
+    /// sends the identity as the `User-Agent` of the relay upgrade request, and
+    /// that an endpoint without one sends none.
+    #[tokio::test]
+    #[traced_test]
+    async fn test_endpoint_relay_client_identity() -> Result {
+        use std::sync::Mutex;
+
+        /// Records the `User-Agent` headers of each admitted connection.
+        #[derive(Debug, Default)]
+        struct RecordAccess(Arc<Mutex<Vec<Vec<String>>>>);
+
+        impl iroh_relay::server::AccessControl for RecordAccess {
+            async fn on_connect(&self, request: &iroh_relay::server::ClientRequest) -> Access {
+                let values = request
+                    .headers()
+                    .get_all(http::header::USER_AGENT)
+                    .iter()
+                    .map(|v| v.to_str().unwrap().to_owned())
+                    .collect();
+                self.0.lock().unwrap().push(values);
+                Access::Allow
+            }
+        }
+
+        let record = RecordAccess::default();
+        let seen = record.0.clone();
+        let (_relay_map, relay_url, _guard) =
+            run_relay_server_with_access(false, Arc::new(record)).await?;
+
+        // Without an identity.
+        let map: RelayMap = RelayConfig::new(relay_url.clone(), None).into();
+        let ep = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Custom(map))
+            .ca_tls_config(CaTlsConfig::insecure_skip_verify())
+            .bind()
+            .await?;
+        tokio::time::timeout(Duration::from_secs(5), ep.online())
+            .await
+            .std_context("waiting for endpoint to come online")?;
+        ep.close().await;
+
+        // With an identity.
+        let identity = iroh_relay::ClientIdentity::new("agent-gossip", "0.21.0")
+            .std_context("valid identity")?;
+        let map: RelayMap = RelayConfig::new(relay_url, None)
+            .with_client_identity(identity)
+            .into();
+        let ep = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Custom(map))
+            .ca_tls_config(CaTlsConfig::insecure_skip_verify())
+            .bind()
+            .await?;
+        tokio::time::timeout(Duration::from_secs(5), ep.online())
+            .await
+            .std_context("waiting for endpoint to come online")?;
+        ep.close().await;
+
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        assert!(seen[0].is_empty(), "unexpected User-Agent: {:?}", seen[0]);
+        assert_eq!(seen[1], vec!["agent-gossip/0.21.0".to_string()]);
+        Ok(())
+    }
+
+    type IdentityFn = Box<dyn Fn(&RelayUrl) -> Option<iroh_relay::ClientIdentity> + Send + Sync>;
+    type SeenUserAgents = Arc<std::sync::Mutex<Vec<(EndpointId, Vec<String>)>>>;
+
+    /// What the relay server `B` saw of an endpoint that dials a peer homed on `B`.
+    ///
+    /// The dialing endpoint has a relay map with only relay `A`, so `B` is not in
+    /// its map unless `map_identity` is set. Returns the `User-Agent` header values
+    /// of the connection of the dialing endpoint to `B`.
+    async fn user_agents_seen_by_unmapped_relay(
+        resolver: Option<IdentityFn>,
+        map_identity: Option<iroh_relay::ClientIdentity>,
+    ) -> Result<Vec<String>> {
+        /// Records the `User-Agent` headers of each admitted connection, by endpoint.
+        #[derive(Debug, Default)]
+        struct RecordAccess(SeenUserAgents);
+
+        impl iroh_relay::server::AccessControl for RecordAccess {
+            async fn on_connect(&self, request: &iroh_relay::server::ClientRequest) -> Access {
+                let values = request
+                    .headers()
+                    .get_all(http::header::USER_AGENT)
+                    .iter()
+                    .map(|v| v.to_str().unwrap().to_owned())
+                    .collect();
+                self.0.lock().unwrap().push((request.endpoint_id(), values));
+                Access::Allow
+            }
+        }
+
+        let (_map_a, url_a, _guard_a) = run_relay_server().await?;
+        let record = RecordAccess::default();
+        let seen = record.0.clone();
+        let (_map_b, url_b, _guard_b) =
+            run_relay_server_with_access(false, Arc::new(record)).await?;
+
+        // The peer is homed on relay B.
+        let peer = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::custom([url_b.clone()]))
+            .alpns(vec![TEST_ALPN.to_vec()])
+            .ca_tls_config(CaTlsConfig::insecure_skip_verify())
+            .bind()
+            .await?;
+        tokio::time::timeout(Duration::from_secs(5), peer.online())
+            .await
+            .std_context("waiting for the peer to come online")?;
+
+        // The dialing endpoint knows relay A, and relay B only if `map_identity` is set.
+        let map = RelayMap::from(url_a);
+        if let Some(identity) = map_identity {
+            map.insert(
+                url_b.clone(),
+                Arc::new(RelayConfig::new(url_b.clone(), None).with_client_identity(identity)),
+            );
+        }
+        let mut builder = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Custom(map))
+            .ca_tls_config(CaTlsConfig::insecure_skip_verify());
+        if let Some(resolver) = resolver {
+            builder = builder.relay_client_identity_fn(resolver);
+        }
+        let ep = builder.bind().await?;
+        let ep_id = ep.id();
+
+        let addr = EndpointAddr::new(peer.id()).with_relay_url(url_b);
+        // Whether the connection completes is not the point: relay B must see
+        // the connection attempt of the dialing endpoint.
+        let connect = ep.connect(addr, TEST_ALPN);
+        let user_agents = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::pin!(connect);
+            loop {
+                tokio::select! {
+                    _ = &mut connect => {}
+                    _ = tokio::time::sleep(Duration::from_millis(20)) => {}
+                }
+                if let Some((_, values)) = seen.lock().unwrap().iter().find(|(id, _)| *id == ep_id)
+                {
+                    return values.clone();
+                }
+            }
+        })
+        .await
+        .std_context("relay B saw no connection of the dialing endpoint")?;
+
+        ep.close().await;
+        peer.close().await;
+        Ok(user_agents)
+    }
+
+    /// A relay that is not in the relay map gets the identity of the resolver.
+    #[tokio::test]
+    #[traced_test]
+    async fn test_relay_client_identity_fn_unmapped_relay() -> Result {
+        let identity = iroh_relay::ClientIdentity::new("agent-gossip", "0.21.0")
+            .std_context("valid identity")?;
+        let seen = user_agents_seen_by_unmapped_relay(
+            Some(Box::new(move |_url| Some(identity.clone()))),
+            None,
+        )
+        .await?;
+        assert_eq!(seen, vec!["agent-gossip/0.21.0".to_string()]);
+        Ok(())
+    }
+
+    /// A resolver that returns `None` sends no identity.
+    #[tokio::test]
+    #[traced_test]
+    async fn test_relay_client_identity_fn_none() -> Result {
+        let seen = user_agents_seen_by_unmapped_relay(Some(Box::new(|_url| None)), None).await?;
+        assert!(seen.is_empty(), "unexpected User-Agent: {seen:?}");
+        Ok(())
+    }
+
+    /// Without a resolver and without a map entry, no identity is sent.
+    #[tokio::test]
+    #[traced_test]
+    async fn test_relay_client_identity_unmapped_relay_default() -> Result {
+        let seen = user_agents_seen_by_unmapped_relay(None, None).await?;
+        assert!(seen.is_empty(), "unexpected User-Agent: {seen:?}");
+        Ok(())
+    }
+
+    /// The identity of the relay config wins over the resolver.
+    #[tokio::test]
+    #[traced_test]
+    async fn test_relay_client_identity_config_wins_over_fn() -> Result {
+        let from_fn =
+            iroh_relay::ClientIdentity::new("from-fn", "1.0.0").std_context("valid identity")?;
+        let from_map =
+            iroh_relay::ClientIdentity::new("from-map", "2.0.0").std_context("valid identity")?;
+        let seen = user_agents_seen_by_unmapped_relay(
+            Some(Box::new(move |_url| Some(from_fn.clone()))),
+            Some(from_map),
+        )
+        .await?;
+        assert_eq!(seen, vec!["from-map/2.0.0".to_string()]);
         Ok(())
     }
 
