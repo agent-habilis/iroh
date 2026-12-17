@@ -644,15 +644,19 @@ fn browser_websocket_url(url: &mut url::Url, relay_scheme: &str) -> Result<(), (
     Ok(())
 }
 
-#[cfg(all(test, feature = "server"))]
-mod tests {
+// Apart from `tests`, which needs the server: the function is in each test build.
+#[cfg(test)]
+mod browser_url_tests {
     #[test]
     fn a_browser_dials_the_relay_without_the_trailing_dot() {
         let mut url: url::Url = "https://relay.example./relay".parse().unwrap();
         super::browser_websocket_url(&mut url, "https").unwrap();
         assert_eq!(url.as_str(), "wss://relay.example/relay");
     }
+}
 
+#[cfg(all(test, feature = "server"))]
+mod tests {
     use std::{net::Ipv4Addr, time::Duration};
 
     use n0_future::{SinkExt, StreamExt};
