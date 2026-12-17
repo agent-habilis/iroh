@@ -81,6 +81,9 @@ const DATAGRAM_SEND_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_DATAGRAM_SEND_TASKS: usize = 16;
 // Slots that only the copy of an Initial can use: sends to a dead relay link hold the others.
 const RESERVED_COPY_TASKS: usize = 4;
+// The datagrams of 1 flight leave together. A retransmission leaves a probe timeout later.
+const INITIAL_SENT_AGAIN_AFTER: Duration = Duration::from_millis(200);
+const MAX_REMEMBERED_INITIALS: usize = 16;
 
 /// A stream of events from all paths for all connections.
 ///
@@ -100,6 +103,16 @@ type AddrEvents = MergeUnbounded<
         >,
     >,
 >;
+
+/// An Initial that left for a remote.
+struct SentInitial {
+    /// The destination connection id of the Initial.
+    id: Vec<u8>,
+    /// When its last flight left.
+    left: Instant,
+    /// The window of addresses of its last resend.
+    window: Option<usize>,
+}
 
 /// The state we need to know about a single remote endpoint.
 ///
@@ -189,6 +202,9 @@ struct State {
     lookup_ended: Option<Instant>,
     /// When to run the Address Lookup that a pause deferred.
     lookup_due: Option<Instant>,
+    initials: VecDeque<SentInitial>,
+    /// The window that the first resend of the next Initial takes.
+    next_window: usize,
 
     /// The removed addresses to which a connection still has a path, because it had no other
     /// established one. No path selection takes them.
@@ -241,6 +257,8 @@ impl RemoteStateActor {
                 removed_in_lookup: Default::default(),
                 lookup_ended: None,
                 lookup_due: None,
+                initials: Default::default(),
+                next_window: 0,
                 removed_kept: Default::default(),
                 reopens: Default::default(),
                 address_lookup_stream: None,
@@ -640,6 +658,15 @@ impl RemoteStateActor {
         if self.connections.is_empty() {
             trace!("last connection closed - clearing selected_path");
             self.state.selected_path = None;
+        } else if let Some(selected) = self.state.selected_path.as_ref().map(|p| p.remote())
+            && !self
+                .connections
+                .values()
+                .any(|conn| conn.live_paths().any(|(_, a)| a.remote() == selected))
+        {
+            trace!("no connection has the selected path any more - clearing selected_path");
+            self.state.selected_path = None;
+            self.select_path();
         }
     }
 
@@ -1088,6 +1115,35 @@ fn is_initial(datagram: &[u8]) -> bool {
 }
 
 impl State {
+    /// Returns `None` for an Initial that leaves for the first time. When noq got no answer and
+    /// sends it again, returns which window of the addresses the copies go to.
+    ///
+    /// Each resend takes the next window, so that each address gets a copy. The count goes on
+    /// in the next Initial: a caller can give up on a dial before it reached each window.
+    fn resend_window(&mut self, datagram: &[u8]) -> Option<usize> {
+        // long header: 1 byte of flags, 4 of version, 1 of length, then the destination id
+        let len = usize::from(*datagram.get(5)?);
+        let id = datagram.get(6..6 + len)?;
+        let Some(initial) = self.initials.iter_mut().find(|initial| initial.id == id) else {
+            if self.initials.len() == MAX_REMEMBERED_INITIALS {
+                self.initials.pop_front();
+            }
+            self.initials.push_back(SentInitial {
+                id: id.to_vec(),
+                left: Instant::now(),
+                window: None,
+            });
+            return None;
+        };
+        if initial.left.elapsed() >= INITIAL_SENT_AGAIN_AFTER {
+            let window = initial.window.map_or(self.next_window, |last| last + 1);
+            initial.window = Some(window);
+            initial.left = Instant::now();
+            self.next_window = self.next_window.max(window + 1);
+        }
+        initial.window
+    }
+
     /// Handles [`RemoteStateMessage::SendDatagram`].
     fn handle_msg_send_datagram(
         &mut self,
@@ -1102,6 +1158,11 @@ impl State {
         // So these errors must not be fatal for this actor (or even this operation).
 
         let mut copies = SmallVec::new();
+        let initial = is_initial(&transmit.contents);
+        let window = initial
+            .then(|| self.resend_window(&transmit.contents))
+            .flatten();
+        let sent_again = window.is_some();
         let targets = if let Some(addr) = self.selected_path.as_ref() {
             trace!(?addr, "sending datagram to selected path");
 
@@ -1109,14 +1170,27 @@ impl State {
             // know that it is the correct one.
             // See https://github.com/n0-computer/iroh/issues/4280.
             let targets = smallvec![transports::FourTuple::from_remote(addr.remote())];
-            // A relay link can be dead while it is still selected. The copy of an Initial on
-            // the custom address keeps a new dial working.
-            if addr.remote().is_relay() && is_initial(&transmit.contents) {
-                trace!("copying the Initial to the custom addresses");
+            // The remote can have come back on another address while the selected one is dead:
+            // then noq sends the Initial again. A relay link can be dead while it is still
+            // selected, so the custom address gets the first one too.
+            if sent_again || (initial && addr.remote().is_relay()) {
+                if sent_again {
+                    trace!("no answer to the Initial, copying it to other addresses");
+                } else {
+                    trace!("copying the Initial to the custom addresses");
+                }
+                let selected = addr.remote();
+                let local = self.local_direct_addrs.peek();
+                let wanted = |addr: &transports::Addr| match addr {
+                    transports::Addr::Custom(_) => *addr != selected,
+                    transports::Addr::Ip(ip) => {
+                        sent_again && *addr != selected && !local.iter().any(|a| a.addr == *ip)
+                    }
+                    transports::Addr::Relay(..) => sent_again && *addr != selected,
+                };
                 copies.extend(
                     self.paths
-                        .latest_custom_addrs()
-                        .into_iter()
+                        .newest_addrs(window.unwrap_or(0), wanted)
                         .map(|addr| transports::FourTuple::from_remote(addr.clone())),
                 );
             }
@@ -2241,6 +2315,166 @@ mod tests {
         assert_eq!(*recording.0.lock().unwrap(), vec![b"\xc0initial".to_vec()]);
     }
 
+    #[derive(Debug, Default, Clone)]
+    struct Destinations(Arc<std::sync::Mutex<Vec<iroh_base::CustomAddr>>>);
+
+    impl crate::socket::transports::custom::CustomSender for Destinations {
+        fn is_valid_send_addr(&self, _addr: &iroh_base::CustomAddr) -> bool {
+            true
+        }
+
+        fn poll_send(
+            &self,
+            _cx: &mut std::task::Context,
+            dst: &iroh_base::CustomAddr,
+            _src: Option<&iroh_base::CustomAddr>,
+            _transmit: &crate::socket::transports::Transmit<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            self.0.lock().unwrap().push(dst.clone());
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// The first Initial goes to the selected path only. When noq sends it again, the newest
+    /// known addresses get a copy too, and their number has a limit.
+    #[cfg(not(wasm_browser))]
+    #[tokio::test(start_paused = true)]
+    async fn an_initial_that_is_sent_again_also_goes_to_the_newest_addresses() {
+        use super::path_state::MAX_INITIAL_COPIES;
+
+        let custom = |id: u64| iroh_base::CustomAddr::from_parts(id, &[1]);
+        let destinations = Destinations::default();
+        let (sender, _relay_queue) = TransportsSender::with_bounded_relay(1, std::iter::empty());
+        let sender = sender.with_custom(Arc::new(destinations.clone()));
+        let mut actor = RemoteStateActor::new(
+            iroh_base::SecretKey::from_bytes(&[1; 32]).public(),
+            n0_watcher::Watchable::new(BTreeSet::new()).watch(),
+            MappedAddrs::default(),
+            Arc::new(SocketMetrics::default()),
+            AddressLookupServices::default(),
+            Arc::new(crate::socket::biased_rtt_path_selector::BiasedRttPathSelector::default()),
+        );
+        let known = |ids: std::ops::Range<u64>| ids.map(|id| transports::Addr::Custom(custom(id)));
+        actor.state.paths.insert_multiple(known(0..40), Source::App);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        actor
+            .state
+            .paths
+            .insert_multiple(known(40..41), Source::App);
+        actor.state.selected_path = Some(transports::FourTuple::from_remote(
+            transports::Addr::Custom(custom(0)),
+        ));
+
+        let mut send_tasks = new_send_tasks();
+        let mut send = async |actor: &mut RemoteStateActor| {
+            let initial = OwnedTransmit {
+                ecn: None,
+                contents: bytes::Bytes::from_static(b"\xc0\x00\x00\x00\x01\x04dcid"),
+                segment_size: None,
+            };
+            actor.state.handle_msg_send_datagram(
+                Box::new(sender.clone()),
+                initial,
+                &mut send_tasks,
+            );
+            while send_tasks.next().await.is_some() {}
+            std::mem::take(&mut *destinations.0.lock().unwrap())
+        };
+
+        assert_eq!(send(&mut actor).await, vec![custom(0)]);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let again = send(&mut actor).await;
+        assert_eq!(again.len(), 1 + MAX_INITIAL_COPIES, "{again:?}");
+        assert!(again.contains(&custom(40)), "{again:?}");
+    }
+
+    /// The custom addresses that get the datagrams of each resend. The remote has 43 addresses of
+    /// 1 batch, and `resends[i]` is the count of resends of dial `i`.
+    async fn resend_targets(resends: &[usize]) -> Vec<Vec<iroh_base::CustomAddr>> {
+        let custom = |id: u64| iroh_base::CustomAddr::from_parts(id, &[1]);
+        let destinations = Destinations::default();
+        let (sender, _relay_queue) = TransportsSender::with_bounded_relay(1, std::iter::empty());
+        let sender = sender.with_custom(Arc::new(destinations.clone()));
+        let mut actor = RemoteStateActor::new(
+            iroh_base::SecretKey::from_bytes(&[1; 32]).public(),
+            n0_watcher::Watchable::new(BTreeSet::new()).watch(),
+            MappedAddrs::default(),
+            Arc::new(SocketMetrics::default()),
+            AddressLookupServices::default(),
+            Arc::new(crate::socket::biased_rtt_path_selector::BiasedRttPathSelector::default()),
+        );
+        actor.state.paths.insert_multiple(
+            (0..43).map(|id| transports::Addr::Custom(custom(id))),
+            Source::App,
+        );
+        actor.state.selected_path = Some(transports::FourTuple::from_remote(
+            transports::Addr::Custom(custom(0)),
+        ));
+
+        let mut send_tasks = new_send_tasks();
+        let mut send = async |actor: &mut RemoteStateActor, dial: u8| {
+            let initial = OwnedTransmit {
+                ecn: None,
+                contents: [b"\xc0\x00\x00\x00\x01\x01".as_slice(), &[dial]]
+                    .concat()
+                    .into(),
+                segment_size: None,
+            };
+            actor.state.handle_msg_send_datagram(
+                Box::new(sender.clone()),
+                initial,
+                &mut send_tasks,
+            );
+            while send_tasks.next().await.is_some() {}
+            let mut sent = std::mem::take(&mut *destinations.0.lock().unwrap());
+            sent.retain(|addr| *addr != custom(0));
+            sent.sort();
+            sent
+        };
+
+        let mut targets = Vec::new();
+        for (dial, resends) in resends.iter().enumerate() {
+            let dial = dial as u8;
+            // A large ClientHello takes 2 datagrams, and both must reach the same addresses.
+            assert_eq!(send(&mut actor, dial).await, vec![]);
+            assert_eq!(send(&mut actor, dial).await, vec![]);
+            for _ in 0..*resends {
+                tokio::time::advance(Duration::from_secs(1)).await;
+                let first = send(&mut actor, dial).await;
+                assert_eq!(send(&mut actor, dial).await, first);
+                targets.push(first);
+            }
+        }
+        targets
+    }
+
+    /// 42 addresses that are not selected need 3 windows of 16.
+    async fn each_address_gets_a_copy_in_3_resends(resends: &[usize]) {
+        let mut before = None;
+        // Each map has its own order.
+        for _ in 0..32 {
+            let targets = resend_targets(resends).await;
+            let reached: BTreeSet<_> = targets.iter().flatten().collect();
+            assert_eq!(reached.len(), 42, "{targets:?}");
+            // Each actor starts at the first window: the counter goes with the remote.
+            assert_eq!(
+                targets[0].first(),
+                Some(&iroh_base::CustomAddr::from_parts(1, &[1]))
+            );
+            assert_eq!(*before.get_or_insert_with(|| targets.clone()), targets);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_resends_of_an_initial_reach_each_address() {
+        each_address_gets_a_copy_in_3_resends(&[3]).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dials_that_give_up_after_1_resend_reach_each_address() {
+        each_address_gets_a_copy_in_3_resends(&[1, 1, 1]).await;
+    }
+
     /// A client connection with 3 paths to 1 server on raw noq, so that no actor of iroh acts
     /// on it. The actor under test reads paths 0 and 1 as IP paths and path 2 as a relay path.
     #[cfg(with_crypto_provider)]
@@ -2406,6 +2640,28 @@ mod tests {
                 .filter(|id| !gone.contains(id))
                 .count()
         }
+    }
+
+    #[cfg(with_crypto_provider)]
+    #[tokio::test]
+    async fn closing_the_last_conn_with_the_selected_path_drops_the_selection() {
+        let mut t = three_paths().await;
+        let mut other = three_paths().await;
+        let other_id = ConnId(other.conn.stable_id());
+        let mut state = other.actor.connections.remove(&other_id).unwrap();
+        let live = transports::FourTuple::from_remote(transports::Addr::Ip(
+            std::net::SocketAddr::from(([127, 0, 0, 1], 5000)),
+        ));
+        state.paths = [(PathId::ZERO, live)].into_iter().collect();
+        t.actor.connections.insert(other_id, state);
+        let dead = t.first.1.clone();
+        t.actor.state.selected_path = Some(dead.clone());
+        let closed = t.conn.on_closed();
+        t.conn.close(0u32.into(), b"gone");
+        let closed = closed.await;
+        let id = ConnId(t.conn.stable_id());
+        t.actor.handle_connection_close(id, closed);
+        assert_ne!(t.actor.state.selected_path, Some(dead));
     }
 
     #[cfg(with_crypto_provider)]

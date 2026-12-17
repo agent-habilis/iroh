@@ -21,6 +21,10 @@ pub(super) const MAX_NON_RELAY_PATHS: usize = 30;
 /// These are paths that at one point been opened and are now closed.
 pub(super) const MAX_INACTIVE_NON_RELAY_PATHS: usize = 10;
 
+/// The most addresses that get the copy of an Initial. It is more than a host has at 1 time, so
+/// that a dial reaches each address that it names.
+pub(super) const MAX_INITIAL_COPIES: usize = 16;
+
 /// Map of all paths that we are aware of for a remote endpoint.
 ///
 /// Also stores a list of resolve requests which are triggered once at least one path is known,
@@ -192,6 +196,38 @@ impl RemotePathState {
             }
         }
         latest.into_values().map(|(_, addr)| addr).collect()
+    }
+
+    /// Up to [`MAX_INITIAL_COPIES`] of the addresses that `wanted` takes. Of one custom
+    /// transport only the last one counts.
+    ///
+    /// Window 0 holds the addresses that were named or learned last. Each next window goes on
+    /// where the one before ends, and wraps. At the same time a relay comes first, because it
+    /// needs no direct route.
+    pub(super) fn newest_addrs(
+        &self,
+        window: usize,
+        wanted: impl Fn(&transports::Addr) -> bool,
+    ) -> impl Iterator<Item = &transports::Addr> {
+        let mut addrs: Vec<_> = self
+            .paths
+            .keys()
+            .filter(|addr| !matches!(addr, transports::Addr::Custom(_)))
+            .chain(self.latest_custom_addrs())
+            .filter(|addr| wanted(addr))
+            .collect();
+        // The addresses of one dial have the same time. The order of the map must not decide.
+        addrs.sort_by_cached_key(|addr| {
+            let named = self.paths[*addr].sources.values().max().copied();
+            (std::cmp::Reverse((named, addr.is_relay())), (*addr).clone())
+        });
+        let len = addrs.len();
+        let start = (window * MAX_INITIAL_COPIES).checked_rem(len).unwrap_or(0);
+        addrs
+            .into_iter()
+            .cycle()
+            .skip(start)
+            .take(len.min(MAX_INITIAL_COPIES))
     }
 
     /// Returns an iterator over the addresses of all paths.
