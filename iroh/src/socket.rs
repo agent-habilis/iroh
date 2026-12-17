@@ -59,7 +59,7 @@ use url::Url;
 
 use self::{
     remote_map::{RemoteMap, RemoteStateMessage},
-    transports::{RelayActorConfig, Transports},
+    transports::{ClientIdentityFn, RelayActorConfig, Transports},
 };
 #[cfg(not(wasm_browser))]
 use crate::dns::DnsResolver;
@@ -178,6 +178,9 @@ pub(crate) struct Options {
 
     /// Proxy configuration.
     pub(crate) proxy_url: Option<Url>,
+
+    /// Chooses the relay client identity for relays without one in their config.
+    pub(crate) relay_client_identity_fn: Option<ClientIdentityFn>,
 
     /// TLS configuration for HTTPS and non-iroh-QUIC connections.
     pub(crate) tls_config: rustls::ClientConfig,
@@ -897,6 +900,7 @@ impl EndpointInner {
             #[cfg(not(wasm_browser))]
             dns_resolver,
             proxy_url,
+            relay_client_identity_fn,
             server_config,
             tls_config,
             metrics,
@@ -945,6 +949,7 @@ impl EndpointInner {
             tls_config: tls_config.clone(),
             metrics: metrics.socket.clone(),
             relay_map: relay_map.clone(),
+            client_identity_fn: relay_client_identity_fn,
         };
 
         let shutdown_state = ShutdownState::default();
@@ -2225,6 +2230,7 @@ mod tests {
             ],
             secret_key,
             proxy_url: None,
+            relay_client_identity_fn: None,
             dns_resolver: DnsResolver::new(),
             server_config,
             tls_config: CaTlsConfig::default()
@@ -2644,6 +2650,7 @@ mod tests {
             address_lookup_user_data: None,
             dns_resolver,
             proxy_url: None,
+            relay_client_identity_fn: None,
             server_config,
             tls_config: CaTlsConfig::default()
                 .client_config(crypto_provider.clone())

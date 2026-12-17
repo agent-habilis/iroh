@@ -28,6 +28,7 @@
 use std::net::SocketAddr;
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fmt,
     future::Future,
     net::IpAddr,
     pin::{Pin, pin},
@@ -910,6 +911,33 @@ pub(super) struct RelayActor {
     cancel_token: CancellationToken,
 }
 
+type ClientIdentityResolver =
+    Arc<dyn Fn(&RelayUrl) -> Option<relay::ClientIdentity> + Send + Sync + 'static>;
+
+/// Chooses the [`relay::ClientIdentity`] to send to a relay, by the URL of the relay.
+///
+/// See [`crate::endpoint::Builder::relay_client_identity_fn`].
+#[derive(Clone)]
+pub(crate) struct ClientIdentityFn(ClientIdentityResolver);
+
+impl ClientIdentityFn {
+    pub(crate) fn new(
+        f: impl Fn(&RelayUrl) -> Option<relay::ClientIdentity> + Send + Sync + 'static,
+    ) -> Self {
+        Self(Arc::new(f))
+    }
+
+    fn call(&self, url: &RelayUrl) -> Option<relay::ClientIdentity> {
+        (self.0)(url)
+    }
+}
+
+impl fmt::Debug for ClientIdentityFn {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ClientIdentityFn")
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct Config {
     pub my_relay: HomeRelayWatch,
@@ -925,6 +953,9 @@ pub(crate) struct Config {
     /// Per-relay configuration. Consulted when starting a connection to
     /// look up the auth token and any future per-relay options.
     pub relay_map: RelayMap,
+    /// Chooses the client identity for a relay whose `RelayConfig` has none,
+    /// including relays that are not in `relay_map`.
+    pub client_identity_fn: Option<ClientIdentityFn>,
 }
 
 /// Connection state of the home relay.
@@ -1281,9 +1312,12 @@ impl RelayActor {
 
         let relay_config = self.config.relay_map.get(&url);
         let auth_token = relay_config.as_ref().and_then(|cfg| cfg.auth_token.clone());
+        // The identity of the relay config wins over the resolver, which also
+        // covers relays that are not in the relay map.
         let client_identity = relay_config
             .as_ref()
-            .and_then(|cfg| cfg.client_identity.clone());
+            .and_then(|cfg| cfg.client_identity.clone())
+            .or_else(|| self.config.client_identity_fn.as_ref()?.call(&url));
         let connection_opts = RelayConnectionOptions {
             secret_key: self.config.secret_key.clone(),
             #[cfg(not(wasm_browser))]
@@ -1488,6 +1522,7 @@ mod tests {
                 .expect("infallible"),
             metrics: Default::default(),
             relay_map: RelayMap::empty(),
+            client_identity_fn: None,
         };
         let mut actor =
             RelayActor::new(config, relay_datagram_recv_queue, CancellationToken::new());
