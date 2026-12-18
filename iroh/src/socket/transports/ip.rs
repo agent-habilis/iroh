@@ -325,6 +325,10 @@ impl IpSender {
         transmit: &Transmit<'_>,
     ) -> Poll<io::Result<()>> {
         let total_bytes = transmit.contents.len() as u64;
+        #[cfg(all(test, feature = "unstable-custom-transports"))]
+        if CUT.get() {
+            return Poll::Ready(Ok(()));
+        }
         let res = Pin::new(&mut self.sender).poll_send(
             &noq_udp::Transmit {
                 destination: Self::canonical_addr(dst),
@@ -483,6 +487,13 @@ impl IpTransports {
     pub(super) fn iter_mut(&mut self) -> impl Iterator<Item = &mut IpTransport> {
         self.v4.iter_mut().chain(self.v6.iter_mut())
     }
+}
+
+// Makes the IP transports of the current thread drop every datagram that they send. A test
+// that runs on one thread uses it to kill the IP path for real.
+#[cfg(all(test, feature = "unstable-custom-transports"))]
+std::thread_local! {
+    pub(crate) static CUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(test)]

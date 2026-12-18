@@ -1305,6 +1305,9 @@ impl noq::UdpSender for Sender {
     }
 }
 
+#[cfg(all(test, feature = "unstable-custom-transports"))]
+pub(crate) use self::ip::CUT as CUT_IP;
+
 #[cfg(test)]
 mod tests {
     use std::sync::{

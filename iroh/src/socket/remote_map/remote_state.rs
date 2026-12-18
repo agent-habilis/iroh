@@ -528,7 +528,6 @@ impl RemoteStateActor {
             let path_remote = self
                 .state
                 .register_and_configure_path(conn_id, conn_state, &path);
-            let first_remote = path_remote.clone();
 
             if let Some(path_remote) = path_remote
                 && !path_remote.is_relay()
@@ -550,13 +549,8 @@ impl RemoteStateActor {
             }
 
             // Nothing else opens a custom address on a new connection: its Initial goes to the
-            // selected path only. A direct pair needs none.
-            let selected_direct = self.state.selected_path.as_ref().is_some_and(|p| p.is_ip());
-            if let Some(path_remote) = first_remote
-                && !path_remote.is_ip()
-                && !selected_direct
-                && conn.side().is_client()
-            {
+            // selected path only. A direct pair keeps it as a backup.
+            if conn.side().is_client() {
                 let custom = self
                     .state
                     .paths

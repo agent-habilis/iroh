@@ -1749,10 +1749,11 @@ mod tests {
         Ok(())
     }
 
-    /// A pair with a direct path gets no custom path on a new connection.
+    /// A new connection of a pair with a direct path opens 1 backup path per custom
+    /// transport, and IP stays selected.
     #[tokio::test]
     #[traced_test]
-    async fn test_new_direct_connection_opens_no_custom_address() -> Result<()> {
+    async fn test_new_direct_connection_opens_a_custom_backup() -> Result<()> {
         let (relay_map, _relay_url, _guard) = run_relay_server().await?;
         let network = TestNetwork::new();
         let s1 = SecretKey::generate();
@@ -1761,7 +1762,7 @@ mod tests {
         let t2 = network.create_transport(s2.public())?;
         let config = EndpointConfig::default().with_ip().with_relay(relay_map);
         // IP stays the selected path: a faster custom path would be a legal selection, and the
-        // next dial would follow it. Then a custom path of `second` can only be a leak.
+        // next dial would follow it.
         let ip_usable = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let ep1 = endpoint_builder(s1, t1, config.clone())
             .path_selector(Arc::new(IpUntilCut { ip_usable }))
@@ -1795,8 +1796,100 @@ mod tests {
         // the queued opens of that dial are done: a later dial must get no path from them
         tokio::time::sleep(Duration::from_secs(2)).await;
         let second = ep1.connect(ip_and_relay, ECHO_ALPN).await?;
-        tokio::time::sleep(Duration::from_secs(3)).await;
-        assert!(!has_custom_path(&second), "paths: {:?}", second.paths());
+        assert!(
+            wait_for(10, || has_custom_path(&second)).await,
+            "paths: {:?}",
+            second.paths()
+        );
+        let custom_paths = second
+            .paths()
+            .iter()
+            .filter(|p| p.remote_addr().is_custom())
+            .count();
+        assert_eq!(custom_paths, 1, "paths: {:?}", second.paths());
+        assert!(
+            second
+                .paths()
+                .iter()
+                .any(|p| p.is_selected() && p.remote_addr().is_ip()),
+            "paths: {:?}",
+            second.paths()
+        );
+        second.close(0u32.into(), b"done");
+        held.close(0u32.into(), b"done");
+        router.shutdown().await.anyerr()?;
+        Ok(())
+    }
+
+    /// A connection that a dial opens after the custom address is known survives the loss of
+    /// the IP path, as the connection that was open before does. No relay is reachable, so the
+    /// custom backup is the only path left.
+    #[tokio::test]
+    #[traced_test]
+    async fn test_new_direct_connection_survives_ip_loss_on_its_custom_backup() -> Result<()> {
+        let network = TestNetwork::new();
+        let s1 = SecretKey::generate();
+        let s2 = SecretKey::generate();
+        let t1 = network.create_transport(s1.public())?;
+        let t2 = network.create_transport(s2.public())?;
+        let ip_usable = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let config = EndpointConfig::default().with_ip();
+        let ep1 = endpoint_builder(s1, t1, config.clone())
+            .path_selector(Arc::new(IpUntilCut {
+                ip_usable: ip_usable.clone(),
+            }))
+            .bind()
+            .await?;
+        // The server answers on its own selected path, so it leaves IP too.
+        let ep2 = endpoint_builder(s2.clone(), t2, config)
+            .path_selector(Arc::new(IpUntilCut {
+                ip_usable: ip_usable.clone(),
+            }))
+            .bind()
+            .await?;
+        let router = Router::builder(ep2.clone()).accept(ECHO_ALPN, Echo).spawn();
+
+        let ip_only = EndpointAddr::from_parts(
+            s2.public(),
+            ep2.addr().addrs.iter().filter(|a| a.is_ip()).cloned(),
+        );
+        let held = ep1.connect(ip_only.clone(), ECHO_ALPN).await?;
+        ep1.inner()
+            .anyerr()?
+            .resolve_remote(mixed_addr(&ep2, s2.public()))
+            .await
+            .anyerr()?
+            .anyerr()?;
+        assert!(
+            wait_for(10, || has_custom_path(&held)).await,
+            "paths: {:?}",
+            held.paths()
+        );
+        let second = ep1.connect(ip_only, ECHO_ALPN).await?;
+        verify_echo(&second, b"ip is up").await?;
+        // The custom path needs IP to open: cut IP only after the path has received a datagram.
+        assert!(
+            wait_for(10, || second
+                .paths()
+                .iter()
+                .any(
+                    |p| p.remote_addr().is_custom() && p.stats().udp_rx.datagrams > 0
+                ))
+            .await,
+            "paths: {:?}",
+            second.paths()
+        );
+
+        crate::socket::transports::CUT_IP.set(true);
+        ip_usable.store(false, std::sync::atomic::Ordering::SeqCst);
+        ep1.network_change().await;
+        ep2.network_change().await;
+        // Both ends keep the dead IP path until it times out, about 15 s later.
+        tokio::time::timeout(Duration::from_secs(40), verify_echo(&second, b"ip is lost"))
+            .await
+            .anyerr()??;
+        assert!(is_custom_selected(&second), "paths: {:?}", second.paths());
+        crate::socket::transports::CUT_IP.set(false);
         second.close(0u32.into(), b"done");
         held.close(0u32.into(), b"done");
         router.shutdown().await.anyerr()?;
