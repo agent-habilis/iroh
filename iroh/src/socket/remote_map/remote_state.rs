@@ -191,7 +191,8 @@ struct State {
     pending_open_paths: VecDeque<transports::FourTuple>,
     /// The idle timeout of each path that is not established yet, taken off it at its open.
     unarmed_paths: std::collections::HashMap<(ConnId, PathId), Duration>,
-    /// The paths that were opened and are not known to be established or gone.
+    /// The paths that were opened and are not established yet. The entry goes at the Established
+    /// event, at the Abandoned event, and when this side closes the path.
     pending_opens: std::collections::HashMap<(ConnId, PathId), transports::FourTuple>,
 
     // Internal state - address lookup
@@ -380,7 +381,7 @@ impl RemoteStateActor {
                 Some((id, evt)) = self.state.addr_events.next() => {
                     trace!(?id, ?evt, "remote addrs updated, triggering holepunching");
                     if let Ok(n0_nat_traversal::Event::AddressAdded(_)) = &evt
-                        && let Some(cs) = self.connections.get(&id)
+                        && let Some(cs) = self.connections.get_mut(&id)
                         && let Some(c) = cs.handle.upgrade()
                         && c.side().is_client()
                         && self.state.evict_pending_relay(id, cs, &c)
@@ -639,7 +640,8 @@ impl RemoteStateActor {
                 .map(|((_, path_id), _)| *path_id)
                 .collect::<Vec<_>>();
             for path_id in pending {
-                close_path(*conn_id, conn_state, &conn, path_id);
+                self.state
+                    .close_pending_path(*conn_id, conn_state, &conn, path_id);
             }
             let kept = close_established(*conn_id, conn_state, &conn, removed);
             self.state.removed_kept.extend(kept);
@@ -810,6 +812,10 @@ impl RemoteStateActor {
 
                 self.state
                     .register_and_configure_path(conn_id, conn_state, &path);
+                // The open is answered: the path is not pending any more.
+                if conn_state.paths.contains_key(&path_id) {
+                    self.state.pending_opens.remove(&(conn_id, path_id));
+                }
                 // A removed path that stayed because it was the only one can close now.
                 let kept = &self.state.removed_kept;
                 if !kept.is_empty() {
@@ -894,18 +900,21 @@ impl RemoteStateActor {
             }
         }
         for (conn_id, addr) in due {
-            let Some(conn_state) = self.connections.get(&conn_id) else {
+            let Some(conn_state) = self.connections.get_mut(&conn_id) else {
                 continue;
             };
             let Some(conn) = conn_state.handle.upgrade() else {
                 continue;
             };
             let addr = transports::FourTuple::from_remote(addr);
-            // A newer address of the transport replaces this one.
+            // A newer address of the transport replaces this one: a path that waits for an
+            // answer, or an established path.
             let replaced = self.state.pending_opens.iter().any(|((id, _), other)| {
                 *id == conn_id
                     && *other != addr
                     && custom_transport(other) == custom_transport(&addr)
+            }) || conn_state.live_paths().any(|(_, other)| {
+                *other != addr && custom_transport(other) == custom_transport(&addr)
             });
             if !replaced {
                 self.state
@@ -1032,7 +1041,7 @@ impl RemoteStateActor {
     }
 
     fn open_path_on_all_conns(&mut self, open_addr: &transports::FourTuple) {
-        for (conn_id, conn_state) in self.connections.iter() {
+        for (conn_id, conn_state) in self.connections.iter_mut() {
             let Some(conn) = conn_state.handle.upgrade() else {
                 continue;
             };
@@ -1045,7 +1054,7 @@ impl RemoteStateActor {
     /// wait for it. It does not replace a custom path that a connection has or waits for.
     fn open_looked_up_path(&mut self, open_addr: &transports::FourTuple) {
         let transport = custom_transport(open_addr);
-        for (conn_id, conn_state) in self.connections.iter() {
+        for (conn_id, conn_state) in self.connections.iter_mut() {
             let taken = transport.is_some()
                 && (conn_state
                     .live_paths()
@@ -1549,7 +1558,7 @@ impl State {
     fn open_path_on_conn(
         &mut self,
         conn_id: ConnId,
-        conn_state: &ConnectionState,
+        conn_state: &mut ConnectionState,
         conn: &noq::Connection,
         open_4tuple: &transports::FourTuple,
     ) {
@@ -1632,15 +1641,17 @@ impl State {
     fn evict_pending_relay(
         &mut self,
         conn_id: ConnId,
-        conn_state: &ConnectionState,
+        conn_state: &mut ConnectionState,
         conn: &noq::Connection,
     ) -> bool {
-        let pending = self
-            .pending_opens
-            .keys()
-            .filter(|(id, _)| *id == conn_id)
-            .count();
-        let in_use = conn_state.paths.len() + pending + conn_state.closing.len();
+        let in_use = path_ids_in_use(
+            conn_state.paths.keys().copied(),
+            self.pending_opens
+                .keys()
+                .filter(|(id, _)| *id == conn_id)
+                .map(|(_, path_id)| *path_id),
+            conn_state.closing.iter().copied(),
+        );
         if in_use < crate::socket::MAX_MULTIPATH_PATHS as usize {
             return false;
         }
@@ -1663,14 +1674,9 @@ impl State {
         if path.stats().udp_rx.datagrams != 0 {
             return false;
         }
-        match path.close() {
-            Ok(()) | Err(noq_proto::ClosePathError::ClosedPath) => {}
-            Err(err) => {
-                debug!(%conn_id, %path_id, ?err, "could not evict a pending relay path");
-                return false;
-            }
+        if !self.close_pending_path(conn_id, conn_state, conn, path_id) {
+            return false;
         }
-        self.pending_opens.remove(&(conn_id, path_id));
         if !self.pending_open_paths.contains(&addr) {
             self.pending_open_paths.push_back(addr);
         }
@@ -1688,7 +1694,7 @@ impl State {
     fn give_up_pending_custom(
         &mut self,
         conn_id: ConnId,
-        conn_state: &ConnectionState,
+        conn_state: &mut ConnectionState,
         conn: &noq::Connection,
         transport: u64,
         next: &transports::FourTuple,
@@ -1711,16 +1717,28 @@ impl State {
             {
                 // A refused close leaves the path pending: keep it, so that the next open tries
                 // again.
-                match path.close() {
-                    Ok(()) | Err(noq_proto::ClosePathError::ClosedPath) => {}
-                    Err(err) => {
-                        debug!(%conn_id, %path_id, ?err, "could not give up a pending custom path");
-                        continue;
-                    }
-                }
+                self.close_pending_path(conn_id, conn_state, conn, path_id);
+            } else {
+                self.pending_opens.remove(&(conn_id, path_id));
             }
+        }
+    }
+
+    /// Closes a path that is pending and gives up its open. Its id stays in use until the
+    /// Abandoned event of the path, so it is recorded in `closing`. A refused close leaves the
+    /// path pending.
+    fn close_pending_path(
+        &mut self,
+        conn_id: ConnId,
+        conn_state: &mut ConnectionState,
+        conn: &noq::Connection,
+        path_id: PathId,
+    ) -> bool {
+        let closed = close_path(conn_id, conn_state, conn, path_id);
+        if closed {
             self.pending_opens.remove(&(conn_id, path_id));
         }
+        closed
     }
 
     /// Returns the [`PathStatus`] for `addr`.
@@ -1745,20 +1763,41 @@ impl State {
     }
 }
 
+/// How many path ids a connection uses. An id counts once, whether its path is established,
+/// pending or closed and not abandoned yet.
+fn path_ids_in_use(
+    paths: impl IntoIterator<Item = PathId>,
+    pending: impl IntoIterator<Item = PathId>,
+    closing: impl IntoIterator<Item = PathId>,
+) -> usize {
+    paths
+        .into_iter()
+        .chain(pending)
+        .chain(closing)
+        .collect::<BTreeSet<_>>()
+        .len()
+}
+
+/// Closes a path and records its id in `closing` until the Abandoned event of the path. Returns
+/// false if the path stays open.
 fn close_path(
     conn_id: ConnId,
     conn_state: &mut ConnectionState,
     conn: &noq::Connection,
     path_id: PathId,
-) {
+) -> bool {
     let Some(path) = conn.path(path_id) else {
-        return;
+        return false;
     };
     match path.close() {
         Ok(()) | Err(noq_proto::ClosePathError::ClosedPath) => {
             conn_state.closing.insert(path_id);
+            true
         }
-        Err(err) => debug!(%conn_id, %path_id, ?err, "could not close a removed path"),
+        Err(err) => {
+            debug!(%conn_id, %path_id, ?err, "could not close a path");
+            false
+        }
     }
 }
 
@@ -1953,7 +1992,8 @@ struct ConnectionState {
     /// event. The noq established event is only emitted once at least one datagram is
     /// received from the peer on the path.
     paths: FxHashMap<PathId, transports::FourTuple>,
-    /// The paths in `paths` that are closed but not abandoned yet. They carry nothing.
+    /// The paths that are closed and not abandoned yet, established or not. They carry nothing,
+    /// and their ids stay in use.
     closing: FxHashSet<PathId>,
     /// Whether this connection has ever had a direct path.
     ///
@@ -2280,6 +2320,33 @@ async fn maybe_next<S: Stream + Unpin>(maybe_stream: Option<&mut S>) -> Option<O
 #[cfg(all(test, not(wasm_browser)))]
 mod tests {
     use super::*;
+
+    fn ids(ids: &[u32]) -> Vec<PathId> {
+        ids.iter().map(|id| PathId::from(*id)).collect()
+    }
+
+    /// Path 0 and 3 paths that this side opened and that are established (the open stays in the
+    /// pending map until the path is abandoned), and 1 relay open that nothing answered. That is
+    /// 5 ids, so 3 ids are free.
+    #[test]
+    fn a_path_id_counts_once_in_the_ids_in_use() {
+        let in_use = path_ids_in_use(ids(&[0, 1, 2, 3]), ids(&[1, 2, 3, 4]), Vec::new());
+        assert_eq!(in_use, 5);
+    }
+
+    /// A closed path is in the paths and in the closing set, and counts once.
+    #[test]
+    fn a_closing_path_counts_once_in_the_ids_in_use() {
+        let in_use = path_ids_in_use(ids(&[0, 1, 2]), Vec::new(), ids(&[1, 2]));
+        assert_eq!(in_use, 3);
+    }
+
+    /// A pending path that was closed is in the closing set only: its id is still used.
+    #[test]
+    fn a_closed_pending_path_still_uses_its_id() {
+        let in_use = path_ids_in_use(ids(&[0]), Vec::new(), ids(&[4]));
+        assert_eq!(in_use, 2);
+    }
 
     #[tokio::test]
     async fn blocked_relay_does_not_delay_direct_initial() {
@@ -2861,7 +2928,7 @@ mod tests {
             ))))
         };
         let mut open = |addr: &transports::FourTuple| {
-            let conn_state = paths.actor.connections.get(&id).expect("registered");
+            let conn_state = paths.actor.connections.get_mut(&id).expect("registered");
             paths
                 .actor
                 .state
