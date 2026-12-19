@@ -717,7 +717,8 @@ impl Client {
         } else {
             // Incremental reports, here the requirements are reduced further.
             // A relay that the last report did not measure by QAD has only its HTTPS probes as a
-            // latency source. The report waits for them.
+            // latency source. The report waits for them. A dead relay without QAD therefore
+            // makes each incremental report wait for the HTTPS probe limit.
             if let Some(last) = &self.reports.last
                 && self.relay_map.relays::<Vec<_>>().iter().any(|relay| {
                     !last.relay_latency.has_qad(&relay.url)
