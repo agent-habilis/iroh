@@ -2869,6 +2869,81 @@ mod tests {
         );
     }
 
+    /// The id of an abandoned path is free in the count of the actor, but noq refuses to open a
+    /// path until the peer raises the limit of path ids. A late direct address must evict a
+    /// pending relay then, and not wait for the peer.
+    #[cfg(with_crypto_provider)]
+    #[tokio::test]
+    async fn an_abandoned_path_does_not_free_an_id_before_the_peer_raises_the_limit() {
+        let mut t = three_paths().await;
+        let conn_id = ConnId(t.conn.stable_id());
+        let server_addr = t._endpoints.0.local_addr().unwrap();
+        // 4 more paths that the server answers: path ids 3 to 6.
+        for _ in 0..4 {
+            time::timeout(Duration::from_secs(5), async {
+                loop {
+                    match t
+                        .conn
+                        .open_path(
+                            noq_proto::FourTuple::from_remote(server_addr),
+                            PathStatus::Backup,
+                        )
+                        .await
+                    {
+                        Ok(_) => return,
+                        Err(_) => time::sleep(Duration::from_millis(20)).await,
+                    }
+                }
+            })
+            .await
+            .expect("a path opens");
+        }
+        // 1 relay open that nothing answers: path id 7.
+        let nobody = std::net::SocketAddr::from(([127, 0, 0, 1], 9));
+        let pending = t.conn.open_path_ensure(
+            noq_proto::FourTuple::from_remote(nobody),
+            PathStatus::Backup,
+        );
+        let pending_id = pending.path_id().expect("the last path id is free");
+        let relay = t.relay.1.clone();
+        t.actor
+            .state
+            .pending_opens
+            .insert((conn_id, pending_id), relay);
+        // The relay path of the harness is established, so it is not the one to evict.
+        assert_eq!(t.conn.remaining_path_ids(), Some(0), "every id is used");
+
+        // The client closes path 3, and noq abandons it. The server has not raised the limit.
+        let closed = PathId::from(3u32);
+        t.conn.path(closed).expect("path 3 exists").close().unwrap();
+        let abandoned = time::timeout(Duration::from_secs(5), async {
+            while let Some(event) = t.events.next().await {
+                if matches!(event, Ok(NoqPathEvent::Abandoned { id, .. }) if id == closed) {
+                    return true;
+                }
+            }
+            false
+        })
+        .await;
+        assert_eq!(abandoned, Ok(true), "noq abandons the closed path");
+        let state = t.actor.connections.get_mut(&conn_id).unwrap();
+        state.paths.remove(&closed);
+        state.closing.remove(&closed);
+        assert_eq!(
+            t.conn.remaining_path_ids(),
+            Some(0),
+            "the peer raised the limit before the check: the test proves nothing"
+        );
+
+        let state = t.actor.connections.get_mut(&conn_id).unwrap();
+        let evicted = t.actor.state.evict_pending_relay(conn_id, state, &t.conn);
+
+        assert!(
+            evicted,
+            "the actor counts a free id, but noq refuses to open a path"
+        );
+    }
+
     #[cfg(with_crypto_provider)]
     #[tokio::test]
     async fn closing_the_last_conn_with_the_selected_path_drops_the_selection() {
