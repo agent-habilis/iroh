@@ -1358,6 +1358,17 @@ impl EndpointInner {
         rx.await.ok()
     }
 
+    #[cfg(test)]
+    pub(crate) async fn pending_relay_opens(&self, id: EndpointId) -> Option<usize> {
+        let (tx, rx) = oneshot::channel();
+        self.remote_actors
+            .get(&id)?
+            .send(RemoteStateMessage::PendingRelayOpens(tx))
+            .await
+            .ok()?;
+        rx.await.ok()
+    }
+
     /// Forgets the addresses of `addr` for the remote `addr.id`. Does nothing if no actor runs
     /// for the remote.
     pub(crate) async fn remove_remote_addrs(&self, addr: EndpointAddr) {

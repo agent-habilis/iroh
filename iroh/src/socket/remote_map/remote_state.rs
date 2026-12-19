@@ -84,6 +84,11 @@ const RESERVED_COPY_TASKS: usize = 4;
 // The datagrams of 1 flight leave together. A retransmission leaves a probe timeout later.
 const INITIAL_SENT_AGAIN_AFTER: Duration = Duration::from_millis(200);
 const MAX_REMEMBERED_INITIALS: usize = 16;
+/// How long an evicted relay waits before its open is tried again.
+const EVICTED_RELAY_RETRY: Duration = Duration::from_secs(2);
+/// The delay of the second holepunch round after an eviction: the freed path id returns with
+/// the Abandoned event.
+const EVICTION_ROUND_DELAY: Duration = Duration::from_millis(333);
 
 /// A stream of events from all paths for all connections.
 ///
@@ -176,6 +181,8 @@ struct State {
     selected_path: Option<transports::FourTuple>,
     /// Time at which we should schedule the next holepunch attempt.
     scheduled_holepunch: Option<Instant>,
+    /// The scheduled holepunch round follows an eviction, and runs even if no address is new.
+    rerun_holepunch: bool,
     /// When to next attempt opening paths in [`Self::pending_open_paths`].
     scheduled_open_path: Option<Instant>,
     /// Paths which we still need to open.
@@ -250,6 +257,7 @@ impl RemoteStateActor {
                 last_holepunch: None,
                 selected_path: Default::default(),
                 scheduled_holepunch: None,
+                rerun_holepunch: false,
                 scheduled_open_path: None,
                 pending_open_paths: VecDeque::new(),
                 unarmed_paths: Default::default(),
@@ -371,6 +379,17 @@ impl RemoteStateActor {
                 }
                 Some((id, evt)) = self.state.addr_events.next() => {
                     trace!(?id, ?evt, "remote addrs updated, triggering holepunching");
+                    if let Ok(n0_nat_traversal::Event::AddressAdded(_)) = &evt
+                        && let Some(cs) = self.connections.get(&id)
+                        && let Some(c) = cs.handle.upgrade()
+                        && c.side().is_client()
+                        && self.state.evict_pending_relay(id, cs, &c)
+                    {
+                        self.state.last_holepunch = None;
+                        self.state.rerun_holepunch = true;
+                        self.state.scheduled_holepunch =
+                            Some(Instant::now() + EVICTION_ROUND_DELAY);
+                    }
                     self.trigger_holepunching();
                 }
                 Some((conn_id, closed)) = self.state.connections_close.next(), if !self.state.connections_close.is_empty() => {
@@ -403,6 +422,9 @@ impl RemoteStateActor {
                 _ = &mut scheduled_hp => {
                     trace!("triggering scheduled holepunching");
                     self.state.scheduled_holepunch = None;
+                    if std::mem::take(&mut self.state.rerun_holepunch) {
+                        self.state.last_holepunch = None;
+                    }
                     self.trigger_holepunching();
                 }
                 Some(item) = maybe_next(self.state.address_lookup_stream.as_mut()), if self.state.address_lookup_stream.is_some() => {
@@ -475,6 +497,22 @@ impl RemoteStateActor {
                     addrs,
                 };
                 tx.send(info).ok();
+            }
+            #[cfg(test)]
+            RemoteStateMessage::PendingRelayOpens(tx) => {
+                let pending = self
+                    .state
+                    .pending_opens
+                    .iter()
+                    .filter(|((conn_id, path_id), addr)| {
+                        addr.is_relay()
+                            && self
+                                .connections
+                                .get(conn_id)
+                                .is_some_and(|conn| !conn.paths.contains_key(path_id))
+                    })
+                    .count();
+                tx.send(pending).ok();
             }
             RemoteStateMessage::NetworkChange { is_major } => {
                 self.handle_msg_network_change(is_major);
@@ -1586,6 +1624,64 @@ impl State {
         }
     }
 
+    /// A direct address comes when every path id of the connection is in use. A relay open that
+    /// nothing answers keeps its id until it times out, so the address has no id for 15 s. This
+    /// closes the oldest relay path that is pending and has received nothing, and gives its
+    /// address a later retry. An established path stays. A refused close keeps the path.
+    /// Returns true if it closed one.
+    fn evict_pending_relay(
+        &mut self,
+        conn_id: ConnId,
+        conn_state: &ConnectionState,
+        conn: &noq::Connection,
+    ) -> bool {
+        let pending = self
+            .pending_opens
+            .keys()
+            .filter(|(id, _)| *id == conn_id)
+            .count();
+        let in_use = conn_state.paths.len() + pending + conn_state.closing.len();
+        if in_use < crate::socket::MAX_MULTIPATH_PATHS as usize {
+            return false;
+        }
+        let oldest = self
+            .pending_opens
+            .iter()
+            .filter(|((id, path_id), addr)| {
+                *id == conn_id
+                    && matches!(addr, transports::FourTuple::Relay { .. })
+                    && !conn_state.paths.contains_key(path_id)
+            })
+            .map(|((_, path_id), addr)| (*path_id, addr.clone()))
+            .min_by_key(|(path_id, _)| *path_id);
+        let Some((path_id, addr)) = oldest else {
+            return false;
+        };
+        let Some(path) = conn.path(path_id) else {
+            return false;
+        };
+        if path.stats().udp_rx.datagrams != 0 {
+            return false;
+        }
+        match path.close() {
+            Ok(()) | Err(noq_proto::ClosePathError::ClosedPath) => {}
+            Err(err) => {
+                debug!(%conn_id, %path_id, ?err, "could not evict a pending relay path");
+                return false;
+            }
+        }
+        self.pending_opens.remove(&(conn_id, path_id));
+        if !self.pending_open_paths.contains(&addr) {
+            self.pending_open_paths.push_back(addr);
+        }
+        let retry = Instant::now() + EVICTED_RELAY_RETRY;
+        if self.scheduled_open_path.is_none_or(|due| due < retry) {
+            self.scheduled_open_path = Some(retry);
+        }
+        debug!(%conn_id, %path_id, "evicted a pending relay path");
+        true
+    }
+
     /// A connection has few path ids, and an open that nothing answers keeps its id. So a custom
     /// transport has at most 1 path that is not established on a connection: the address that
     /// is named now replaces the older one. An established path stays.
@@ -1797,6 +1893,9 @@ pub(crate) enum RemoteStateMessage {
     ///
     /// This currently only includes a list of all known transport addresses for the remote.
     RemoteInfo(oneshot::Sender<RemoteInfo>),
+    /// The number of relay opens that no path answered yet, on every connection.
+    #[cfg(test)]
+    PendingRelayOpens(oneshot::Sender<usize>),
     /// The network status has changed in some way
     NetworkChange { is_major: bool },
 }

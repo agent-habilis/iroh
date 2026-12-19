@@ -2211,11 +2211,22 @@ mod tests {
 
     enum LateAddress {
         Ip,
+        TwoIps,
+        /// A late IP address, then the peer moves to the relay that the join named first. The
+        /// relay of the join was closed for the IP address, and must become a path.
+        IpThenOldRelayHome,
         Relay,
     }
 
     /// 1 live relay and 6 relays that nothing answers are named at the dial and again after it.
-    async fn late_address_after_a_join_with_dead_relays(kind: LateAddress) -> Result<()> {
+    /// The late address is learned after `redials` dials and `settle`, and must be a path
+    /// within `within`.
+    async fn late_address_after_a_join_with_dead_relays(
+        kind: LateAddress,
+        redials: usize,
+        settle: Duration,
+        within: Duration,
+    ) -> Result<()> {
         let (relay_map, relay_url, _guard) = run_relay_server().await?;
         let (late_map, late_url, _late_guard) = run_relay_server().await?;
         let mut dead = Vec::new();
@@ -2252,14 +2263,15 @@ mod tests {
                 .anyerr()?;
             n0_error::Ok(())
         };
-        for _ in 0..10 {
+        for _ in 0..redials {
             dial(named.clone()).await?;
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
-        tokio::time::sleep(Duration::from_secs(10)).await;
+        tokio::time::sleep(settle).await;
 
+        let mut also = None;
         let (late, events) = match kind {
-            LateAddress::Ip => {
+            LateAddress::Ip | LateAddress::TwoIps | LateAddress::IpThenOldRelayHome => {
                 let port = ep2
                     .bound_sockets()
                     .into_iter()
@@ -2270,6 +2282,13 @@ mod tests {
                     udp_forwarder(std::net::SocketAddr::from(([127, 0, 0, 1], port))).await?;
                 let events = conn.path_events();
                 ep2.add_external_addr(late).await;
+                if matches!(kind, LateAddress::TwoIps) {
+                    let second =
+                        udp_forwarder(std::net::SocketAddr::from(([127, 0, 0, 1], port))).await?;
+                    let events2 = conn.path_events();
+                    ep2.add_external_addr(second).await;
+                    also = Some((TransportAddr::Ip(second), events2));
+                }
                 (TransportAddr::Ip(late), events)
             }
             LateAddress::Relay => {
@@ -2289,9 +2308,128 @@ mod tests {
             }
         };
         assert!(
-            opens_as_a_path(events, &late).await,
+            tokio::time::timeout(within, opens_as_a_path(events, &late))
+                .await
+                .unwrap_or(false),
             "paths: {:?}",
             conn.paths()
+        );
+        if let Some((second, events2)) = also {
+            assert!(
+                tokio::time::timeout(within, opens_as_a_path(events2, &second))
+                    .await
+                    .unwrap_or(false),
+                "second address, paths: {:?}",
+                conn.paths()
+            );
+        }
+        if matches!(kind, LateAddress::IpThenOldRelayHome) {
+            let (map, url, _) = &dead[0];
+            let config = map.get(url).expect("a relay config");
+            let events = conn.path_events();
+            ep2.insert_relay(url.clone(), config).await;
+            ep2.remove_relay(&relay_url).await;
+            assert!(
+                wait_for(10, || ep2.addr().relay_urls().any(|u| u == url)).await,
+                "the peer did not move to the relay: {:?}",
+                ep2.addr()
+            );
+            dial(named.clone()).await?;
+            assert!(
+                tokio::time::timeout(
+                    Duration::from_secs(20),
+                    opens_as_a_path(events, &TransportAddr::Relay(url.clone()))
+                )
+                .await
+                .unwrap_or(false),
+                "the evicted relay did not become a path: {:?}",
+                conn.paths()
+            );
+        }
+        verify_echo(&conn, b"still good").await?;
+        conn.close(0u32.into(), b"done");
+        router.shutdown().await.anyerr()?;
+        Ok(())
+    }
+
+    /// 2 late addresses in a row are both paths at once.
+    #[tokio::test]
+    #[traced_test]
+    async fn test_two_late_ip_addresses_are_paths_at_once_after_a_join_with_dead_relays()
+    -> Result<()> {
+        late_address_after_a_join_with_dead_relays(
+            LateAddress::TwoIps,
+            1,
+            Duration::ZERO,
+            Duration::from_secs(5),
+        )
+        .await
+    }
+
+    /// A relay that was evicted for a late address is opened again, and is a path when its
+    /// peer answers.
+    #[tokio::test]
+    #[traced_test]
+    async fn test_evicted_relay_becomes_a_path_when_its_peer_answers() -> Result<()> {
+        late_address_after_a_join_with_dead_relays(
+            LateAddress::IpThenOldRelayHome,
+            1,
+            Duration::ZERO,
+            Duration::from_secs(5),
+        )
+        .await?;
+        assert!(logs_contain("evicted a pending relay path"));
+        Ok(())
+    }
+
+    /// A peer with a relay and no direct address gives no trigger: no relay path is evicted.
+    #[tokio::test]
+    #[traced_test]
+    async fn test_relay_only_peer_loses_no_relay_path_after_a_join_with_dead_relays() -> Result<()>
+    {
+        let (relay_map, relay_url, _guard) = run_relay_server().await?;
+        let mut dead = Vec::new();
+        for _ in 0..6 {
+            dead.push(run_relay_server().await?);
+        }
+        let bind = |key: SecretKey| {
+            Endpoint::builder(presets::Minimal)
+                .secret_key(key)
+                .relay_mode(RelayMode::Custom(relay_map.clone()))
+                .ca_tls_config(crate::tls::CaTlsConfig::insecure_skip_verify())
+                .bind()
+        };
+        let s2 = SecretKey::generate();
+        let ep1 = bind(SecretKey::generate()).await?;
+        let ep2 = bind(s2.clone()).await?;
+        ep1.online().await;
+        ep2.online().await;
+        let router = Router::builder(ep2.clone()).accept(ECHO_ALPN, Echo).spawn();
+        let mut ladder = vec![TransportAddr::Relay(relay_url.clone())];
+        ladder.extend(
+            dead.iter()
+                .map(|(_, url, _)| TransportAddr::Relay(url.clone())),
+        );
+        let named = EndpointAddr::from_parts(s2.public(), ladder);
+        let conn = ep1.connect(named.clone(), ECHO_ALPN).await?;
+        // The dial names the relays before the connection exists. A second dial opens them on it.
+        ep1.inner()
+            .anyerr()?
+            .resolve_remote(named)
+            .await
+            .anyerr()?
+            .anyerr()?;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let pending = ep1
+            .inner()
+            .anyerr()?
+            .pending_relay_opens(s2.public())
+            .await
+            .expect("an actor for the remote");
+        assert!(!logs_contain("evicted a pending relay path"));
+        assert!(
+            pending >= 1,
+            "no relay open is pending: the test proves nothing"
         );
         verify_echo(&conn, b"still good").await?;
         conn.close(0u32.into(), b"done");
@@ -2302,13 +2440,116 @@ mod tests {
     #[tokio::test]
     #[traced_test]
     async fn test_late_ip_address_becomes_a_path_after_a_join_with_dead_relays() -> Result<()> {
-        late_address_after_a_join_with_dead_relays(LateAddress::Ip).await
+        late_address_after_a_join_with_dead_relays(
+            LateAddress::Ip,
+            10,
+            Duration::from_secs(10),
+            Duration::from_secs(30),
+        )
+        .await
+    }
+
+    /// The dead relays of a join do not hold the last path id: a late address that is not a
+    /// relay is a path at once, not when the dead opens time out.
+    #[tokio::test]
+    #[traced_test]
+    async fn test_late_ip_address_is_a_path_at_once_after_a_join_with_dead_relays() -> Result<()> {
+        late_address_after_a_join_with_dead_relays(
+            LateAddress::Ip,
+            1,
+            Duration::ZERO,
+            Duration::from_secs(5),
+        )
+        .await
     }
 
     #[tokio::test]
     #[traced_test]
     async fn test_late_relay_becomes_a_path_after_a_join_with_dead_relays() -> Result<()> {
-        late_address_after_a_join_with_dead_relays(LateAddress::Relay).await
+        late_address_after_a_join_with_dead_relays(
+            LateAddress::Relay,
+            10,
+            Duration::from_secs(10),
+            Duration::from_secs(30),
+        )
+        .await
+    }
+
+    /// A lookup that answers for 1 endpoint with many relays that nothing answers.
+    #[derive(Debug, Clone)]
+    struct DeadRelayLookup {
+        id: EndpointId,
+        count: u16,
+    }
+
+    impl AddressLookup for DeadRelayLookup {
+        fn publish(&self, _data: &EndpointData) {}
+
+        fn resolve(
+            &self,
+            endpoint_id: EndpointId,
+        ) -> Option<n0_future::stream::Boxed<Result<Item, crate::address_lookup::Error>>> {
+            (endpoint_id == self.id).then(|| {
+                let data = EndpointData::from_iter((0..self.count).map(|k| {
+                    let url = format!("https://127.0.0.1:{}", 9 + k);
+                    TransportAddr::Relay(url.parse().expect("a relay url"))
+                }));
+                let info = EndpointInfo { endpoint_id, data };
+                Box::pin(n0_future::stream::once(Ok(Item::new(info, "dead", None)))) as _
+            })
+        }
+    }
+
+    /// A lookup that returns 8 relays that nothing answers must leave a path id for an
+    /// address that a dial or the peer names later.
+    #[tokio::test]
+    #[traced_test]
+    async fn test_dead_lookup_relays_leave_a_path_id_for_a_late_address() -> Result<()> {
+        let (relay_map, relay_url, _guard) = run_relay_server().await?;
+        let s2 = SecretKey::generate();
+        let lookup = DeadRelayLookup {
+            id: s2.public(),
+            count: 8,
+        };
+        let bind = |key: SecretKey| {
+            Endpoint::builder(presets::Minimal)
+                .secret_key(key)
+                .relay_mode(RelayMode::Custom(relay_map.clone()))
+                .ca_tls_config(crate::tls::CaTlsConfig::insecure_skip_verify())
+                .address_lookup(lookup.clone())
+                .bind()
+        };
+        let ep1 = bind(SecretKey::generate()).await?;
+        let ep2 = bind(s2.clone()).await?;
+        ep1.online().await;
+        ep2.online().await;
+        let router = Router::builder(ep2.clone()).accept(ECHO_ALPN, Echo).spawn();
+
+        let relay_only = EndpointAddr::new(s2.public()).with_relay_url(relay_url);
+        let conn = ep1.connect(relay_only, ECHO_ALPN).await?;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let port = ep2
+            .bound_sockets()
+            .into_iter()
+            .find(|addr| addr.is_ipv4())
+            .expect("an IPv4 socket")
+            .port();
+        let late = udp_forwarder(std::net::SocketAddr::from(([127, 0, 0, 1], port))).await?;
+        let events = conn.path_events();
+        ep2.add_external_addr(late).await;
+        assert!(
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                opens_as_a_path(events, &TransportAddr::Ip(late))
+            )
+            .await
+            .unwrap_or(false),
+            "paths: {:?}",
+            conn.paths()
+        );
+        conn.close(0u32.into(), b"done");
+        router.shutdown().await.anyerr()?;
+        Ok(())
     }
 
     fn custom_only(id: EndpointId) -> EndpointAddr {
