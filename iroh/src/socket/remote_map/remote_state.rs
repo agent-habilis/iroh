@@ -1330,19 +1330,23 @@ impl State {
         if targets.is_empty() {
             return;
         }
-        if !copies.is_empty()
-            && send_tasks
-                .try_push(send_task(sender.clone(), transmit.clone(), copies))
-                .is_err()
-        {
-            debug!("dropping the copy of an Initial: send task limit reached");
-        }
+        // The datagram goes first: a copy that takes the last slot must not drop the datagram.
+        // The copies use the reserve.
+        let copy_transmit = (!copies.is_empty()).then(|| transmit.clone());
+        let copy_sender = (!copies.is_empty()).then(|| sender.clone());
         if send_tasks.len() >= MAX_DATAGRAM_SEND_TASKS
             || send_tasks
                 .try_push(send_task(sender, transmit, targets))
                 .is_err()
         {
             debug!("dropping datagram: send task limit reached");
+        }
+        if let (Some(sender), Some(transmit)) = (copy_sender, copy_transmit)
+            && send_tasks
+                .try_push(send_task(sender, transmit, copies))
+                .is_err()
+        {
+            debug!("dropping the copy of an Initial: send task limit reached");
         }
     }
 
@@ -2482,6 +2486,68 @@ mod tests {
         })
         .await;
         assert_eq!(*recording.0.lock().unwrap(), vec![b"\xc0initial".to_vec()]);
+    }
+
+    /// The copy of an Initial must not take the send slot of the Initial itself: with 1 slot
+    /// left, the datagram to the selected path leaves, and the copy uses the reserve.
+    #[cfg(not(wasm_browser))]
+    #[tokio::test]
+    async fn the_copy_of_an_initial_does_not_take_the_slot_of_the_initial() {
+        let endpoint_id = iroh_base::SecretKey::from_bytes(&[1; 32]).public();
+        let relay = transports::FourTuple::Relay {
+            url: "https://relay.example.invalid".parse().unwrap(),
+            endpoint_id,
+        };
+        let recording = Recording::default();
+        let (sender, _relay_queue) = TransportsSender::with_bounded_relay(1, std::iter::empty());
+        let mut sender = sender.with_custom(Arc::new(recording.clone()));
+        let datagram = |contents: &'static [u8]| OwnedTransmit {
+            ecn: None,
+            contents: bytes::Bytes::from_static(contents),
+            segment_size: None,
+        };
+        // fills the queue
+        send_datagram(&mut sender, relay.clone(), datagram(b"queued"))
+            .await
+            .unwrap();
+
+        let mut actor = RemoteStateActor::new(
+            endpoint_id,
+            n0_watcher::Watchable::new(BTreeSet::new()).watch(),
+            MappedAddrs::default(),
+            Arc::new(SocketMetrics::default()),
+            AddressLookupServices::default(),
+            Arc::new(crate::socket::biased_rtt_path_selector::BiasedRttPathSelector::default()),
+        );
+        let custom = transports::Addr::Custom(iroh_base::CustomAddr::from_parts(1, &[1]));
+        actor
+            .state
+            .paths
+            .insert_multiple([custom].into_iter(), Source::App);
+        actor.state.selected_path = Some(relay);
+
+        let mut send_tasks = new_send_tasks();
+        for _ in 0..MAX_DATAGRAM_SEND_TASKS - 1 {
+            actor.state.handle_msg_send_datagram(
+                Box::new(sender.clone()),
+                datagram(b"\x40data"),
+                &mut send_tasks,
+            );
+        }
+        assert_eq!(send_tasks.len(), MAX_DATAGRAM_SEND_TASKS - 1);
+
+        actor.state.handle_msg_send_datagram(
+            Box::new(sender),
+            datagram(b"\xc0initial"),
+            &mut send_tasks,
+        );
+
+        // The Initial to the selected path and its copy each have a task.
+        assert_eq!(
+            send_tasks.len(),
+            MAX_DATAGRAM_SEND_TASKS + 1,
+            "the copy took the slot of the Initial"
+        );
     }
 
     #[derive(Debug, Default, Clone)]
