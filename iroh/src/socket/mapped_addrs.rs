@@ -5,14 +5,17 @@
 //! Address ranges we use to keep track of the various "fake" address types we use.
 
 use std::{
+    collections::HashMap,
     fmt,
     hash::Hash,
     net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV6},
     sync::Arc,
+    time::Duration,
 };
 
 use n0_error::{e, stack_error};
-use portable_atomic::{AtomicU64, Ordering};
+use n0_future::time::Instant;
+use rand::Rng;
 use rustc_hash::FxHashMap;
 use tracing::trace;
 
@@ -54,20 +57,14 @@ pub(crate) const DEFAULT_FAKE_ADDR: SocketAddrV6 = SocketAddrV6::new(
 /// involve ports, so we use a dummy fixed port when creating socket addresses.
 const MAPPED_PORT: u16 = 12345;
 
-/// Counter to always generate unique addresses for [`RelayMappedAddr`].
-static RELAY_ADDR_COUNTER: AtomicU64 = AtomicU64::new(1);
-
-/// Counter to always generate unique addresses for [`EndpointIdMappedAddr`].
-static ENDPOINT_ID_ADDR_COUNTER: AtomicU64 = AtomicU64::new(1);
-
-/// Counter to always generate unique addresses for [`CustomMappedAddr`].
-static CUSTOM_ADDR_COUNTER: AtomicU64 = AtomicU64::new(1);
-
 /// Generic mapped address.
 ///
 /// Allows implementing [`AddrMap`].
 pub(crate) trait MappedAddr {
     /// Generates a new mapped address in the IPv6 Unique Local Address space.
+    ///
+    /// The host bits are random so a remote peer cannot guess one of our live mapped
+    /// addresses (uniqueness is ensured by [`AddrMap::get`]).
     fn generate() -> Self;
 
     /// Returns a consistent [`SocketAddr`] for the mapped addr.
@@ -144,9 +141,7 @@ impl MappedAddr for EndpointIdMappedAddr {
         addr[0] = ADDR_PREFIXL;
         addr[1..6].copy_from_slice(&ADDR_GLOBAL_ID);
         addr[6..8].copy_from_slice(&ENDPOINT_ID_SUBNET);
-
-        let counter = ENDPOINT_ID_ADDR_COUNTER.fetch_add(1, Ordering::Relaxed);
-        addr[8..16].copy_from_slice(&counter.to_be_bytes());
+        rand::rng().fill_bytes(&mut addr[8..16]);
 
         Self(Ipv6Addr::from(addr))
     }
@@ -207,9 +202,7 @@ impl MappedAddr for RelayMappedAddr {
         addr[0] = ADDR_PREFIXL;
         addr[1..6].copy_from_slice(&ADDR_GLOBAL_ID);
         addr[6..8].copy_from_slice(&RELAY_MAPPED_SUBNET);
-
-        let counter = RELAY_ADDR_COUNTER.fetch_add(1, Ordering::Relaxed);
-        addr[8..16].copy_from_slice(&counter.to_be_bytes());
+        rand::rng().fill_bytes(&mut addr[8..16]);
 
         Self(Ipv6Addr::from(addr))
     }
@@ -269,9 +262,7 @@ impl MappedAddr for CustomMappedAddr {
         addr[0] = ADDR_PREFIXL;
         addr[1..6].copy_from_slice(&ADDR_GLOBAL_ID);
         addr[6..8].copy_from_slice(&CUSTOM_MAPPED_SUBNET);
-
-        let counter = CUSTOM_ADDR_COUNTER.fetch_add(1, Ordering::Relaxed);
-        addr[8..16].copy_from_slice(&counter.to_be_bytes());
+        rand::rng().fill_bytes(&mut addr[8..16]);
 
         Self(Ipv6Addr::from(addr))
     }
@@ -325,6 +316,10 @@ impl std::fmt::Display for CustomMappedAddr {
 }
 
 /// A bi-directional map between a key and a [`MappedAddr`].
+///
+/// The forward map uses the standard library's randomly seeded hasher because keys may be
+/// chosen by remotes whereas the reverse map uses `FxHashMap` because mapped addresses are
+/// generated locally at random.
 #[derive(Debug, Clone)]
 pub(super) struct AddrMap<K, V> {
     inner: Arc<std::sync::Mutex<AddrMapInner<K, V>>>,
@@ -347,10 +342,16 @@ where
     /// Returns the [`MappedAddr`], generating one if needed.
     pub(super) fn get(&self, key: &K) -> V {
         let mut inner = self.inner.lock().expect("poisoned");
+        inner.touch(key);
         match inner.addrs.get(key) {
             Some(addr) => *addr,
             None => {
-                let addr = V::generate();
+                let addr = loop {
+                    let candidate = V::generate();
+                    if !inner.lookup.contains_key(&candidate) {
+                        break candidate;
+                    }
+                };
                 inner.addrs.insert(key.clone(), addr);
                 inner.lookup.insert(addr, key.clone());
                 trace!(?addr, ?key, "generated new addr");
@@ -361,40 +362,68 @@ where
 
     /// Performs the reverse lookup.
     pub(super) fn lookup(&self, addr: &V) -> Option<K> {
-        let inner = self.inner.lock().expect("poisoned");
-        inner.lookup.get(addr).cloned()
+        let mut inner = self.inner.lock().expect("poisoned");
+        let key = inner.lookup.get(addr).cloned()?;
+        inner.touch(&key);
+        Some(key)
     }
 
     pub(super) fn remove(&self, key: &K) -> Option<V> {
         let mut inner = self.inner.lock().expect("poisoned");
         if let Some(v) = inner.addrs.remove(key) {
             inner.lookup.remove(&v);
+            inner.retired.remove(key);
             Some(v)
         } else {
             None
         }
     }
 
-    pub(super) fn retain(&self, mut f: impl FnMut(&K, &V) -> bool) {
+    /// Marks the matched entries as no longer owned, and drops the entries that have been
+    /// marked and unused for `grace`.
+    ///
+    /// An entry stays usable for `grace` after its last use, because a handshake can hold its
+    /// mapped address while no owner of the key exists.
+    pub(super) fn retire(&self, matches: impl Fn(&K) -> bool, grace: Duration) {
         let mut inner = self.inner.lock().expect("poisoned");
-        // Disjoint borrows: `addrs.retain` holds `addrs` mutably while the
-        // closure also needs `lookup` — destructure so they aren't both
-        // routed through `inner` (avoids E0499).
-        let AddrMapInner { addrs, lookup } = &mut *inner;
-        addrs.retain(|key, addr| {
-            let keep = f(key, addr);
-            if !keep {
-                lookup.remove(addr);
+        let now = Instant::now();
+        let AddrMapInner {
+            addrs,
+            lookup,
+            retired,
+        } = &mut *inner;
+        retired.retain(|key, last_use| {
+            let keep = now.duration_since(*last_use) < grace;
+            if !keep && let Some(addr) = addrs.remove(key) {
+                lookup.remove(&addr);
             }
             keep
         });
+        for key in addrs.keys().filter(|key| matches(key)) {
+            retired.entry(key.clone()).or_insert(now);
+        }
+    }
+
+    /// Takes the matched entries back from [`Self::retire`]: they have an owner again.
+    pub(super) fn revive(&self, matches: impl Fn(&K) -> bool) {
+        let mut inner = self.inner.lock().expect("poisoned");
+        inner.retired.retain(|key, _| !matches(key));
+    }
+}
+
+impl<K: Eq + Hash, V> AddrMapInner<K, V> {
+    fn touch(&mut self, key: &K) {
+        if let Some(last_use) = self.retired.get_mut(key) {
+            *last_use = Instant::now();
+        }
     }
 }
 
 #[derive(Debug)]
 struct AddrMapInner<K, V> {
-    addrs: FxHashMap<K, V>,
+    addrs: HashMap<K, V>,
     lookup: FxHashMap<V, K>,
+    retired: FxHashMap<K, Instant>,
 }
 
 // Manual impl because derive ends up requiring T: Default.
@@ -403,6 +432,7 @@ impl<K, V> Default for AddrMapInner<K, V> {
         Self {
             addrs: Default::default(),
             lookup: Default::default(),
+            retired: Default::default(),
         }
     }
 }
@@ -411,9 +441,8 @@ impl<K, V> Default for AddrMapInner<K, V> {
 mod tests {
     use super::*;
 
-    // The map is generic over the key, so a plain `u32` key exercises the
-    // forward/reverse bookkeeping; `EndpointIdMappedAddr::generate()` is a
-    // process-global counter with no other dependencies.
+    // The map is generic over the key, so a plain `u32` key exercises the forward and reverse
+    // bookkeeping.
     #[test]
     fn remove_clears_forward_and_reverse_maps() {
         let map: AddrMap<u32, EndpointIdMappedAddr> = AddrMap::default();
@@ -423,32 +452,44 @@ mod tests {
             Some(1),
             "reverse lookup present after insert"
         );
+        map.retire(|_| true, Duration::from_secs(60));
 
         assert_eq!(map.remove(&1), Some(addr), "remove returns the mapped addr");
         assert_eq!(map.lookup(&addr), None, "reverse lookup cleared on remove");
+        assert!(
+            map.inner.lock().expect("poisoned").retired.is_empty(),
+            "retired entry cleared on remove"
+        );
 
         // Re-inserting generates a fresh addr, proving the old entry was gone.
         let addr2 = map.get(&1);
         assert_ne!(addr, addr2);
     }
 
-    #[test]
-    fn retain_drops_unmatched_entries_and_their_reverse() {
+    #[tokio::test(start_paused = true)]
+    async fn a_retired_entry_stays_until_it_is_unused_for_the_grace() {
+        let grace = Duration::from_secs(60);
         let map: AddrMap<u32, EndpointIdMappedAddr> = AddrMap::default();
         let kept = map.get(&1);
-        let dropped = map.get(&2);
+        let used = map.get(&2);
+        let unused = map.get(&3);
+        let revived = map.get(&4);
+        map.retire(|key| *key != 1, grace);
 
-        map.retain(|key, _| *key == 1);
+        tokio::time::sleep(Duration::from_secs(40)).await;
+        assert_eq!(map.lookup(&used), Some(2));
+        map.revive(|key| *key == 4);
+        tokio::time::sleep(Duration::from_secs(40)).await;
+        map.retire(|_| false, grace);
 
         assert_eq!(
             map.lookup(&kept),
             Some(1),
-            "retained entry keeps its reverse lookup"
+            "an entry that was never retired"
         );
-        assert_eq!(
-            map.lookup(&dropped),
-            None,
-            "dropped entry reverse lookup is cleared"
-        );
+        assert_eq!(map.lookup(&used), Some(2), "used 40 s ago");
+        assert_eq!(map.lookup(&revived), Some(4), "it has an owner again");
+        assert_eq!(map.lookup(&unused), None, "unused for 80 s");
+        assert_ne!(map.get(&3), unused, "the forward map dropped it too");
     }
 }

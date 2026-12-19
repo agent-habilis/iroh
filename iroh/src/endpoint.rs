@@ -23,7 +23,7 @@ use n0_error::{AnyError, e, ensure, stack_error};
 use n0_watcher::Watcher;
 use pin_project::pin_project;
 use tokio_util::sync::WaitForCancellationFutureOwned;
-use tracing::{Instrument, Span, debug, event, info_span, instrument, warn};
+use tracing::{Instrument, Span, debug, event, instrument, warn};
 use url::Url;
 
 #[cfg(feature = "unstable-custom-transports")]
@@ -74,8 +74,10 @@ use crate::{
     metrics::EndpointMetrics,
     socket::{
         self, EndpointInner, RemoteStateActorStoppedError, StaticConfig,
-        biased_rtt_path_selector::BiasedRttPathSelector, mapped_addrs::MappedAddr,
-        remote_map::PathSelector, transports::RelayConnectionState,
+        biased_rtt_path_selector::BiasedRttPathSelector,
+        mapped_addrs::MappedAddr,
+        remote_map::PathSelector,
+        transports::{RelayConnectionFailure, RelayConnectionState},
     },
     tls::{self, DEFAULT_MAX_TLS_TICKETS, misc::RustlsTokenKey},
 };
@@ -107,11 +109,11 @@ pub use self::{
         FrameStats, FrameType, HandshakeTokenKey, HeaderKey, IdleTimeout, IncomingAlpns, Keys,
         MtuDiscoveryConfig, OpenBi, OpenUni, PacketKey, PathId, PathStats, QuicConnectError,
         QuicTransportConfig, QuicTransportConfigBuilder, ReadDatagram, ReadError, ReadExactError,
-        ReadToEndError, RecvStream, ResetError, RttEstimator, SendDatagram, SendDatagramError,
-        SendStream, ServerConfig, ServerConfigBuilder, Side, StoppedError, StreamId, TimeSource,
-        TokenLog, TokenReuseError, TransportError, TransportErrorCode, TransportParameters,
-        UdpStats, UnorderedRecvStream, UnsupportedVersion, ValidationTokenConfig, VarInt,
-        VarIntBoundsExceeded, WriteError,
+        ReadManyDatagrams, ReadToEndError, RecvStream, ResetError, RttEstimator, SendDatagram,
+        SendDatagramError, SendStream, ServerConfig, ServerConfigBuilder, Side, StoppedError,
+        StreamId, TimeSource, TokenLog, TokenReuseError, TransportError, TransportErrorCode,
+        TransportParameters, UdpStats, UnorderedRecvStream, UnsupportedVersion,
+        ValidationTokenConfig, VarInt, VarIntBoundsExceeded, WriteError,
     },
 };
 #[cfg(not(wasm_browser))]
@@ -138,6 +140,7 @@ pub struct Builder {
     addr_filter: Option<AddrFilter>,
     proxy_url: Option<Url>,
     ca_tls_config: Option<CaTlsConfig>,
+    min_relay_protocol_version: crate::RelayProtocolVersion,
     #[cfg(not(wasm_browser))]
     dns_resolver: Option<DnsResolver>,
     transports: Vec<TransportConfig>,
@@ -206,6 +209,7 @@ impl Builder {
             addr_filter: None,
             proxy_url: None,
             ca_tls_config: None,
+            min_relay_protocol_version: crate::RelayProtocolVersion::OLDEST,
             #[cfg(not(wasm_browser))]
             dns_resolver: None,
             max_tls_tickets: DEFAULT_MAX_TLS_TICKETS,
@@ -222,21 +226,21 @@ impl Builder {
     // # The final constructor that everyone needs.
 
     /// Binds the endpoint.
+    #[instrument(name = "endpoint", skip_all, fields(id))]
     pub async fn bind(self) -> Result<Endpoint, BindError> {
         let secret_key = self.secret_key.unwrap_or_else(SecretKey::generate);
+        tracing::Span::current().record(
+            "id",
+            tracing::field::display(secret_key.public().fmt_short()),
+        );
 
         let crypto_provider = self
             .crypto_provider
             .ok_or_else(|| e!(BindError::InvalidCryptoProvider))?;
-
         let token_key = Arc::new(
             RustlsTokenKey::new(&mut rand::rng(), &crypto_provider)
                 .ok_or_else(|| e!(BindError::InvalidCryptoProvider))?,
         );
-
-        let span = info_span!("endpoint", id = %secret_key.public().fmt_short());
-        let _guard = span.enter();
-
         let tls_config = tls::TlsConfig::new(
             secret_key.clone(),
             self.max_tls_tickets,
@@ -251,23 +255,27 @@ impl Builder {
             token_store: Arc::new(noq::TokenMemoryCache::default()),
         };
         let server_config = static_config.create_server_config(self.alpn_protocols);
-
-        #[cfg(not(wasm_browser))]
-        let dns_resolver = self.dns_resolver.unwrap_or_default();
-
         let metrics = EndpointMetrics::default();
-
         let tls_config = self
             .ca_tls_config
             .unwrap_or_default()
             .client_config(crypto_provider)
             .map_err(|err| e!(BindError::InvalidCaRootConfig, err))?;
 
+        #[cfg(not(wasm_browser))]
+        let dns_resolver = self.dns_resolver.unwrap_or_else(|| {
+            DnsResolver::builder()
+                .with_system_defaults()
+                .tls_client_config(tls_config.clone())
+                .build()
+        });
+
         let sock_opts = socket::Options {
             transports: self.transports,
             secret_key,
             address_lookup_user_data: self.address_lookup_user_data,
             proxy_url: self.proxy_url,
+            min_relay_protocol_version: self.min_relay_protocol_version,
             #[cfg(not(wasm_browser))]
             dns_resolver,
             server_config,
@@ -531,6 +539,10 @@ impl Builder {
     /// Not setting this will still allow creating connections, but to accept incoming
     /// connections at least one [ALPN] must be set.
     ///
+    /// Ordering matters for protocol negotiation. When an incoming connection offers multiple ALPNs,
+    /// the first matching ALPN will be chosen. This means that `alpns` should be ordered such
+    /// that the preferred protocols come first.
+    ///
     /// [ALPN]: https://en.wikipedia.org/wiki/Application-Layer_Protocol_Negotiation
     pub fn alpns(mut self, alpn_protocols: Vec<Vec<u8>>) -> Self {
         self.alpn_protocols = alpn_protocols;
@@ -573,6 +585,33 @@ impl Builder {
                     .retain(|t| !matches!(t, TransportConfig::Relay { .. }));
             }
         }
+        self
+    }
+
+    /// Sets the minimum relay protocol version allowed during negotiation.
+    ///
+    /// Defaults to [`RelayProtocolVersion::OLDEST`](crate::RelayProtocolVersion::OLDEST).
+    /// Older protocol versions may have weaker security or fewer features: before
+    /// [`RelayProtocolVersion::V3`](crate::RelayProtocolVersion::V3), for example, a
+    /// malicious relay this endpoint connects to can replay its handshake signature to
+    /// another relay and disconnect it there.
+    ///
+    /// Raising the minimum prevents connecting to relays that do not support it (v3 requires
+    /// iroh-relay 1.6.0 or later with relay URLs configured), including the home relays of
+    /// remote endpoints this endpoint dials. [`RelayStatus::is_protocol_incompatible`]
+    /// reports home relays that support none of the versions this endpoint offers.
+    ///
+    /// ```no_run
+    /// # #[cfg(with_crypto_provider)]
+    /// # {
+    /// use iroh::{Endpoint, RelayProtocolVersion, endpoint::presets};
+    ///
+    /// let builder =
+    ///     Endpoint::builder(presets::N0).min_relay_protocol_version(RelayProtocolVersion::V3);
+    /// # }
+    /// ```
+    pub fn min_relay_protocol_version(mut self, version: crate::RelayProtocolVersion) -> Self {
+        self.min_relay_protocol_version = version;
         self
     }
 
@@ -758,6 +797,37 @@ impl Builder {
     /// need to be called.
     ///
     /// If none of these features are set, then calling this function in the builder is mandatory.
+    ///
+    /// # Example
+    ///
+    /// Restrict the TLS key exchange to only the post-quantum hybrid group X25519MLKEM768,
+    /// using `aws-lc-rs`:
+    ///
+    /// ```no_run
+    /// # #[cfg(feature = "tls-aws-lc-rs")]
+    /// # {
+    /// # #[tokio::main]
+    /// # async fn main() -> n0_error::Result<()> {
+    /// use std::sync::Arc;
+    ///
+    /// use iroh::{Endpoint, endpoint::presets};
+    /// use rustls::crypto::{CryptoProvider, aws_lc_rs};
+    ///
+    /// let provider = CryptoProvider {
+    ///     kx_groups: vec![aws_lc_rs::kx_group::X25519MLKEM768],
+    ///     ..aws_lc_rs::default_provider()
+    /// };
+    /// let endpoint = Endpoint::builder(presets::N0)
+    ///     .crypto_provider(Arc::new(provider))
+    ///     .bind()
+    ///     .await?;
+    /// # Ok(()) }
+    /// # }
+    /// ```
+    ///
+    /// Every TLS connection of this endpoint then requires X25519MLKEM768: connections to
+    /// other endpoints, but also to relays and other HTTPS services. A handshake with a peer
+    /// that does not support the group fails.
     pub fn crypto_provider(mut self, crypto_provider: Arc<rustls::crypto::CryptoProvider>) -> Self {
         self.crypto_provider = Some(crypto_provider);
         self
@@ -884,19 +954,39 @@ pub enum EndpointError {
 /// exported as `iroh::dns::install_android_jni_context`).
 ///
 /// If no JNI context is installed, iroh relies on panic unwinding to detect
-/// the error, and will then use Google's fallback DNS servers. Note that if
-/// your compilation profile sets `panic = "abort"`, this can't work, and thus
-/// your app will panic if using a default `DnsResolver` without first initializing
-/// the JNI context.
+/// the error, and will then use the fallback nameservers instead, subject to the
+/// resolver's [`FallbackMode`]. Note that if your compilation profile sets
+/// `panic = "abort"`, this can't work, and thus your app will panic if using a
+/// default `DnsResolver` without first initializing the JNI context.
 ///
 /// [QUIC]: https://quicwg.org
 /// [`DnsResolver`]: crate::dns::DnsResolver
+/// [`FallbackMode`]: crate::dns::FallbackMode
 /// [`ndk_context`]: https://docs.rs/ndk-context
 /// [`iroh_dns::install_android_jni_context`]: https://docs.rs/iroh-dns/latest/iroh_dns/fn.install_android_jni_context.html
 // The last link can't be a normal doclink, because #[cfg(doc)] can't cross crate boundaries unfortunately.
 #[derive(Clone, Debug)]
 pub struct Endpoint {
     inner: Arc<EndpointInner>,
+}
+
+/// Why [`Endpoint::add_endpoint_addr`] did not take an address.
+#[allow(missing_docs)]
+#[stack_error(derive, add_meta, from_sources)]
+#[non_exhaustive]
+#[allow(private_interfaces)]
+pub enum AddEndpointAddrError {
+    #[error("An address of ourself is not useful")]
+    SelfAddress,
+    #[error("No addressing information available")]
+    NoAddress { source: AddressLookupFailed },
+    #[error("Internal consistency error")]
+    InternalConsistencyError {
+        /// Private source type, cannot be created publicly.
+        source: RemoteStateActorStoppedError,
+    },
+    #[error("Endpoint is closed")]
+    EndpointClosed,
 }
 
 #[allow(missing_docs)]
@@ -924,24 +1014,6 @@ pub enum ConnectWithOptsError {
     EndpointClosed,
     #[error("Invalid ALPN")]
     InvalidAlpn,
-}
-
-#[allow(missing_docs)]
-#[stack_error(derive, add_meta, from_sources)]
-#[non_exhaustive]
-#[allow(private_interfaces)]
-pub enum AddEndpointAddrError {
-    #[error("An address of ourself is not useful")]
-    SelfAddress,
-    #[error("No addressing information available")]
-    NoAddress { source: AddressLookupFailed },
-    #[error("Internal consistency error")]
-    InternalConsistencyError {
-        /// Private source type, cannot be created publicly.
-        source: RemoteStateActorStoppedError,
-    },
-    #[error("Endpoint is closed")]
-    EndpointClosed,
 }
 
 #[allow(missing_docs)]
@@ -977,6 +1049,10 @@ impl Endpoint {
     }
 
     /// Sets the list of accepted ALPN protocols.
+    ///
+    /// Ordering matters for protocol negotiation. When an incoming connection offers multiple ALPNs,
+    /// the first matching ALPN will be chosen. This means that `alpns` should be ordered such
+    /// that the preferred protocols come first.
     ///
     /// This will only affect new incoming connections.
     /// Note that this *overrides* the current list of ALPNs.
@@ -1151,9 +1227,8 @@ impl Endpoint {
 
         let transport_config = options
             .transport_config
-            .unwrap_or_else(|| self.inner.static_config.transport_config.clone());
-        let path_idle_timeout = transport_config.path_idle_timeout();
-        let transport_config = transport_config.to_inner_arc();
+            .map(|cfg| cfg.to_inner_arc())
+            .unwrap_or(self.inner.static_config.transport_config.to_inner_arc());
 
         // Start connecting via noq. This will time out after 10 seconds if no reachable
         // address is available.
@@ -1172,53 +1247,7 @@ impl Endpoint {
                 .noq_endpoint()
                 .connect_with(client_config, dest_addr, server_name)?;
 
-        Ok(Connecting::new(
-            connect,
-            self.clone(),
-            endpoint_id,
-            path_idle_timeout,
-        ))
-    }
-
-    /// Gives this endpoint an address of a remote, without dialing it.
-    ///
-    /// The address is handled as the address of a dial is: it is added to what the endpoint
-    /// knows of the remote, and every connection to the remote can use it. A relay url or a
-    /// custom address that is added while a connection to the remote is live becomes a
-    /// path of that connection. Call this when you learn that the address of a remote
-    /// changed.
-    ///
-    /// If `addr` carries no address and the endpoint knows none, the call starts Address
-    /// Lookup, waits for it, and fails with [`AddEndpointAddrError::NoAddress`] if it
-    /// finds none.
-    pub async fn add_endpoint_addr(
-        &self,
-        addr: impl Into<EndpointAddr>,
-    ) -> Result<(), AddEndpointAddrError> {
-        if self.is_closed() {
-            return Err(e!(AddEndpointAddrError::EndpointClosed));
-        }
-        let addr: EndpointAddr = addr.into();
-        ensure!(addr.id != self.id(), AddEndpointAddrError::SelfAddress);
-        self.inner.resolve_remote(addr).await??;
-        Ok(())
-    }
-
-    /// Takes the transport addresses of `addr` out of what the endpoint knows about the remote
-    /// `addr.id`.
-    ///
-    /// The addresses are the counterpart of [`add_endpoint_addr`](Self::add_endpoint_addr), and of
-    /// the addresses that Address Lookup found. A dial that follows does not try them, and the open
-    /// paths of the live connections to them are closed, unless one is the last path of its
-    /// connection. Nothing keeps an address from coming back: Address Lookup or a caller that adds
-    /// it again makes it known again. An address that is not known, and a remote that the endpoint
-    /// knows nothing about, are not an error.
-    pub async fn remove_endpoint_addr(&self, addr: impl Into<EndpointAddr>) {
-        if self.is_closed() {
-            return;
-        }
-        let addr: EndpointAddr = addr.into();
-        self.inner.remove_remote_addrs(addr).await;
+        Ok(Connecting::new(connect, self.clone(), endpoint_id))
     }
 
     /// Accepts an incoming connection on the endpoint.
@@ -1447,6 +1476,13 @@ impl Endpoint {
     /// The watcher updates whenever any home relay's connection status changes.
     /// See [`RelayStatus`] for the information available on each entry.
     ///
+    /// This may be used to observe connection failures to the home relay:
+    /// [`RelayStatus::last_error`] reports the most recent error, while
+    /// [`RelayStatus::auth_denied_reason`] and
+    /// [`RelayStatus::is_protocol_incompatible`] single out the relay server
+    /// denying the endpoint's authentication and the relay supporting none of
+    /// the relay protocol versions the endpoint offers.
+    ///
     /// The returned watcher only becomes disconnected once the last clone of
     /// the [`Endpoint`] is dropped. Closing the endpoint does not disconnect
     /// the watcher. To stop a task once the endpoint stops, combine with
@@ -1548,6 +1584,14 @@ impl Endpoint {
     /// The config is based on the trust anchors set via [`Builder::ca_tls_config`].
     pub fn tls_config(&self) -> &rustls::ClientConfig {
         &self.inner.tls_config
+    }
+
+    /// Returns the proxy that HTTP(S) traffic is sent through, if any.
+    ///
+    /// The pkarr publisher and resolver send their HTTP requests through it.
+    #[cfg(not(wasm_browser))]
+    pub(crate) fn proxy_url(&self) -> Option<&Url> {
+        self.inner.proxy_url.as_ref()
     }
 
     /// Returns the Address Lookup service, if configured.
@@ -1694,6 +1738,46 @@ impl Endpoint {
         self.inner.remote_info(endpoint_id).await
     }
 
+    /// Gives this endpoint an address of a remote, without a dial.
+    ///
+    /// The address is handled as the address of a dial is: it is added to what the endpoint
+    /// knows of the remote. A relay url or a custom address also becomes a path of the live
+    /// connections to the remote.
+    ///
+    /// If `addr` carries no address and the endpoint knows none, the call waits for Address
+    /// Lookup, and fails with [`AddEndpointAddrError::NoAddress`] if it finds none.
+    pub async fn add_endpoint_addr(
+        &self,
+        addr: impl Into<EndpointAddr>,
+    ) -> Result<(), AddEndpointAddrError> {
+        if self.is_closed() {
+            return Err(e!(AddEndpointAddrError::EndpointClosed));
+        }
+        let addr: EndpointAddr = addr.into();
+        ensure!(addr.id != self.id(), AddEndpointAddrError::SelfAddress);
+        self.inner.resolve_remote(addr).await??;
+        Ok(())
+    }
+
+    /// Takes the transport addresses of `addr` out of what the endpoint knows about the remote
+    /// `addr.id`.
+    ///
+    /// A dial that follows does not try them, and the paths of the live connections to them are
+    /// closed. A connection keeps the path to such an address only while it has no other
+    /// established path.
+    ///
+    /// Nothing keeps an address from coming back: a later Address Lookup, a later dial that names
+    /// it, a path that the remote opens from it, or a hole punch to an address that the remote
+    /// advertises makes it known again. So change the source of the address before this call. An
+    /// Address Lookup that runs during this call does not bring the address back. An address
+    /// that is not known, and a remote that the endpoint knows nothing about, are not an error.
+    pub async fn remove_endpoint_addr(&self, addr: impl Into<EndpointAddr>) {
+        if self.is_closed() {
+            return;
+        }
+        self.inner.remove_remote_addrs(addr.into()).await;
+    }
+
     // # Methods for less common state updates.
 
     /// Notifies the system of potential network changes.
@@ -1816,18 +1900,17 @@ impl Endpoint {
 
     // # Remaining private methods
 
-    /// The idle timeout of the paths of a connection that has no config of its own.
-    pub(crate) fn path_idle_timeout(&self) -> std::time::Duration {
-        self.inner
-            .static_config
-            .transport_config
-            .path_idle_timeout()
+    /// Translates a possible IP-mapped [`SocketAddr`] into a transport address.
+    pub(crate) fn to_transport_addr(
+        &self,
+        addr: SocketAddr,
+    ) -> Option<crate::socket::transports::Addr> {
+        self.inner.to_transport_addr(addr)
     }
 
-    /// Translates a raw [`SocketAddr`] (which may be a synthetic mapped address) into
-    /// a transport address.
-    pub(crate) fn to_transport_addr(&self, addr: SocketAddr) -> crate::socket::transports::Addr {
-        self.inner.to_transport_addr(addr)
+    /// The socket counters. They exist also without the `metrics` feature.
+    pub(crate) fn socket_metrics(&self) -> &crate::metrics::SocketMetrics {
+        &self.inner.metrics.socket
     }
 
     #[cfg(all(test, with_crypto_provider))]
@@ -1985,13 +2068,78 @@ impl RelayStatus {
         self.state.is_connected()
     }
 
-    /// Returns the most recent connection error, if the relay is currently
-    /// disconnected.
+    /// Returns the most recent connection error.
     ///
     /// Returns `None` when the relay is connected, or when the endpoint has
     /// not yet observed a failed connection attempt.
+    ///
+    /// The error is meant to be logged or displayed, not matched on: it is an
+    /// [`AnyError`] wrapping a chain of private error types, none of which are
+    /// covered by semver guarantees. Use [`Self::auth_denied_reason`] and
+    /// [`Self::is_protocol_incompatible`] to distinguish the failures that
+    /// usually call for a different reaction than retrying.
     pub fn last_error(&self) -> Option<&AnyError> {
-        self.state.last_error().map(Arc::as_ref)
+        self.state.last_failure().map(RelayConnectionFailure::error)
+    }
+
+    /// Returns the reason if the relay server denied our authentication.
+    ///
+    /// Unlike most connection failures, this one will not usually resolve
+    /// itself. The endpoint keeps retrying with a backoff, but it presents the
+    /// same credentials every time, so unless the relay's access policy
+    /// changes it will keep being denied and [`Endpoint::online`] will never
+    /// resolve. An application that configures a relay auth token should
+    /// surface this to the user rather than wait to come online.
+    ///
+    /// The returned string is the reason reported by the relay server. It is
+    /// meant to be human-readable, don't attempt to match on it.
+    ///
+    /// Returns `None` when the relay is connected, when no connection attempt
+    /// has failed yet, or when the last failure had another cause.
+    ///
+    /// ```no_run
+    /// # async fn wrapper() -> n0_error::Result<()> {
+    /// # #[cfg(with_crypto_provider)]
+    /// # {
+    /// use iroh::{Endpoint, Watcher, endpoint::presets};
+    /// use n0_future::StreamExt;
+    ///
+    /// let endpoint = Endpoint::builder(presets::Minimal).bind().await?;
+    /// let mut status = endpoint.home_relay_status().stream();
+    /// while let Some(relays) = status.next().await {
+    ///     for relay in relays {
+    ///         if let Some(reason) = relay.auth_denied_reason() {
+    ///             println!("{}: authentication denied ({reason})", relay.url());
+    ///         }
+    ///     }
+    /// }
+    /// # }
+    /// # Ok(()) }
+    /// ```
+    pub fn auth_denied_reason(&self) -> Option<&str> {
+        self.state
+            .last_failure()
+            .and_then(RelayConnectionFailure::auth_denied_reason)
+    }
+
+    /// Returns `true` if the relay server supports none of the relay protocol versions this
+    /// endpoint offers.
+    ///
+    /// The endpoint offers the versions at or above [`Builder::min_relay_protocol_version`].
+    /// The relay may not support that minimum yet, or it may no longer accept the versions
+    /// this endpoint supports. Like [`Self::auth_denied_reason`], this will not usually
+    /// resolve itself: the endpoint keeps retrying with a backoff, but only changing the
+    /// relay or this endpoint lets it connect.
+    ///
+    /// Relay servers report this since iroh-relay 1.6.0. Older relays reject such a
+    /// connection with an unspecific error, which only [`Self::last_error`] reports.
+    ///
+    /// `wasm_browser` builds never return `true` because the browser WebSocket API hides
+    /// the HTTP status. The failure surfaces instead as `ConnectError::Websocket`.
+    pub fn is_protocol_incompatible(&self) -> bool {
+        self.state
+            .last_failure()
+            .is_some_and(RelayConnectionFailure::is_protocol_incompatible)
     }
 }
 
@@ -2084,8 +2232,10 @@ mod tests {
     use iroh_base::{EndpointAddr, EndpointId, RelayUrl, SecretKey, TransportAddr};
     use iroh_dns::endpoint_info::UserData;
     use iroh_relay::{RelayConfig, RelayQuicConfig, server::Access, tls::CaTlsConfig};
-    use n0_error::{AnyError as Error, Result, StdResultExt};
-    use n0_future::{BufferedStreamExt, StreamExt, future::now_or_never, stream, time};
+    use n0_error::{AnyError as Error, Result, StackResultExt, StdResultExt};
+    use n0_future::{
+        BufferedStreamExt, StreamExt, future::now_or_never, stream, task::AbortOnDropHandle, time,
+    };
     use n0_tracing_test::traced_test;
     use n0_watcher::Watcher;
     use noq::PathStats;
@@ -2529,12 +2679,10 @@ mod tests {
             send.write_all(b"hello").await.anyerr()?;
             let mut paths = conn.paths_stream();
             info!("Waiting for direct connection");
-            while let Some(infos) = paths.next().await {
-                info!(?infos, "new PathInfos");
-                if infos.iter().any(|info| info.is_ip()) {
-                    break;
-                }
-            }
+            paths
+                .wait_any(|path| path.is_ip())
+                .await
+                .context("path stream ended")?;
             info!("Have direct connection");
             #[cfg(feature = "metrics")]
             {
@@ -2634,17 +2782,13 @@ mod tests {
             send.write_all(b"hello").await.anyerr()?;
             let mut paths = conn.paths_stream();
             info!("Waiting for connection");
-            'outer: while let Some(infos) = paths.next().await {
-                info!(?infos, "new PathInfos");
-                for info in infos.iter() {
-                    if info.is_ip() {
-                        panic!("should not happen: {:?}", info);
-                    }
-                    if info.is_relay() {
-                        break 'outer;
-                    }
-                }
-            }
+            paths
+                .wait_any(|path| {
+                    assert!(!path.is_ip(), "unexpected IP path: {path:?}");
+                    path.is_relay()
+                })
+                .await
+                .context("path stream ended")?;
             info!("Have relay connection");
 
             send.write_all(b"close please").await.anyerr()?;
@@ -2739,17 +2883,14 @@ mod tests {
             assert!(path_info.iter().next().unwrap().is_ip());
 
             let mut paths = conn.paths_stream();
-            time::timeout(Duration::from_secs(5), async move {
-                while let Some(infos) = paths.next().await {
-                    info!(?infos, "new PathInfos");
-                    if infos.iter().any(|info| info.is_relay()) {
-                        info!("client has a relay path");
-                        break;
-                    }
-                }
-            })
+            time::timeout(
+                Duration::from_secs(5),
+                paths.wait_any(|path| path.is_relay()),
+            )
             .await
-            .anyerr()?;
+            .anyerr()?
+            .context("path stream ended")?;
+            info!("client has a relay path");
 
             // wait for the server to signal it has the relay connection
             let mut stream = conn.accept_uni().await.anyerr()?;
@@ -2786,17 +2927,14 @@ mod tests {
             // we just want to wait so we get to see all the mechanics of the connection
             // being added on this side too.
             let mut paths = conn.paths_stream();
-            time::timeout(Duration::from_secs(5), async move {
-                while let Some(infos) = paths.next().await {
-                    info!(?infos, "new PathInfos");
-                    if infos.iter().any(|path| path.is_relay()) {
-                        info!("server has a relay path");
-                        break;
-                    }
-                }
-            })
+            time::timeout(
+                Duration::from_secs(5),
+                paths.wait_any(|path| path.is_relay()),
+            )
             .await
-            .anyerr()?;
+            .anyerr()?
+            .context("path stream ended")?;
+            info!("server has a relay path");
 
             let mut stream = conn.open_uni().await.anyerr()?;
             stream.write_all(b"have relay").await.anyerr()?;
@@ -2823,7 +2961,7 @@ mod tests {
     // url can be told from one that has it.
     #[tokio::test]
     #[traced_test]
-    async fn the_connecting_event_names_the_relay_and_the_addresses_of_the_dialer() -> Result {
+    async fn the_connecting_event_names_the_relay_and_the_addresses_of_the_remote() -> Result {
         let (relay_map, relay_url, _guard) = run_relay_server().await?;
         let server = Endpoint::builder(presets::Minimal)
             .relay_mode(RelayMode::Custom(relay_map.clone()))
@@ -2869,80 +3007,6 @@ mod tests {
                 )),
             }
         });
-        conn.close(0u8.into(), b"");
-        client.close().await;
-        server.close().await;
-        accepting.abort();
-        Ok(())
-    }
-
-    // A pair that was dialed before the dialer knew the relay of the remote has no relay path on
-    // that connection. When the relay is learned later, the live connection must get a relay path
-    // as a fallback, and the IP path must stay the selected one.
-    #[tokio::test]
-    #[traced_test]
-    async fn a_relay_added_after_the_dial_becomes_a_path_of_the_live_connection() -> Result {
-        let (relay_map, _relay_url, _guard) = run_relay_server().await?;
-        let server = Endpoint::builder(presets::Minimal)
-            .relay_mode(RelayMode::Custom(relay_map.clone()))
-            .alpns(vec![TEST_ALPN.to_vec()])
-            .ca_tls_config(CaTlsConfig::insecure_skip_verify())
-            .bind()
-            .await?;
-        server.online().await;
-        let client = Endpoint::builder(presets::Minimal)
-            .relay_mode(RelayMode::Custom(relay_map))
-            .ca_tls_config(CaTlsConfig::insecure_skip_verify())
-            .bind()
-            .await?;
-        let kept = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let accepting = tokio::spawn({
-            let (server, kept) = (server.clone(), kept.clone());
-            async move {
-                while let Some(incoming) = server.accept().await {
-                    if let Ok(conn) = incoming.await {
-                        kept.lock().expect("lock").push(conn);
-                    }
-                }
-            }
-        });
-
-        // The dial carries IP addresses only: no relay url.
-        let full = server.addr();
-        let ip_only = EndpointAddr::new(full.id).with_addrs(
-            full.ip_addrs()
-                .map(|addr| crate::TransportAddr::Ip(*addr))
-                .collect::<Vec<_>>(),
-        );
-        let conn = client.connect(ip_only, TEST_ALPN).await?;
-        assert!(
-            conn.paths().iter().all(|path| !path.is_relay()),
-            "dialed with no relay url, the connection starts on IP only"
-        );
-
-        // The relay url is learned, without a dial.
-        client.add_endpoint_addr(full).await?;
-
-        let mut paths = conn.paths_stream();
-        let relay_is_a_fallback = time::timeout(Duration::from_secs(5), async move {
-            while let Some(infos) = paths.next().await {
-                if infos.iter().any(|info| info.is_relay()) {
-                    let relay_selected = infos
-                        .iter()
-                        .any(|info| info.is_relay() && info.is_selected());
-                    let ip_selected = infos.iter().any(|info| info.is_ip() && info.is_selected());
-                    return ip_selected && !relay_selected;
-                }
-            }
-            false
-        })
-        .await
-        .expect("no relay path opened on the live connection");
-        assert!(
-            relay_is_a_fallback,
-            "the relay path must not be selected while the IP path is"
-        );
-
         conn.close(0u8.into(), b"");
         client.close().await;
         server.close().await;
@@ -3058,6 +3122,52 @@ mod tests {
 
         assert_eq!(&data, b"Hello, world!");
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn removed_relay_stops_being_home_relay() -> Result {
+        let (relay_map, relay_url, _guard) = run_relay_server().await?;
+        let relay_config = relay_map.get(&relay_url).expect("missing relay");
+        let unreachable_url: RelayUrl = "https://127.0.0.1:1".parse()?;
+
+        for replacement in [None, Some(unreachable_url)] {
+            let ep = Endpoint::builder(presets::Minimal)
+                .relay_mode(RelayMode::Custom(RelayMap::from_iter([
+                    relay_config.clone()
+                ])))
+                .ca_tls_config(CaTlsConfig::insecure_skip_verify())
+                .bind()
+                .await?;
+            time::timeout(Duration::from_secs(5), ep.online())
+                .await
+                .std_context("endpoint did not come online")?;
+            assert_eq!(ep.addr().relay_urls().next(), Some(&relay_url));
+
+            if let Some(url) = &replacement {
+                let config = Arc::new(RelayConfig::new(url.clone(), None));
+                assert!(ep.insert_relay(url.clone(), config).await.is_none());
+            }
+            assert!(ep.remove_relay(&relay_url).await.is_some());
+
+            let mut addrs = ep.watch_addr().stream();
+            time::timeout(Duration::from_secs(10), async {
+                while let Some(addr) = addrs.next().await {
+                    if addr.relay_urls().next().is_none() {
+                        break;
+                    }
+                }
+            })
+            .await
+            .ok();
+            let home_relays: Vec<_> = ep.addr().relay_urls().cloned().collect();
+            assert!(
+                home_relays.is_empty(),
+                "home relay is {home_relays:?} after removing {relay_url}, replacement {replacement:?}"
+            );
+            ep.close().await;
+        }
         Ok(())
     }
 
@@ -3948,7 +4058,8 @@ mod tests {
         Ok(())
     }
 
-    /// Tests that correct logs are emitted when connecting two endpoints with same secret keys to a relay.
+    /// Tests that correct logs are emitted when connecting two endpoints with same secret
+    /// keys to a relay.
     #[tokio::test]
     #[traced_test]
     async fn same_endpoint_id_relay() -> Result {
@@ -4014,10 +4125,14 @@ mod tests {
         // will be routed to the new endpoint and not to the old endpoint anymore.
         // We don't expose being connected to the home relay on the endpoint currently,
         // so we resort to log assertions.
+        // If you think this all wasn't sad enough already,
+        // https://github.com/tokio-rs/tracing/issues/1372 means we need to look for the
+        // repeated `id` field.
         // TODO(Frando): Replace once we add a proper API for this.
         let expected_log_line = format!(
-            "ep2:endpoint{{id={}}}:relay-actor:active-relay{{url={relay_url}}}:connected: iroh::_events::relay::connected",
-            ep2.id().fmt_short()
+            "ep2:endpoint{{id={} id={}}}:relay-actor:active-relay{{url={relay_url}}}:connected: iroh::_events::relay::connected",
+            ep2.id().fmt_short(),
+            ep2.id().fmt_short(),
         );
         tokio::time::timeout(Duration::from_secs(5), async {
             while !logs_contain(&expected_log_line) {
@@ -4290,10 +4405,13 @@ mod tests {
     /// Verifies that an endpoint configured with [`RelayConfig::with_auth_token`]
     /// is admitted to a relay whose access control checks the token only when
     /// the token matches.
+    ///
+    /// Also verifies that [`RelayStatus::auth_denied_reason`] works correctly.
     #[tokio::test]
     #[traced_test]
     async fn test_endpoint_relay_auth_token() -> Result {
         const TOKEN: &str = "valid-token";
+        const DENIAL_REASON: &str = "this token is no good";
 
         /// Admits a connection only if it carries the expected auth token.
         #[derive(Debug)]
@@ -4304,7 +4422,9 @@ mod tests {
                 if request.auth_token().as_deref() == Some(self.0) {
                     Access::Allow
                 } else {
-                    Access::Deny { reason: None }
+                    Access::Deny {
+                        reason: Some(DENIAL_REASON.to_string()),
+                    }
                 }
             }
         }
@@ -4312,8 +4432,8 @@ mod tests {
         let access = Arc::new(TokenAccess(TOKEN));
         let (_relay_map, relay_url, _guard) = run_relay_server_with_access(false, access).await?;
 
-        // Wrong token: the connection attempt fails and last_error reports
-        // the relay-side denial.
+        // Wrong token: the connection attempt fails, and the status reports the
+        // relay-side denial both as an error and as an authentication failure.
         let bad_map: RelayMap = RelayConfig::new(relay_url.clone(), None)
             .with_auth_token("wrong-token")
             .into();
@@ -4323,10 +4443,14 @@ mod tests {
             .bind()
             .await?;
         let mut stream = bad_ep.home_relay_status().stream();
-        let auth_err: String = tokio::time::timeout(Duration::from_secs(5), async {
+        let (auth_err, auth_denied_reason) = tokio::time::timeout(Duration::from_secs(5), async {
             while let Some(status) = stream.next().await {
-                if let Some(err) = status.iter().filter_map(|s| s.last_error()).next() {
-                    return format!("{err:#}");
+                if let Some(relay) = status.iter().find(|s| s.last_error().is_some()) {
+                    let err = relay.last_error().expect("checked above");
+                    return (
+                        format!("{err:#}"),
+                        relay.auth_denied_reason().map(ToOwned::to_owned),
+                    );
                 }
             }
             panic!("home relay stream ended");
@@ -4334,8 +4458,13 @@ mod tests {
         .await
         .std_context("waiting for auth error")?;
         assert!(
-            auth_err.contains("not authorized"),
-            "expected 'not authorized' in error, got: {auth_err}"
+            auth_err.contains(DENIAL_REASON),
+            "expected {DENIAL_REASON:?} in error, got: {auth_err}"
+        );
+        assert_eq!(
+            auth_denied_reason.as_deref(),
+            Some(DENIAL_REASON),
+            "auth_denied_reason did not recognise a relay-side denial (error was: {auth_err})"
         );
 
         // Correct token: the endpoint reaches the connected state.
@@ -4354,71 +4483,334 @@ mod tests {
         Ok(())
     }
 
-    /// Moves the selection to another IP path at every call.
-    #[cfg(feature = "unstable-custom-transports")]
-    #[derive(Debug, Default)]
-    struct Flip(std::sync::atomic::AtomicUsize);
+    /// Verifies that [`RelayStatus::is_protocol_incompatible`] reports a home relay that
+    /// does not support the endpoint's minimum relay protocol version.
+    #[tokio::test]
+    #[traced_test]
+    async fn test_endpoint_relay_protocol_incompatible() -> Result {
+        use iroh_relay::server::{RelayConfig as RelayServerConfig, Server, ServerConfig};
 
-    #[cfg(feature = "unstable-custom-transports")]
-    impl crate::endpoint::transports::PathSelector for Flip {
-        fn select(
-            &self,
-            ctx: &crate::endpoint::transports::PathSelectionContext<'_>,
-        ) -> crate::endpoint::transports::PathSelection {
-            let n = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            let mut selection = crate::endpoint::transports::PathSelection::none();
-            let ips: Vec<_> = ctx.paths().filter(|p| p.network_path().is_ip()).collect();
-            if !ips.is_empty() {
-                selection.set(&ips[n % ips.len()]);
+        use crate::RelayProtocolVersion;
+
+        // Without relay URLs, the relay only offers protocol versions before v3.
+        let mut config = ServerConfig::default();
+        config.relay = Some(RelayServerConfig::new((Ipv4Addr::LOCALHOST, 0)));
+        let relay = Server::spawn(config).await?;
+        let relay_url: RelayUrl = format!("http://{}", relay.http_addr().expect("relay"))
+            .parse()
+            .anyerr()?;
+
+        let ep = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Custom(RelayConfig::new(relay_url, None).into()))
+            .min_relay_protocol_version(RelayProtocolVersion::V3)
+            .bind()
+            .await?;
+        let mut stream = ep.home_relay_status().stream();
+        let err = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(status) = stream.next().await {
+                if let Some(relay) = status.iter().find(|s| s.is_protocol_incompatible()) {
+                    return format!("{:#}", relay.last_error().expect("connection failed"));
+                }
             }
-            selection
+            panic!("home relay stream ended");
+        })
+        .await
+        .std_context("waiting for the relay to be reported as incompatible")?;
+        assert!(
+            err.contains("supports none of the offered protocol versions: iroh-relay-v3"),
+            "{err}"
+        );
+
+        Ok(())
+    }
+
+    /// Forwards to `to`, and holds each datagram of the dialer back for 200 ms, so that the other
+    /// address of a dial always answers first.
+    async fn slow_forwarder(to: SocketAddr) -> Result<(SocketAddr, AbortOnDropHandle<()>)> {
+        let socket = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.anyerr()?);
+        let addr = socket.local_addr().anyerr()?;
+        let task = tokio::spawn(async move {
+            let mut buf = vec![0; 65536];
+            let mut dialer = None;
+            while let Ok((len, from)) = socket.recv_from(&mut buf).await {
+                if from == to {
+                    if let Some(dialer) = dialer {
+                        socket.send_to(&buf[..len], dialer).await.ok();
+                    }
+                    continue;
+                }
+                dialer = Some(from);
+                let (socket, datagram) = (socket.clone(), buf[..len].to_vec());
+                tokio::spawn(async move {
+                    time::sleep(Duration::from_millis(200)).await;
+                    socket.send_to(&datagram, to).await.ok();
+                });
+            }
+        });
+        Ok((addr, AbortOnDropHandle::new(task)))
+    }
+
+    /// The remote moved, and another endpoint took its old port.
+    #[tokio::test]
+    #[traced_test]
+    async fn test_a_removed_address_does_not_fail_the_dial_after_a_move() -> Result {
+        let local = |builder: super::Builder| {
+            builder
+                .clear_ip_transports()
+                .bind_addr("127.0.0.1:0")
+                .expect("valid address")
+        };
+        let target = local(Endpoint::builder(presets::Minimal).alpns(vec![TEST_ALPN.to_vec()]))
+            .bind()
+            .await?;
+        let foreign = local(Endpoint::builder(presets::Minimal).alpns(vec![TEST_ALPN.to_vec()]))
+            .bind()
+            .await?;
+        let client = local(Endpoint::builder(presets::Minimal)).bind().await?;
+        let serve = |endpoint: Endpoint| {
+            AbortOnDropHandle::new(tokio::spawn(async move {
+                while let Some(incoming) = endpoint.accept().await {
+                    tokio::spawn(async move {
+                        if let Ok(conn) = incoming.await {
+                            conn.closed().await;
+                        }
+                    });
+                }
+            }))
+        };
+        let _target = serve(target.clone());
+        let _foreign = serve(foreign.clone());
+        let udp_addr = |endpoint: &Endpoint| {
+            endpoint
+                .bound_sockets()
+                .into_iter()
+                .find(|addr| addr.is_ipv4())
+                .expect("an IPv4 socket")
+        };
+        let old = udp_addr(&foreign);
+        let (new, _forwarder) = slow_forwarder(udp_addr(&target)).await?;
+        let dial = |addr: SocketAddr| {
+            let addr = EndpointAddr::new(target.id()).with_ip_addr(addr);
+            time::timeout(Duration::from_secs(5), client.connect(addr, TEST_ALPN))
+        };
+
+        let before = dial(old).await.std_context("the dial timed out")?;
+        assert!(before.is_err(), "the foreign endpoint has another key");
+        client
+            .remove_endpoint_addr(EndpointAddr::new(target.id()).with_ip_addr(old))
+            .await;
+        let conn = dial(new)
+            .await
+            .std_context("the dial timed out")?
+            .std_context("the dial after the move failed")?;
+        conn.close(0u8.into(), b"");
+
+        client.close().await;
+        foreign.close().await;
+        target.close().await;
+        Ok(())
+    }
+
+    /// Counts the warnings of noq-proto. `logs_contain` sees only the lines that carry the span
+    /// of the test, and the timers of noq run outside of it.
+    #[derive(Debug, Clone, Default)]
+    struct NoqWarnings(Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl NoqWarnings {
+        /// Counts the path faults of noq-proto on this thread until the guard is dropped.
+        fn install(&self) -> tracing::subscriber::DefaultGuard {
+            use tracing_subscriber::layer::SubscriberExt;
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(self.clone()))
+        }
+
+        fn count(&self) -> usize {
+            self.0.lock().expect("lock").len()
         }
     }
 
-    // The selected path is one per remote, and the client applies it to every connection of
-    // that remote. A connection that has closed an IP path still counts it until noq reports
-    // it abandoned. When the selector moves to that closing path, the client closes the one
-    // IP path that is still open on the connection, and noq refuses with `LastOpenPath`.
-    //
-    // Needs a host with two or more local IP addresses to open two IP paths per connection.
-    // On a host with one address the test passes without a check.
-    #[cfg(feature = "unstable-custom-transports")]
-    #[tokio::test]
-    #[traced_test]
-    async fn a_moving_selection_does_not_close_the_last_open_ip_path() -> Result {
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for NoqWarnings {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            let meta = event.metadata();
+            if meta.target().starts_with("noq_proto") {
+                let mut text = String::new();
+                event.record(
+                    &mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                        text.push_str(&format!("{}={value:?} ", field.name()));
+                    },
+                );
+                // noq logs an idle timer on the last open path at debug, and it is the fault
+                // that the path idle timeout of iroh must not cause.
+                if *meta.level() == tracing::Level::WARN
+                    || text.contains("idle timer fired on the last open path")
+                {
+                    self.0.lock().expect("lock").push(text);
+                }
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum ShortIdleOn {
+        /// The config of the connection that the client opens.
+        ConnectOptions,
+        /// The config of the connection that the server accepts.
+        AcceptWith,
+    }
+
+    /// Opens a connection over an IP path and a relay path, with a path idle timeout of 15 s on
+    /// the endpoints and a short one on a single side. Returns whether the IP path idled out
+    /// beside the relay path within 8 s.
+    async fn ip_path_idles_out_with_a_short_timeout_on(side: ShortIdleOn) -> Result<bool> {
+        let (relay_map, _relay_url, _relay_guard) = run_relay_server().await?;
+        let short = super::QuicTransportConfig::builder()
+            .default_path_max_idle_timeout(Duration::from_secs(1))
+            .build();
         let server = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Custom(relay_map.clone()))
             .alpns(vec![TEST_ALPN.to_vec()])
+            .ca_tls_config(CaTlsConfig::insecure_skip_verify())
             .bind()
             .await?;
+        server.online().await;
         let client = Endpoint::builder(presets::Minimal)
-            .path_selector(Arc::new(Flip::default()))
+            .relay_mode(RelayMode::Custom(relay_map))
+            .ca_tls_config(CaTlsConfig::insecure_skip_verify())
             .bind()
             .await?;
+        client.online().await;
         let accepting = tokio::spawn({
             let server = server.clone();
+            let short = short.clone();
             async move {
                 let mut kept = Vec::new();
                 while let Some(incoming) = server.accept().await {
-                    if let Ok(conn) = incoming.await {
+                    let accepted = if side == ShortIdleOn::AcceptWith {
+                        let config = server
+                            .create_server_config_builder(vec![TEST_ALPN.to_vec()])
+                            .set_transport_config(short.clone())
+                            .build();
+                        incoming
+                            .accept_with(Arc::new(config))
+                            .expect("accept with a config")
+                            .await
+                    } else {
+                        incoming.await
+                    };
+                    if let Ok(conn) = accepted {
                         kept.push(conn);
                     }
                 }
             }
         });
+        let conn = if side == ShortIdleOn::ConnectOptions {
+            let opts = super::ConnectOptions::new().with_transport_config(short);
+            client
+                .connect_with_opts(server.addr(), TEST_ALPN, opts)
+                .await?
+                .await?
+        } else {
+            client.connect(server.addr(), TEST_ALPN).await?
+        };
 
-        let mut conns = Vec::new();
-        for _ in 0..6 {
-            conns.push(client.connect(server.addr(), TEST_ALPN).await?);
-        }
-        time::sleep(Duration::from_secs(2)).await;
-        for conn in conns {
-            conn.close(0u8.into(), b"");
-        }
-
+        let mut paths = conn.paths_stream();
+        let mut had_two = false;
+        let mut idled_out = false;
+        time::timeout(Duration::from_secs(8), async {
+            while let Some(infos) = paths.next().await {
+                let has_ip = infos.iter().any(|info| info.is_ip());
+                let has_relay = infos.iter().any(|info| info.is_relay());
+                had_two |= has_ip && has_relay;
+                if had_two && !has_ip && has_relay {
+                    idled_out = true;
+                    break;
+                }
+            }
+        })
+        .await
+        .ok();
         assert!(
-            !logs_contain("could not close last open path"),
-            "the client tried to close the last open path"
+            had_two,
+            "the connection never had an IP path and a relay path"
         );
+        conn.close(0u8.into(), b"");
+        accepting.abort();
+        client.close().await;
+        server.close().await;
+        Ok(idled_out)
+    }
+
+    // A pair that was dialed before the dialer knew the relay of the remote has no relay path on
+    // that connection. When the relay is learned later, the live connection must get a relay path
+    // as a fallback, and the IP path must stay the selected one.
+    #[tokio::test]
+    #[traced_test]
+    async fn a_relay_added_after_the_dial_becomes_a_path_of_the_live_connection() -> Result {
+        let (relay_map, _relay_url, _guard) = run_relay_server().await?;
+        let server = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Custom(relay_map.clone()))
+            .alpns(vec![TEST_ALPN.to_vec()])
+            .ca_tls_config(CaTlsConfig::insecure_skip_verify())
+            .bind()
+            .await?;
+        server.online().await;
+        let client = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Custom(relay_map))
+            .ca_tls_config(CaTlsConfig::insecure_skip_verify())
+            .bind()
+            .await?;
+        let kept = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let accepting = tokio::spawn({
+            let (server, kept) = (server.clone(), kept.clone());
+            async move {
+                while let Some(incoming) = server.accept().await {
+                    if let Ok(conn) = incoming.await {
+                        kept.lock().expect("lock").push(conn);
+                    }
+                }
+            }
+        });
+
+        // The dial carries IP addresses only: no relay url.
+        let full = server.addr();
+        let ip_only = EndpointAddr::new(full.id).with_addrs(
+            full.ip_addrs()
+                .map(|addr| crate::TransportAddr::Ip(*addr))
+                .collect::<Vec<_>>(),
+        );
+        let conn = client.connect(ip_only, TEST_ALPN).await?;
+        assert!(
+            conn.paths().iter().all(|path| !path.is_relay()),
+            "dialed with no relay url, the connection starts on IP only"
+        );
+
+        // The relay url is learned, without a dial.
+        client.add_endpoint_addr(full).await?;
+
+        let mut paths = conn.paths_stream();
+        let relay_is_a_fallback = time::timeout(Duration::from_secs(5), async move {
+            while let Some(infos) = paths.next().await {
+                if infos.iter().any(|info| info.is_relay()) {
+                    let relay_selected = infos
+                        .iter()
+                        .any(|info| info.is_relay() && info.is_selected());
+                    let ip_selected = infos.iter().any(|info| info.is_ip() && info.is_selected());
+                    return ip_selected && !relay_selected;
+                }
+            }
+            false
+        })
+        .await
+        .expect("no relay path opened on the live connection");
+        assert!(
+            relay_is_a_fallback,
+            "the relay path must not be selected while the IP path is"
+        );
+
+        conn.close(0u8.into(), b"");
         client.close().await;
         server.close().await;
         accepting.abort();
@@ -4448,54 +4840,10 @@ mod tests {
         Ok(())
     }
 
-    /// Counts the warnings of noq-proto. `logs_contain` sees only the lines that carry the span
-    /// of the test, and the timers of noq run outside of it.
-    #[derive(Debug, Clone, Default)]
-    struct NoqWarnings(Arc<std::sync::Mutex<Vec<String>>>);
-
-    impl NoqWarnings {
-        /// Counts the warnings of noq-proto on this thread until the guard is dropped.
-        fn install(&self) -> tracing::subscriber::DefaultGuard {
-            use tracing_subscriber::layer::SubscriberExt;
-            tracing::subscriber::set_default(tracing_subscriber::registry().with(self.clone()))
-        }
-
-        fn count(&self) -> usize {
-            self.0.lock().expect("lock").len()
-        }
-
-        fn messages(&self) -> Vec<String> {
-            self.0.lock().expect("lock").clone()
-        }
-    }
-
-    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for NoqWarnings {
-        fn on_event(
-            &self,
-            event: &tracing::Event<'_>,
-            _ctx: tracing_subscriber::layer::Context<'_, S>,
-        ) {
-            let meta = event.metadata();
-            if *meta.level() == tracing::Level::WARN && meta.target().starts_with("noq_proto") {
-                let mut text = String::new();
-                event.record(
-                    &mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
-                        text.push_str(&format!("{}={value:?} ", field.name()));
-                    },
-                );
-                self.0.lock().expect("lock").push(text);
-            }
-        }
-    }
-
-    // The per-path idle timeout closes an idle path. A connection with one path cannot close
-    // it: noq refuses with `LastOpenPath` and logs a warning, and the connection idle timeout
-    // ends the connection anyway. The path idle timeout must apply only when the connection has
-    // more than one open path.
+    // The idle timer of a path cannot close the last path of a connection: noq keeps it, and
+    // the connection idle timeout governs the connection.
     #[tokio::test]
-    async fn the_last_path_of_a_connection_gets_no_idle_timeout() -> Result {
-        let warnings = NoqWarnings::default();
-        let _guard = warnings.install();
+    async fn the_last_path_of_a_connection_outlives_its_idle_timeout() -> Result {
         let local = |builder: super::Builder| {
             builder
                 .clear_ip_transports()
@@ -4519,6 +4867,14 @@ mod tests {
                 let mut kept = Vec::new();
                 while let Some(incoming) = server.accept().await {
                     if let Ok(conn) = incoming.await {
+                        let echo = conn.clone();
+                        tokio::spawn(async move {
+                            while let Ok((mut send, mut recv)) = echo.accept_bi().await {
+                                let data = recv.read_to_end(64).await.expect("read");
+                                send.write_all(&data).await.expect("write");
+                                send.finish().expect("finish");
+                            }
+                        });
                         kept.push(conn);
                     }
                 }
@@ -4533,12 +4889,12 @@ mod tests {
 
         time::sleep(Duration::from_secs(4)).await;
 
-        assert_eq!(
-            warnings.count(),
-            0,
-            "noq tried to close the last path of the connection for being idle: {:?}",
-            warnings.messages()
-        );
+        let (mut send, mut recv) = conn.open_bi().await.anyerr()?;
+        send.write_all(b"alive").await.anyerr()?;
+        send.finish().anyerr()?;
+        assert_eq!(recv.read_to_end(64).await.anyerr()?, b"alive");
+        assert!(conn.close_reason().is_none(), "the connection lives");
+        assert_eq!(conn.paths().iter().count(), 1, "the path lives");
         conn.close(0u8.into(), b"");
         accepting.abort();
         client.close().await;
@@ -4696,193 +5052,6 @@ mod tests {
         client.close().await;
         server.close().await;
         Ok(())
-    }
-
-    // A server that has the Initial of a client and never gets the rest of the handshake keeps a
-    // connection in the handshake. noq has no multipath yet for it, and it refuses to close a
-    // path for being idle and logs a warning. The path idle timeout must start after the
-    // handshake.
-    #[tokio::test]
-    async fn a_handshake_that_stalls_gets_no_path_idle_timeout() -> Result {
-        let warnings = NoqWarnings::default();
-        let _guard = warnings.install();
-        let short_idle = super::QuicTransportConfig::builder()
-            .default_path_max_idle_timeout(Duration::from_secs(1))
-            .build();
-        let server = Endpoint::builder(presets::Minimal)
-            .alpns(vec![TEST_ALPN.to_vec()])
-            .transport_config(short_idle.clone())
-            .bind()
-            .await?;
-        let server_port = server
-            .bound_sockets()
-            .into_iter()
-            .find(|addr| addr.is_ipv4())
-            .expect("an IPv4 socket")
-            .port();
-        let server_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, server_port));
-        let accepting = tokio::spawn({
-            let server = server.clone();
-            async move {
-                while let Some(incoming) = server.accept().await {
-                    tokio::spawn(incoming.into_future());
-                }
-            }
-        });
-
-        // A proxy between the client and the server. It passes the first packet of the client,
-        // the Initial, and drops the others. The replies of the server pass.
-        let client_side = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.anyerr()?);
-        let proxy_addr = client_side.local_addr().anyerr()?;
-        let server_side = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.anyerr()?);
-        let client_addr = Arc::new(std::sync::Mutex::new(None));
-        let forward = tokio::spawn({
-            let (client_side, server_side, client_addr) = (
-                client_side.clone(),
-                server_side.clone(),
-                client_addr.clone(),
-            );
-            async move {
-                let mut buf = vec![0u8; 2048];
-                let mut passed = false;
-                while let Ok((len, from)) = client_side.recv_from(&mut buf).await {
-                    *client_addr.lock().expect("lock") = Some(from);
-                    if !passed {
-                        passed = true;
-                        server_side.send_to(&buf[..len], server_addr).await.ok();
-                    }
-                }
-            }
-        });
-        let backward = tokio::spawn({
-            let (client_side, server_side, client_addr) = (
-                client_side.clone(),
-                server_side.clone(),
-                client_addr.clone(),
-            );
-            async move {
-                let mut buf = vec![0u8; 2048];
-                while let Ok((len, _)) = server_side.recv_from(&mut buf).await {
-                    let to = *client_addr.lock().expect("lock");
-                    if let Some(to) = to {
-                        client_side.send_to(&buf[..len], to).await.ok();
-                    }
-                }
-            }
-        });
-
-        let client = Endpoint::builder(presets::Minimal).bind().await?;
-        let to_proxy = EndpointAddr::new(server.id()).with_addrs([TransportAddr::Ip(proxy_addr)]);
-        let dialing = tokio::spawn({
-            let client = client.clone();
-            async move { client.connect(to_proxy, TEST_ALPN).await }
-        });
-
-        time::sleep(Duration::from_secs(4)).await;
-
-        assert_eq!(
-            warnings.count(),
-            0,
-            "noq warned about a path of a connection in the handshake: {:?}",
-            warnings.messages()
-        );
-        dialing.abort();
-        forward.abort();
-        backward.abort();
-        accepting.abort();
-        client.close().await;
-        server.close().await;
-        Ok(())
-    }
-
-    /// Opens a connection over an IP path and a relay path, with a path idle timeout of 15 s on
-    /// the endpoints and a short one on a single side. Returns whether the IP path idled out
-    /// beside the relay path within 8 s.
-    async fn ip_path_idles_out_with_a_short_timeout_on(side: ShortIdleOn) -> Result<bool> {
-        let (relay_map, _relay_url, _relay_guard) = run_relay_server().await?;
-        let short = super::QuicTransportConfig::builder()
-            .default_path_max_idle_timeout(Duration::from_secs(1))
-            .build();
-        let server = Endpoint::builder(presets::Minimal)
-            .relay_mode(RelayMode::Custom(relay_map.clone()))
-            .alpns(vec![TEST_ALPN.to_vec()])
-            .ca_tls_config(CaTlsConfig::insecure_skip_verify())
-            .bind()
-            .await?;
-        server.online().await;
-        let client = Endpoint::builder(presets::Minimal)
-            .relay_mode(RelayMode::Custom(relay_map))
-            .ca_tls_config(CaTlsConfig::insecure_skip_verify())
-            .bind()
-            .await?;
-        client.online().await;
-        let accepting = tokio::spawn({
-            let server = server.clone();
-            let short = short.clone();
-            async move {
-                let mut kept = Vec::new();
-                while let Some(incoming) = server.accept().await {
-                    let accepted = if side == ShortIdleOn::AcceptWith {
-                        let config = server
-                            .create_server_config_builder(vec![TEST_ALPN.to_vec()])
-                            .set_transport_config(short.clone())
-                            .build();
-                        incoming
-                            .accept_with(Arc::new(config))
-                            .expect("accept with a config")
-                            .await
-                    } else {
-                        incoming.await
-                    };
-                    if let Ok(conn) = accepted {
-                        kept.push(conn);
-                    }
-                }
-            }
-        });
-        let conn = if side == ShortIdleOn::ConnectOptions {
-            let opts = super::ConnectOptions::new().with_transport_config(short);
-            client
-                .connect_with_opts(server.addr(), TEST_ALPN, opts)
-                .await?
-                .await?
-        } else {
-            client.connect(server.addr(), TEST_ALPN).await?
-        };
-
-        let mut paths = conn.paths_stream();
-        let mut had_two = false;
-        let mut idled_out = false;
-        time::timeout(Duration::from_secs(8), async {
-            while let Some(infos) = paths.next().await {
-                let has_ip = infos.iter().any(|info| info.is_ip());
-                let has_relay = infos.iter().any(|info| info.is_relay());
-                had_two |= has_ip && has_relay;
-                if had_two && !has_ip && has_relay {
-                    idled_out = true;
-                    break;
-                }
-            }
-        })
-        .await
-        .ok();
-        assert!(
-            had_two,
-            "the connection never had an IP path and a relay path"
-        );
-        conn.close(0u8.into(), b"");
-        accepting.abort();
-        client.close().await;
-        server.close().await;
-        Ok(idled_out)
-    }
-
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    enum ShortIdleOn {
-        /// The config of the connection that the client opens.
-        ConnectOptions,
-        /// The config of the connection that the server accepts.
-        AcceptWith,
     }
 
     // The path idle timeout of the config of one connection counts, and not the one of the

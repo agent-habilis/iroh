@@ -179,6 +179,9 @@ pub(crate) struct Options {
     /// Proxy configuration.
     pub(crate) proxy_url: Option<Url>,
 
+    /// Minimum relay protocol version allowed during negotiation for all relay connections.
+    pub(crate) min_relay_protocol_version: crate::RelayProtocolVersion,
+
     /// TLS configuration for HTTPS and non-iroh-QUIC connections.
     pub(crate) tls_config: rustls::ClientConfig,
 
@@ -320,14 +323,6 @@ impl ShutdownState {
     fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Relaxed)
     }
-
-    /// Whether the endpoint is drained and its actors are stopping.
-    ///
-    /// The actors of the transports stop, and their queues close, before [`Self::is_closed`]
-    /// is set.
-    fn is_drained(&self) -> bool {
-        self.at_endpoint_closed.is_cancelled()
-    }
 }
 
 /// Iroh connectivity layer.
@@ -383,6 +378,8 @@ pub(crate) struct Socket {
     configured_addrs: RwLock<BTreeSet<SocketAddr>>,
 
     pub(crate) tls_config: rustls::ClientConfig,
+    /// The proxy for HTTP(S) traffic, if any.
+    pub(crate) proxy_url: Option<Url>,
 
     /// Metrics
     pub(crate) metrics: EndpointMetrics,
@@ -413,11 +410,6 @@ impl Socket {
     /// Whether [`crate::Endpoint::close`] has been called.
     fn is_closing(&self) -> bool {
         self.shutdown.is_closing()
-    }
-
-    /// Whether the endpoint is drained and its actors are stopping.
-    pub(crate) fn is_drained(&self) -> bool {
-        self.shutdown.is_drained()
     }
 
     /// Returns a future that resolves once endpoint shutdown has started.
@@ -534,24 +526,12 @@ impl Socket {
         &self.dns_resolver
     }
 
-    /// Translates a raw [`SocketAddr`] (which may be a synthetic mapped address) into
-    /// a [`transports::Addr`].
+    /// Translates a possible IP-mapped [`SocketAddr`] into a [`transports::Addr`].
     ///
-    /// For regular IP addresses this returns `Addr::Ip`. For synthetic relay-mapped
-    /// IPv6 addresses this performs a reverse lookup and returns `Addr::Relay`.
-    ///
-    /// This lookup only makes sense for a remote address of the
-    /// underlying QUIC connection.
-    ///
-    /// If you call this with a mapped address for which no mapping exists,
-    /// it will return the address as an `Addr::Ip`.
-    pub(crate) fn to_transport_addr(&self, addr: SocketAddr) -> transports::Addr {
-        remote_map::to_transport_addr(
-            addr,
-            &self.mapped_addrs.relay_addrs,
-            &self.mapped_addrs.custom_addrs,
-        )
-        .unwrap_or(transports::Addr::Ip(addr))
+    /// For regular IP addresses this returns `Addr::Ip`. For mapped addresses this performs
+    /// a reverse lookup.
+    pub(crate) fn to_transport_addr(&self, addr: SocketAddr) -> Option<transports::Addr> {
+        self.mapped_addrs.to_transport_addr(addr)
     }
 
     pub(crate) fn to_local_transport_addr(
@@ -559,7 +539,13 @@ impl Socket {
         local_ip: Option<IpAddr>,
         remote_addr: SocketAddr,
     ) -> LocalTransportAddr {
-        let remote_addr = self.to_transport_addr(remote_addr);
+        let remote_addr = self.to_transport_addr(remote_addr).unwrap_or_else(|| {
+            error!(
+                mapped_addr = ?remote_addr,
+                "Socket::to_local_transport_addr: invalid mapped address",
+            );
+            transports::Addr::Ip(remote_addr)
+        });
         LocalTransportAddr::from_noq_local_ip(
             local_ip,
             &remote_addr,
@@ -897,6 +883,7 @@ impl EndpointInner {
             #[cfg(not(wasm_browser))]
             dns_resolver,
             proxy_url,
+            min_relay_protocol_version,
             server_config,
             tls_config,
             metrics,
@@ -908,7 +895,8 @@ impl EndpointInner {
             configured_addrs,
         } = opts;
 
-        let address_lookup = address_lookup::AddressLookupServices::default();
+        let address_lookup =
+            address_lookup::AddressLookupServices::with_metrics(metrics.address_lookup.clone());
         let port_mapper = portmapper::create_client(&portmapper_config);
 
         let relay_transport_configs: Vec<_> = transport_configs
@@ -941,6 +929,7 @@ impl EndpointInner {
             #[cfg(not(wasm_browser))]
             dns_resolver: dns_resolver.clone(),
             proxy_url: proxy_url.clone(),
+            min_protocol_version: min_relay_protocol_version,
             ipv6_reported: ipv6_reported.clone(),
             tls_config: tls_config.clone(),
             metrics: metrics.socket.clone(),
@@ -1019,6 +1008,7 @@ impl EndpointInner {
             #[cfg(not(wasm_browser))]
             ip_bind_addrs: transports.ip_bind_addrs(),
             tls_config: tls_config.clone(),
+            proxy_url: proxy_url.clone(),
             hooks,
             span: span.clone(),
         });
@@ -1065,6 +1055,7 @@ impl EndpointInner {
             });
             net_report::Options::new(tls_config.clone())
                 .quic_config(qad_config)
+                .proxy_url(proxy_url.clone())
                 .net_report_config(net_report_config)
         };
 
@@ -1186,7 +1177,13 @@ impl EndpointInner {
             // give the tasks a moment to shutdown cleanly
             let shutdown_done = time::timeout(Duration::from_millis(100), async move {
                 if let Err(err) = task.await {
-                    warn!("unexpected error in task shutdown: {:?}", err);
+                    // The runtime cancels the actor when it drops during this close. The actor
+                    // had only to return here, so no work is lost.
+                    if err.is_cancelled() {
+                        debug!("the runtime cancelled the socket actor");
+                    } else {
+                        warn!("unexpected error in task shutdown: {:?}", err);
+                    }
                 }
             })
             .await;
@@ -1307,7 +1304,7 @@ impl EndpointInner {
     }
 
     #[cfg(all(test, with_crypto_provider))]
-    async fn force_network_change(&self, is_major: bool) {
+    pub(crate) async fn force_network_change(&self, is_major: bool) {
         self.actor_sender
             .send(ActorMessage::ForceNetworkChange(is_major))
             .await
@@ -1361,20 +1358,26 @@ impl EndpointInner {
         rx.await.ok()
     }
 
-    /// Forgets the addresses of `addr` for the remote `addr.id`. Does nothing if no actor runs for
-    /// the remote.
-    pub(crate) async fn remove_remote_addrs(&self, addr: EndpointAddr) {
-        let Some(sender) = self.remote_actors.get(&addr.id) else {
-            return;
-        };
+    #[cfg(all(test, feature = "unstable-custom-transports"))]
+    pub(crate) async fn pending_relay_opens(&self, id: EndpointId) -> Option<usize> {
         let (tx, rx) = oneshot::channel();
-        if sender
-            .send(RemoteStateMessage::RemoveAddrs(addr.addrs, tx))
+        self.remote_actors
+            .get(&id)?
+            .send(RemoteStateMessage::PendingRelayOpens(tx))
             .await
-            .is_ok()
-        {
-            rx.await.ok();
-        }
+            .ok()?;
+        rx.await.ok()
+    }
+
+    /// Forgets the addresses of `addr` for the remote `addr.id`. Does nothing if no actor runs
+    /// for the remote.
+    pub(crate) async fn remove_remote_addrs(&self, addr: EndpointAddr) {
+        let (tx, rx) = oneshot::channel();
+        self.actor_sender
+            .send(ActorMessage::RemoveAddrs(addr, tx))
+            .await
+            .ok();
+        rx.await.ok();
     }
 
     /// Registers the connection in the `RemoteStateActor`.
@@ -1389,19 +1392,13 @@ impl EndpointInner {
         &self,
         remote: EndpointId,
         conn: noq::Connection,
-        path_idle_timeout: Duration,
     ) -> impl Future<Output = Result<PathStateReceiver, RemoteStateActorStoppedError>> + Send + 'static
     {
         let (tx, rx) = oneshot::channel();
         let sender = self.actor_sender.clone();
         async move {
             sender
-                .send(ActorMessage::AddConnection(
-                    remote,
-                    conn,
-                    path_idle_timeout,
-                    tx,
-                ))
+                .send(ActorMessage::AddConnection(remote, conn, tx))
                 .await
                 .map_err(|_| RemoteStateActorStoppedError::new())?;
             rx.await.map_err(|_| RemoteStateActorStoppedError::new())
@@ -1419,22 +1416,23 @@ enum ActorMessage {
         EndpointAddr,
         oneshot::Sender<Result<(), AddressLookupFailed>>,
     ),
+    #[debug("RemoveAddrs(..)")]
+    RemoveAddrs(EndpointAddr, oneshot::Sender<()>),
     #[debug("AddConnection(..)")]
     AddConnection(
         EndpointId,
         noq::Connection,
-        Duration,
         oneshot::Sender<PathStateReceiver>,
     ),
     /// Re-evaluate direct addresses, e.g. after configured external addresses changed.
     DirectAddrRefresh,
     #[cfg(all(test, with_crypto_provider))]
     ForceNetworkChange(bool),
-    /// A message whose handler waits until the sender is dropped: a stand-in for a handler that
-    /// waits on a remote actor.
+    /// A message whose handler says that it started and then waits until the sender is dropped:
+    /// a stand-in for a handler that waits on a remote actor.
     #[cfg(all(test, with_crypto_provider))]
     #[debug("Block(..)")]
-    Block(oneshot::Receiver<()>),
+    Block(oneshot::Sender<()>, oneshot::Receiver<()>),
 }
 
 /// State for polling until a default route is available after a network change.
@@ -1815,6 +1813,26 @@ impl Actor {
 
     fn re_stun(&mut self, why: UpdateReason) {
         let state = self.local_interfaces_watcher.get();
+
+        if self.sock.relay_map.is_empty() {
+            // Reports don't run if rleays aren't available, so inject a default one.
+            self.transports_network_change
+                .on_network_change(&net_report::Report::default());
+        }
+
+        // This block is a band-aid for https://github.com/n0-computer/iroh/issues/4588
+        // See patchbay test `lan_switch_advertises_new_addr_without_relay`
+        #[cfg(not(wasm_browser))]
+        {
+            if self.sock.relay_map.is_empty() {
+                // When there are no relays, update direct addresses immediately from local interfaces
+                // without waiting for net_report. Also reset the periodic timer.
+                self.update_direct_addresses(None);
+                self.periodic_re_stun_timer = new_re_stun_timer(true);
+                return; // Skip schedule_run since we handled it directly
+            }
+        }
+
         self.direct_addr_update_state
             .schedule_run(why, state.into());
     }
@@ -1833,10 +1851,11 @@ impl Actor {
             ActorMessage::ResolveRemote(addr, tx) => {
                 self.remote_map.resolve_remote(addr, tx).await;
             }
-            ActorMessage::AddConnection(remote, conn, path_idle_timeout, tx) => {
-                self.remote_map
-                    .add_connection(remote, conn, path_idle_timeout, tx)
-                    .await;
+            ActorMessage::RemoveAddrs(addr, tx) => {
+                self.remote_map.remove_remote_addrs(addr, tx).await;
+            }
+            ActorMessage::AddConnection(remote, conn, tx) => {
+                self.remote_map.add_connection(remote, conn, tx).await;
             }
             ActorMessage::DirectAddrRefresh => {
                 #[cfg(not(wasm_browser))]
@@ -1850,7 +1869,8 @@ impl Actor {
                 self.handle_network_change(is_major);
             }
             #[cfg(all(test, with_crypto_provider))]
-            ActorMessage::Block(release) => {
+            ActorMessage::Block(entered, release) => {
+                entered.send(()).ok();
                 release.await.ok();
             }
         }
@@ -2019,8 +2039,12 @@ impl Actor {
     fn handle_net_report_report(&mut self, mut report: Option<net_report::Report>) {
         if let Some(ref mut r) = report {
             self.sock.ipv6_reported.store(r.udp_v6, Ordering::Relaxed);
+            let relay_map = &self.sock.relay_map;
+            // A report that started before a relay was removed can still prefer that relay.
+            r.preferred_relay.take_if(|url| !relay_map.contains(url));
             if r.preferred_relay.is_none()
                 && let Some(my_relay) = self.sock.my_relay()
+                && relay_map.contains(&my_relay)
             {
                 r.preferred_relay.replace(my_relay);
             }
@@ -2225,6 +2249,7 @@ mod tests {
             ],
             secret_key,
             proxy_url: None,
+            min_relay_protocol_version: crate::RelayProtocolVersion::OLDEST,
             dns_resolver: DnsResolver::new(),
             server_config,
             tls_config: CaTlsConfig::default()
@@ -2644,6 +2669,7 @@ mod tests {
             address_lookup_user_data: None,
             dns_resolver,
             proxy_url: None,
+            min_relay_protocol_version: crate::RelayProtocolVersion::OLDEST,
             server_config,
             tls_config: CaTlsConfig::default()
                 .client_config(crypto_provider.clone())
@@ -2809,48 +2835,6 @@ mod tests {
         // much internal state for now.
     }
 
-    /// Regression test: the `RemoteStateActor` must not idle out while noq still
-    /// retransmits handshake packets to its mapped address. Its shutdown evicts the
-    /// mapped address, and every later retransmit logs "unknown NodeIdMappedAddr".
-    #[tokio::test(start_paused = true)]
-    #[traced_test]
-    async fn test_mapped_addr_survives_handshake_to_unreachable_remote() {
-        let secret_key_1 = SecretKey::from_bytes(&[1u8; 32]);
-        let endpoint_id_2 = SecretKey::from_bytes(&[2u8; 32]).public();
-        let sock_1 = socket_ep(secret_key_1.clone()).await.unwrap();
-
-        let unreachable_addr_2 = EndpointAddr::from_parts(
-            endpoint_id_2,
-            [TransportAddr::Ip(
-                // Reserved IP range for documentation (unreachable)
-                SocketAddrV4::new([192, 0, 2, 1].into(), 12345).into(),
-            )],
-        );
-        let addr_2 = sock_1
-            .resolve_remote(unreachable_addr_2)
-            .await
-            .unwrap()
-            .unwrap();
-
-        let mut transport_config = noq::TransportConfig::default();
-        transport_config.max_idle_timeout(Some(Duration::from_secs(120).try_into().unwrap()));
-        let _connect = AbortOnDropHandle::new(tokio::spawn(socket_connect_with_transport_config(
-            sock_1.noq_endpoint().clone(),
-            secret_key_1,
-            addr_2,
-            endpoint_id_2,
-            Arc::new(transport_config),
-        )));
-
-        // Past the actor's 60 s idle timeout, with the handshake still retransmitting.
-        time::sleep(Duration::from_secs(70)).await;
-
-        assert_eq!(
-            sock_1.mapped_addrs.endpoint_addrs.lookup(&addr_2),
-            Some(endpoint_id_2)
-        );
-    }
-
     #[tokio::test]
     #[traced_test]
     async fn test_try_send_no_udp_addr_or_relay_url() {
@@ -2991,15 +2975,15 @@ mod tests {
             }
         };
         let (closing, sender) = (bind().await?, bind().await?);
+        let (received_tx, received) = tokio::sync::oneshot::channel();
         let accepting = tokio::spawn({
             let closing = closing.clone();
             async move {
-                let mut kept = Vec::new();
-                while let Some(incoming) = closing.accept().await {
-                    if let Ok(conn) = incoming.await {
-                        kept.push(conn);
-                    }
-                }
+                let incoming = closing.accept().await.expect("the endpoint is open");
+                let conn = incoming.await.expect("a connection");
+                conn.read_datagram().await.expect("a datagram");
+                received_tx.send(()).ok();
+                std::future::pending::<()>().await;
             }
         });
         let full = closing.addr();
@@ -3017,7 +3001,7 @@ mod tests {
                 time::sleep(Duration::from_millis(1)).await;
             }
         });
-        time::sleep(Duration::from_millis(200)).await;
+        received.await.anyerr()?;
 
         // The drain is done: the socket does the next step of `close` and stays there.
         closing
@@ -3056,13 +3040,14 @@ mod tests {
     async fn an_actor_that_waits_in_a_message_does_not_hold_the_close_back() -> Result {
         let ep = Endpoint::builder(presets::Minimal).bind().await?;
         let (_held, release) = tokio::sync::oneshot::channel();
+        let (entered_tx, entered) = tokio::sync::oneshot::channel();
         ep.inner()
             .anyerr()?
             .actor_sender
-            .send(super::ActorMessage::Block(release))
+            .send(super::ActorMessage::Block(entered_tx, release))
             .await
             .anyerr()?;
-        time::sleep(Duration::from_millis(50)).await;
+        entered.await.anyerr()?;
 
         ep.close().await;
 
@@ -3080,12 +3065,14 @@ mod tests {
     async fn a_caller_that_waits_for_the_actor_at_the_close_gets_an_error() -> Result {
         let ep = Endpoint::builder(presets::Minimal).bind().await?;
         let (_held, release) = tokio::sync::oneshot::channel();
+        let (entered_tx, entered) = tokio::sync::oneshot::channel();
         let inner = ep.inner().anyerr()?;
         inner
             .actor_sender
-            .send(super::ActorMessage::Block(release))
+            .send(super::ActorMessage::Block(entered_tx, release))
             .await
             .anyerr()?;
+        entered.await.anyerr()?;
         let remote = SecretKey::generate().public();
         let waiting = tokio::spawn({
             let ep = ep.clone();
@@ -3096,7 +3083,10 @@ mod tests {
                     .await
             }
         });
-        time::sleep(Duration::from_millis(50)).await;
+        // the request is in the queue of the actor, which is busy
+        while inner.actor_sender.capacity() == inner.actor_sender.max_capacity() {
+            time::sleep(Duration::from_millis(5)).await;
+        }
 
         ep.close().await;
 
@@ -3109,5 +3099,89 @@ mod tests {
             "the caller gets the error of a stopped actor"
         );
         Ok(())
+    }
+
+    #[test]
+    #[traced_test]
+    fn a_close_after_the_runtime_cancelled_the_actor_is_not_a_warning() -> Result {
+        let runtime = || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+        };
+        let first = runtime().anyerr()?;
+        let ep = first.block_on(Endpoint::builder(presets::Minimal).bind())?;
+        // cancels each task of the endpoint, the socket actor among them
+        drop(first);
+        runtime()
+            .anyerr()?
+            .block_on(async { time::timeout(Duration::from_secs(5), ep.close()).await })
+            .anyerr()?;
+        assert!(!logs_contain("unexpected error in task shutdown"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn a_close_after_the_actor_panicked_is_a_warning() -> Result {
+        let ep = Endpoint::builder(presets::Minimal).bind().await?;
+        let panics = n0_future::task::spawn(async { panic!("the actor panics") });
+        *ep.inner().anyerr()?.actor_task.lock().expect("poisoned") =
+            Some(n0_future::task::AbortOnDropHandle::new(panics));
+        ep.close().await;
+        assert!(logs_contain("unexpected error in task shutdown"));
+        Ok(())
+    }
+
+    /// Regression test: the `RemoteStateActor` must not idle out while noq still
+    /// retransmits handshake packets to its mapped address. Its shutdown evicts the
+    /// mapped address, and every later retransmit logs "unknown NodeIdMappedAddr".
+    #[tokio::test(start_paused = true)]
+    #[traced_test]
+    async fn test_mapped_addr_survives_handshake_to_unreachable_remote() {
+        let secret_key_1 = SecretKey::from_bytes(&[1u8; 32]);
+        let endpoint_id_2 = SecretKey::from_bytes(&[2u8; 32]).public();
+        let sock_1 = socket_ep(secret_key_1.clone()).await.unwrap();
+
+        let unreachable_addr_2 = EndpointAddr::from_parts(
+            endpoint_id_2,
+            [TransportAddr::Ip(
+                // Reserved IP range for documentation (unreachable)
+                SocketAddrV4::new([192, 0, 2, 1].into(), 12345).into(),
+            )],
+        );
+        let addr_2 = sock_1
+            .resolve_remote(unreachable_addr_2)
+            .await
+            .unwrap()
+            .unwrap();
+
+        // 1 datagram, as a retransmitted Initial, at 50 s of the 60 s idle timeout of the actor.
+        // Not a dial of noq: it sends its probes in pairs, and the second one waits in the inbox
+        // of the actor and keeps the actor alive by itself.
+        time::sleep(Duration::from_secs(50)).await;
+        let (sender, _relay_queue) =
+            super::transports::TransportsSender::with_bounded_relay(1, std::iter::empty());
+        sock_1
+            .try_send_remote_state_msg(
+                endpoint_id_2,
+                super::RemoteStateMessage::SendDatagram(
+                    Box::new(sender),
+                    super::transports::OwnedTransmit {
+                        ecn: None,
+                        contents: bytes::Bytes::from_static(b"initial"),
+                        segment_size: None,
+                    },
+                ),
+            )
+            .expect("the actor takes the datagram");
+
+        // 30 s after the datagram, and 80 s after the address was added.
+        time::sleep(Duration::from_secs(30)).await;
+
+        assert_eq!(
+            sock_1.mapped_addrs.endpoint_addrs.lookup(&addr_2),
+            Some(endpoint_id_2)
+        );
     }
 }

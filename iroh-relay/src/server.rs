@@ -26,6 +26,7 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
+    time::Duration,
 };
 
 use derive_more::Debug;
@@ -43,6 +44,7 @@ use n0_error::{e, stack_error};
 use n0_future::{StreamExt, task::AbortOnDropHandle};
 use rustls::server::WantsServerCert;
 use serde::Serialize;
+use tokio::sync::Semaphore;
 use tokio::{
     net::TcpListener,
     task::{JoinError, JoinSet},
@@ -53,10 +55,10 @@ use tokio_rustls_acme::{
 };
 use tracing::{Instrument, debug, error, info, info_span, instrument};
 
-use self::http_server::{BytesBody, HyperError, HyperResult};
+use self::http_server::{BytesBody, HyperError, HyperResult, handle_accept_error};
 use crate::{
-    defaults::DEFAULT_KEY_CACHE_CAPACITY,
-    http::{AUTH_TOKEN_URL_QUERY_PARAM, ProtocolVersion, RELAY_PROBE_PATH},
+    defaults::{DEFAULT_KEY_CACHE_CAPACITY, DEFAULT_LISTEN_BACKLOG},
+    http::{AUTH_TOKEN_URL_QUERY_PARAM, ProtocolVersion, RELAY_PROBE_RELATIVE_PATH},
     quic::server::{QuicServer, QuicSpawnError, ServerHandle as QuicServerHandle},
     tls::CaTlsConfig,
 };
@@ -67,14 +69,15 @@ pub mod http_server;
 mod metrics;
 pub(crate) mod resolver;
 pub mod streams;
-#[cfg(feature = "test-utils")]
+#[cfg(any(test, feature = "test-utils"))]
 pub mod testing;
 
 pub use self::{
-    http_server::{Handlers, RelayService},
+    http_server::{Handlers, MissingRelayUrls, RelayService, RelayServiceBuilder},
     metrics::{Metrics, RelayMetrics},
     resolver::{DEFAULT_CERT_RELOAD_INTERVAL, reloading_resolver},
 };
+pub use crate::protos::handshake::{InvalidRelayUrls, RelayUrls};
 
 const NO_CONTENT_CHALLENGE_HEADER: &str = "X-Iroh-Challenge";
 const NO_CONTENT_RESPONSE_HEADER: &str = "X-Iroh-Response";
@@ -142,8 +145,24 @@ pub struct RelayConfig {
     pub limits: Limits,
     /// Key cache capacity.
     pub key_cache_capacity: Option<usize>,
+    /// Listen queue length (defaults to 1024, capped by `net.core.somaxconn` on Linux).
+    pub listen_backlog: Option<u32>,
     /// Access control for incoming connections.
     pub access: Arc<dyn DynAccessControl>,
+    /// Minimum relay protocol version to negotiate.
+    ///
+    /// See [`RelayServiceBuilder::min_protocol_version`].
+    pub min_protocol_version: ProtocolVersion,
+    /// Relay URLs clients use to reach this relay.
+    ///
+    /// Required to offer [`ProtocolVersion::V3`]. See [`RelayServiceBuilder::relay_urls`].
+    pub relay_urls: Option<RelayUrls>,
+    /// Pre-bound listener for the HTTP server, used instead of binding
+    /// [`Self::http_bind_addr`].
+    ///
+    /// Populated via [`Self::from_http_listener`], which also initializes
+    /// [`Self::http_bind_addr`] to the listener's local address.
+    http_listener: Option<std::net::TcpListener>,
     /// HTML served on `GET /` and `GET /index.html`.
     ///
     /// If `None`, the built-in Iroh Relay page is served.
@@ -165,8 +184,40 @@ impl RelayConfig {
             tls: None,
             limits: Limits::default(),
             key_cache_capacity: None,
+            listen_backlog: None,
             access: Arc::new(AllowAll),
+            min_protocol_version: ProtocolVersion::OLDEST,
+            relay_urls: None,
+            http_listener: None,
             root_page: None,
+        }
+    }
+
+    /// Creates a new [`RelayConfig`] that serves HTTP on a pre-bound `listener`.
+    ///
+    /// Initializes [`Self::http_bind_addr`] to `listener.local_addr()` and uses the same
+    /// defaults as [`Self::new`]. Binding up front lets callers learn an OS-assigned port
+    /// before spawning, for example to populate [`Self::relay_urls`].
+    ///
+    /// When spawning, `listener` is used directly instead of binding
+    /// [`Self::http_bind_addr`], so later changes to [`Self::http_bind_addr`] or
+    /// [`Self::listen_backlog`] do not affect it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `listener.local_addr()` fails.
+    pub fn from_http_listener(listener: std::net::TcpListener) -> std::io::Result<Self> {
+        let mut config = Self::new(listener.local_addr()?);
+        config.http_listener = Some(listener);
+        Ok(config)
+    }
+
+    /// Takes the pre-bound HTTP listener if present, or falls back to
+    /// [`Self::http_bind_addr`].
+    fn take_http_bind(&mut self) -> http_server::Bind {
+        match self.http_listener.take() {
+            Some(listener) => http_server::Bind::Listener(listener),
+            None => http_server::Bind::Addr(self.http_bind_addr),
         }
     }
 }
@@ -462,6 +513,12 @@ impl QuicConfig {
     }
 }
 
+/// The default of [`Limits::send_queue_bytes`].
+pub(crate) const DEFAULT_SEND_QUEUE_BYTES: usize = 128 * 1024 * 1024;
+
+/// The most datagram bytes that wait in the send queue of 1 client.
+pub(crate) const MAX_QUEUED_BYTES_PER_CLIENT: usize = 4 * 1024 * 1024;
+
 /// TLS configuration for Relay server.
 ///
 /// Normally the Relay server accepts connections on both HTTPS and HTTP.
@@ -478,6 +535,12 @@ pub struct TlsConfig {
     pub https_bind_addr: SocketAddr,
     /// Mode for getting a cert.
     pub cert: CertConfig,
+    /// Pre-bound listener for the HTTPS server, used instead of binding
+    /// [`Self::https_bind_addr`].
+    ///
+    /// Populated via [`Self::from_https_listener`], which also initializes
+    /// [`Self::https_bind_addr`] to the listener's local address.
+    https_listener: Option<std::net::TcpListener>,
 }
 
 impl TlsConfig {
@@ -486,6 +549,35 @@ impl TlsConfig {
         Self {
             https_bind_addr: https_bind_addr.into(),
             cert,
+            https_listener: None,
+        }
+    }
+
+    /// Creates a new [`TlsConfig`] that serves HTTPS on a pre-bound `listener`.
+    ///
+    /// Initializes [`Self::https_bind_addr`] to `listener.local_addr()`. When spawning,
+    /// `listener` is used directly instead of binding [`Self::https_bind_addr`], so later
+    /// changes to [`Self::https_bind_addr`] or [`RelayConfig::listen_backlog`] do not
+    /// affect it. See [`RelayConfig::from_http_listener`] for the typical use case.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `listener.local_addr()` fails.
+    pub fn from_https_listener(
+        listener: std::net::TcpListener,
+        cert: CertConfig,
+    ) -> std::io::Result<Self> {
+        let mut config = Self::new(listener.local_addr()?, cert);
+        config.https_listener = Some(listener);
+        Ok(config)
+    }
+
+    /// Takes the pre-bound HTTPS listener if present, or falls back to
+    /// [`Self::https_bind_addr`].
+    fn take_https_bind(&mut self) -> http_server::Bind {
+        match self.https_listener.take() {
+            Some(listener) => http_server::Bind::Listener(listener),
+            None => http_server::Bind::Addr(self.https_bind_addr),
         }
     }
 }
@@ -497,15 +589,34 @@ impl TlsConfig {
 pub struct Limits {
     /// Rate limits for incoming traffic from a client connection.
     pub client_rx: Option<ClientRateLimit>,
+    /// The most TCP connections that have not finished the relay handshake, on
+    /// the relay and captive portal listeners together. Above it, a new one is
+    /// closed at once. `None` means 512.
+    pub max_pending_connections: Option<usize>,
+    /// The most QUIC address discovery connections. A client keeps 1 for IPv4
+    /// and 1 for IPv6 open. `None` means 8192.
+    pub max_quic_connections: Option<usize>,
     /// Rate limit for accepting new connections. Unlimited if not set.
     ///
     /// Not currently implemented, setting this has no effect.
     pub accept_conn_limit: Option<f64>,
+    /// The most datagram bytes that wait in the send queues of all clients.
+    /// Above it, a new datagram is dropped, except for a client with an empty
+    /// queue. 1 client gets at most 4 MiB. `None` means 128 MiB.
+    ///
+    /// So the queues hold at most this many bytes plus 64 KiB for each client.
+    pub send_queue_bytes: Option<usize>,
     /// Burst limit for accepting new connections. Unlimited if not set.
     ///
     /// Not currently implemented, setting this has no effect.
     pub accept_conn_burst: Option<usize>,
 }
+
+/// The default of [`Limits::max_pending_connections`].
+const DEFAULT_MAX_PENDING_CONNECTIONS: usize = 512;
+
+/// The default of [`Limits::max_quic_connections`].
+const DEFAULT_MAX_QUIC_CONNECTIONS: usize = 8192;
 
 /// Per-client rate limit configuration.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -674,6 +785,10 @@ pub enum SpawnError {
         #[error(std_err)]
         source: std::io::Error,
     },
+    #[error("Invalid relay configuration")]
+    RelayConfig {
+        source: http_server::MissingRelayUrls,
+    },
 }
 
 /// Server task errors
@@ -700,6 +815,17 @@ impl Server {
         let mut tasks = JoinSet::new();
 
         let metrics = RelayMetrics::default();
+        let default_limits = Limits::default();
+        let limits = config.relay.as_ref().map(|relay| &relay.limits);
+        let limits = limits.unwrap_or(&default_limits);
+        let pending = Arc::new(Semaphore::new(
+            limits
+                .max_pending_connections
+                .unwrap_or(DEFAULT_MAX_PENDING_CONNECTIONS),
+        ));
+        let max_quic_connections = limits
+            .max_quic_connections
+            .unwrap_or(DEFAULT_MAX_QUIC_CONNECTIONS);
 
         #[cfg(not(feature = "metrics"))]
         let metrics_server = None;
@@ -718,7 +844,7 @@ impl Server {
         };
 
         let (relay_server, http_addr, tls_config) = match config.relay {
-            Some(relay_config) => {
+            Some(mut relay_config) => {
                 debug!("Starting Relay server");
                 let mut headers = HeaderMap::new();
                 for (name, value) in TLS_HEADERS.iter() {
@@ -729,9 +855,9 @@ impl Server {
                             .map_err(|err| e!(SpawnError::TlsHeaderParse, err))?,
                     );
                 }
-                let relay_bind_addr = match relay_config.tls {
-                    Some(ref tls) => tls.https_bind_addr,
-                    None => relay_config.http_bind_addr,
+                let relay_bind = match relay_config.tls {
+                    Some(ref mut tls) => tls.take_https_bind(),
+                    None => relay_config.take_http_bind(),
                 };
                 let key_cache_capacity = relay_config
                     .key_cache_capacity
@@ -739,16 +865,26 @@ impl Server {
                 let root_page = relay_config
                     .root_page
                     .unwrap_or_else(|| bytes::Bytes::from_static(INDEX));
-                let mut builder = http_server::ServerBuilder::new(relay_bind_addr)
+                let mut builder = http_server::ServerBuilder::new(relay_bind)
                     .metrics(metrics.server.clone())
                     .headers(headers)
                     .key_cache_capacity(key_cache_capacity)
+                    .listen_backlog(
+                        relay_config
+                            .listen_backlog
+                            .unwrap_or(DEFAULT_LISTEN_BACKLOG),
+                    )
                     .access(relay_config.access)
+                    .min_protocol_version(relay_config.min_protocol_version)
+                    .relay_urls(relay_config.relay_urls)
                     .request_handler(Method::GET, "/", root_handler(root_page.clone()))
                     .request_handler(Method::GET, "/index.html", root_handler(root_page))
-                    .request_handler(Method::GET, RELAY_PROBE_PATH, Box::new(probe_handler))
+                    .request_handler(Method::GET, probe_route(), Box::new(probe_handler))
                     .request_handler(Method::GET, "/robots.txt", Box::new(robots_handler))
                     .request_handler(Method::GET, "/healthz", Box::new(healthz_handler));
+                if let Some(bytes) = relay_config.limits.send_queue_bytes {
+                    builder = builder.send_queue_bytes(bytes);
+                }
                 if let Some(cfg) = relay_config.limits.client_rx {
                     builder = builder.client_rx_ratelimit(cfg);
                 }
@@ -812,15 +948,24 @@ impl Server {
 
                         // Some services always need to be served over HTTP without TLS.  Run
                         // these standalone.
-                        let http_listener = TcpListener::bind(&relay_config.http_bind_addr)
-                            .await
-                            .map_err(|err| e!(SpawnError::BindTlsListener, err))?;
+                        let http_listener = match relay_config.http_listener.take() {
+                            Some(listener) => from_std_listener(listener),
+                            None => TcpListener::bind(&relay_config.http_bind_addr).await,
+                        }
+                        .map_err(|err| e!(SpawnError::BindTlsListener, err))?;
                         let http_addr = http_listener
                             .local_addr()
                             .map_err(|err| e!(SpawnError::NoLocalAddr, err))?;
+                        let portal_pending = pending.clone();
+                        let portal_metrics = metrics.server.clone();
                         tasks.spawn(
                             async move {
-                                run_captive_portal_service(http_listener).await;
+                                run_captive_portal_service(
+                                    http_listener,
+                                    portal_pending,
+                                    portal_metrics,
+                                )
+                                .await;
                                 Ok(())
                             }
                             .instrument(info_span!("http-service", addr = %http_addr)),
@@ -838,7 +983,7 @@ impl Server {
                         (None, None)
                     }
                 };
-                let relay_server = builder.spawn().await?;
+                let relay_server = builder.pending_connections(pending).spawn()?;
                 (Some(relay_server), http_addr, tls_config)
             }
             None => (None, None, None),
@@ -859,8 +1004,13 @@ impl Server {
                         e!(SpawnError::QuicSpawn, e!(QuicSpawnError::TlsNotConfigured))
                     })?;
                 Some(
-                    QuicServer::spawn(quic_config.bind_addr, server_config, metrics.server.clone())
-                        .map_err(|err| e!(SpawnError::QuicSpawn, err))?,
+                    QuicServer::spawn(
+                        quic_config.bind_addr,
+                        server_config,
+                        metrics.server.clone(),
+                        max_quic_connections,
+                    )
+                    .map_err(|err| e!(SpawnError::QuicSpawn, err))?,
                 )
             }
             None => None,
@@ -1119,8 +1269,18 @@ fn healthz_handler(
         .map_err(|err| Box::new(err) as HyperError)
 }
 
+/// Converts an already bound std listener into a tokio listener.
+fn from_std_listener(listener: std::net::TcpListener) -> std::io::Result<TcpListener> {
+    listener.set_nonblocking(true)?;
+    TcpListener::from_std(listener)
+}
+
 /// This is a future that never returns, drop it to cancel/abort.
-async fn run_captive_portal_service(http_listener: TcpListener) {
+async fn run_captive_portal_service(
+    http_listener: TcpListener,
+    pending: Arc<Semaphore>,
+    metrics: Arc<Metrics>,
+) {
     info!("serving");
 
     // If this future is cancelled, this is dropped and all tasks are aborted.
@@ -1142,26 +1302,29 @@ async fn run_captive_portal_service(http_listener: TcpListener) {
                 match res {
                     Ok((stream, peer_addr)) => {
                         debug!(%peer_addr, "Connection opened",);
+                        let Ok(permit) = pending.clone().try_acquire_owned() else {
+                            debug!(%peer_addr, "closed: too many pending connections");
+                            metrics.conns_closed_pending_limit.inc();
+                            continue;
+                        };
                         let handler = CaptivePortalService;
 
+                        let stream = crate::server::streams::MaybeTlsStream::Plain(stream);
+                        let stream = hyper_util::rt::TokioIo::new(stream);
+                        let connection = hyper::server::conn::http1::Builder::new()
+                            .max_buf_size(http_server::MAX_HEADER_BUFFER)
+                            .keep_alive(false)
+                            .serve_connection(stream, handler);
                         tasks.spawn(async move {
-                            let stream = crate::server::streams::MaybeTlsStream::Plain(stream);
-                            let stream = hyper_util::rt::TokioIo::new(stream);
-                            if let Err(err) = hyper::server::conn::http1::Builder::new()
-                                .serve_connection(stream, handler)
-                                .with_upgrades()
-                                .await
-                            {
-                                error!("Failed to serve connection: {err:?}");
+                            let _permit = permit;
+                            match tokio::time::timeout(Duration::from_secs(30), connection).await {
+                                Ok(Ok(())) => {}
+                                Ok(Err(err)) => error!("Failed to serve connection: {err:?}"),
+                                Err(_) => debug!(%peer_addr, "Captive portal connection timed out"),
                             }
                         });
                     }
-                    Err(err) => {
-                        error!(
-                            "[CaptivePortalService] failed to accept connection: {:#?}",
-                            err
-                        );
-                    }
+                    Err(err) => handle_accept_error(err).await,
                 }
             }
         }
@@ -1195,6 +1358,184 @@ impl hyper::service::Service<Request<Incoming>> for CaptivePortalService {
     }
 }
 
+/// The route latency probes are served on: [`RELAY_PROBE_RELATIVE_PATH`] at the root.
+///
+/// Built once and kept in a static only because [`Handlers`] keys its routes by
+/// `&'static str`. Changing [`Handlers`] to take a `String` would remove the need
+/// for this.
+fn probe_route() -> &'static str {
+    static ROUTE: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| format!("/{RELAY_PROBE_RELATIVE_PATH}"));
+    ROUTE.as_str()
+}
+
+/// Tests of the limit on connections before the relay handshake.
+#[cfg(test)]
+mod pending_limit_tests {
+    use std::{net::Ipv4Addr, time::Duration};
+
+    use iroh_base::{RelayUrl, SecretKey};
+    use iroh_dns::dns::DnsResolver;
+    use n0_error::{Result, StdResultExt};
+    use n0_tracing_test::traced_test;
+
+    use super::{RelayConfig, Server, ServerConfig};
+    use crate::{
+        client::ClientBuilder,
+        tls::{CaTlsConfig, default_provider},
+    };
+
+    /// Opens a WebSocket on `/relay` and returns before the relay handshake.
+    /// `None` if the relay closed the connection.
+    async fn try_upgrade(server: &Server) -> Result<Option<tokio::net::TcpStream>> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::TcpStream::connect(server.http_addr().unwrap()).await?;
+        let written = stream
+            .write_all(
+                b"GET /relay HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\n\
+                  Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+                  Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                  Sec-WebSocket-Protocol: iroh-relay-v2\r\n\r\n",
+            )
+            .await;
+        // The response, and the challenge of the relay.
+        let mut head = [0u8; 1024];
+        let read = stream.read(&mut head).await.unwrap_or(0);
+        let upgraded = written.is_ok() && head[..read].starts_with(b"HTTP/1.1 101");
+        Ok(upgraded.then_some(stream))
+    }
+
+    /// Waits for a free place, then opens a connection that stays pending.
+    async fn raw_upgrade(server: &Server) -> Result<tokio::net::TcpStream> {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(stream) = try_upgrade(server).await? {
+                    return Result::Ok(stream);
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .std_context("no free place for a pending connection")?
+    }
+
+    /// Waits until the relay closes `stream`.
+    async fn closed_by_relay(stream: &mut tokio::net::TcpStream) -> bool {
+        use tokio::io::AsyncReadExt;
+        let mut sink = [0u8; 1024];
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while stream.read(&mut sink).await.is_ok_and(|read| read > 0) {}
+        })
+        .await
+        .is_ok()
+    }
+
+    async fn spawn_relay_with(set: impl FnOnce(&mut super::Limits)) -> Result<Server> {
+        let mut relay = RelayConfig::new((Ipv4Addr::LOCALHOST, 0));
+        set(&mut relay.limits);
+        Ok(Server::spawn(ServerConfig {
+            relay: Some(relay),
+            quic: None,
+            metrics_addr: None,
+        })
+        .await?)
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn the_captive_portal_counts_the_connections_it_closes() -> Result<()> {
+        // With TLS, the plain HTTP address serves only the captive portal.
+        let mut relay = RelayConfig::new((Ipv4Addr::LOCALHOST, 0));
+        relay.tls = Some(super::testing::tls_config());
+        relay.limits.max_pending_connections = Some(1);
+        let server = Server::spawn(ServerConfig {
+            relay: Some(relay),
+            quic: None,
+            metrics_addr: None,
+        })
+        .await?;
+        let addr = server.http_addr().unwrap();
+        let _first = tokio::net::TcpStream::connect(addr).await?;
+        let mut second = tokio::net::TcpStream::connect(addr).await?;
+        assert!(closed_by_relay(&mut second).await);
+        assert_eq!(server.metrics().server.conns_closed_pending_limit.get(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn an_answered_request_holds_no_pending_place() -> Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let server = spawn_relay_with(|limits| limits.max_pending_connections = Some(2)).await?;
+        let addr = server.http_addr().unwrap();
+        // The 2 sockets stay open on the side of the client.
+        let mut answered = Vec::new();
+        for _ in 0..2 {
+            let mut stream = tokio::net::TcpStream::connect(addr).await?;
+            stream
+                .write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .await?;
+            let mut head = [0u8; 1024];
+            let read = stream.read(&mut head).await?;
+            assert!(head[..read].starts_with(b"HTTP/1.1 200"));
+            answered.push(stream);
+        }
+        let url: RelayUrl = format!("http://{addr}").parse()?;
+        let tls = CaTlsConfig::default()
+            .client_config(default_provider())
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let key = SecretKey::from_bytes(&[1; 32]);
+                let builder = ClientBuilder::new(url.clone(), key, DnsResolver::new())
+                    .tls_client_config(tls.clone());
+                if builder.connect().await.is_ok() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .std_context("answered requests still hold the places")?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn pending_connections_are_limited_and_clients_are_not() -> Result<()> {
+        let server = spawn_relay_with(|limits| limits.max_pending_connections = Some(2)).await?;
+        let url: RelayUrl = format!("http://{}", server.http_addr().unwrap()).parse()?;
+        let tls = CaTlsConfig::default()
+            .client_config(default_provider())
+            .unwrap();
+        // More clients than the limit: a finished handshake frees its place.
+        let mut clients = Vec::new();
+        for seed in 0..5u8 {
+            // The relay frees the place of a client a moment after `connect` returns.
+            let client = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let key = SecretKey::from_bytes(&[seed; 32]);
+                    let builder = ClientBuilder::new(url.clone(), key, DnsResolver::new())
+                        .tls_client_config(tls.clone());
+                    if let Ok(client) = builder.connect().await {
+                        return client;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .std_context("a finished handshake did not free its place")?;
+            clients.push(client);
+        }
+        let addr = server.http_addr().unwrap();
+        let _first = raw_upgrade(&server).await?;
+        let _second = raw_upgrade(&server).await?;
+        let mut third = tokio::net::TcpStream::connect(addr).await?;
+        assert!(closed_by_relay(&mut third).await);
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::{net::Ipv4Addr, sync::Arc, time::Duration};
@@ -1217,7 +1558,7 @@ mod tests {
         client::{ClientBuilder, ConnectError},
         protos::{
             handshake,
-            relay::{ClientToRelayMsg, Datagrams, RelayToClientMsg},
+            relay::{ClientToRelayMsg, Datagrams, MAX_PACKET_SIZE, RelayToClientMsg},
         },
         test_utils::static_resolver,
         tls::{self, CaTlsConfig, default_provider},
@@ -1379,6 +1720,36 @@ mod tests {
 
     #[tokio::test]
     #[traced_test]
+    async fn captive_portal_request_headers_above_the_buffer_are_refused() -> Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // With TLS, the plain HTTP address serves only the captive portal.
+        let mut relay = super::RelayConfig::new((Ipv4Addr::LOCALHOST, 0));
+        relay.tls = Some(super::testing::tls_config());
+        let server = Server::spawn(ServerConfig {
+            relay: Some(relay),
+            quic: None,
+            metrics_addr: None,
+        })
+        .await?;
+        let mut stream = tokio::net::TcpStream::connect(server.http_addr().unwrap()).await?;
+        let request = format!(
+            "GET /generate_204 HTTP/1.1\r\nHost: localhost\r\nX-Fill: {}\r\n\r\n",
+            "a".repeat(32 * 1024)
+        );
+        // The relay can close the connection before the last byte is written.
+        stream.write_all(request.as_bytes()).await.ok();
+        let mut head = [0u8; 64];
+        let read = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut head))
+            .await
+            .std_context("no answer")?
+            .unwrap_or(0);
+        // A 431 answer, or a close.
+        assert!(read == 0 || head[..read].starts_with(b"HTTP/1.1 431"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[traced_test]
     async fn test_relay_clients() -> Result<()> {
         let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(0u64);
         let server = spawn_local_relay().await?;
@@ -1408,6 +1779,30 @@ mod tests {
             .tls_client_config(client_config)
             .connect()
             .await?;
+
+        // Empty datagrams must pass through without disconnecting either client.
+        // The nonempty exchanges below also verify that both connections remain usable.
+        let msg = Datagrams {
+            ecn: None,
+            segment_size: None,
+            contents: bytes::Bytes::new(),
+        };
+        let res = try_send_recv(&mut client_a, &mut client_b, b_key, msg.clone()).await?;
+        assert_eq!(
+            res,
+            RelayToClientMsg::Datagrams {
+                remote_endpoint_id: a_key,
+                datagrams: msg.clone(),
+            }
+        );
+        let res = try_send_recv(&mut client_b, &mut client_a, a_key, msg.clone()).await?;
+        assert_eq!(
+            res,
+            RelayToClientMsg::Datagrams {
+                remote_endpoint_id: b_key,
+                datagrams: msg,
+            }
+        );
 
         info!("sending a -> b");
 
@@ -1440,6 +1835,49 @@ mod tests {
 
         assert_eq!(b_key, remote_endpoint_id);
         assert_eq!(msg, datagrams);
+
+        Ok(())
+    }
+
+    /// The largest payload that fits into a frame is still delivered.
+    #[tokio::test]
+    #[traced_test]
+    async fn test_relay_largest_payload() -> Result<()> {
+        let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(1u64);
+        let server = spawn_local_relay().await?;
+
+        let relay_url = format!("http://{}", server.http_addr().unwrap());
+        let relay_url: RelayUrl = relay_url.parse()?;
+
+        let client_config = CaTlsConfig::default()
+            .client_config(default_provider())
+            .unwrap();
+
+        let a_secret_key = SecretKey::from_bytes(&rng.random());
+        let a_key = a_secret_key.public();
+        let resolver = dns_resolver();
+        let mut client_a = ClientBuilder::new(relay_url.clone(), a_secret_key, resolver.clone())
+            .tls_client_config(client_config.clone())
+            .connect()
+            .await?;
+
+        let b_secret_key = SecretKey::from_bytes(&rng.random());
+        let b_key = b_secret_key.public();
+        let mut client_b = ClientBuilder::new(relay_url.clone(), b_secret_key, resolver.clone())
+            .tls_client_config(client_config)
+            .connect()
+            .await?;
+
+        // Frame type (1), endpoint id (32) and ECN (1) take up 34 bytes of the frame.
+        let msg = Datagrams::from(vec![7u8; MAX_PACKET_SIZE - 34]);
+        let res = try_send_recv(&mut client_a, &mut client_b, b_key, msg.clone()).await?;
+        assert_eq!(
+            res,
+            RelayToClientMsg::Datagrams {
+                remote_endpoint_id: a_key,
+                datagrams: msg,
+            }
+        );
 
         Ok(())
     }
@@ -1675,6 +2113,141 @@ mod tests {
             .context("relay connect")?;
 
         server.shutdown().await.context("relay server shutdown")?;
+        Ok(())
+    }
+
+    /// Runs a TLS handshake with a test relay's HTTPS listener, using a client with
+    /// `provider`, and returns the negotiated key exchange group.
+    async fn https_key_exchange_group(
+        provider: rustls::crypto::CryptoProvider,
+    ) -> Result<rustls::NamedGroup> {
+        let server = Server::spawn(super::testing::server_config()).await?;
+        let addr = server.https_addr().context("no https listener")?;
+
+        let client_config = CaTlsConfig::insecure_skip_verify()
+            .client_config(Arc::new(provider))
+            .anyerr()?;
+        let tcp = tokio::net::TcpStream::connect(addr).await.anyerr()?;
+        let stream = tokio_rustls::TlsConnector::from(Arc::new(client_config))
+            .connect("localhost".try_into().anyerr()?, tcp)
+            .await
+            .anyerr()?;
+        let group = stream
+            .get_ref()
+            .1
+            .negotiated_key_exchange_group()
+            .map(|group| group.name());
+
+        server.shutdown().await.context("relay server shutdown")?;
+        group.context("no key exchange group")
+    }
+
+    /// A client with iroh-relay's default provider negotiates the post-quantum hybrid key
+    /// exchange with a relay server.
+    #[cfg(any(feature = "tls-ring-ml-kem", feature = "tls-aws-lc-rs"))]
+    #[tokio::test]
+    #[traced_test]
+    async fn test_https_key_exchange_post_quantum_hybrid() -> Result {
+        let provider = Arc::unwrap_or_clone(default_provider());
+        assert_eq!(
+            https_key_exchange_group(provider).await?,
+            rustls::NamedGroup::X25519MLKEM768
+        );
+        Ok(())
+    }
+
+    /// A client that only offers X25519 can still connect to a relay server.
+    #[cfg(feature = "tls-ring")]
+    #[tokio::test]
+    #[traced_test]
+    async fn test_https_key_exchange_classical_client() -> Result {
+        let provider = rustls::crypto::CryptoProvider {
+            kx_groups: vec![rustls::crypto::ring::kx_group::X25519],
+            ..rustls::crypto::ring::default_provider()
+        };
+        assert_eq!(
+            https_key_exchange_group(provider).await?,
+            rustls::NamedGroup::X25519
+        );
+        Ok(())
+    }
+
+    /// Opens a WebSocket on `/relay` and returns before the relay handshake.
+    async fn raw_upgrade(server: &Server) -> Result<tokio::net::TcpStream> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::TcpStream::connect(server.http_addr().unwrap()).await?;
+        stream
+            .write_all(
+                b"GET /relay HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\n\
+                  Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+                  Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                  Sec-WebSocket-Protocol: iroh-relay-v2\r\n\r\n",
+            )
+            .await?;
+        // The response, and the challenge of the relay.
+        let mut head = [0u8; 1024];
+        let read = stream.read(&mut head).await?;
+        assert!(head[..read].starts_with(b"HTTP/1.1 101"));
+        Ok(stream)
+    }
+
+    /// Waits until the relay closes `stream`.
+    async fn closed_by_relay(stream: &mut tokio::net::TcpStream) -> bool {
+        use tokio::io::AsyncReadExt;
+        let mut sink = [0u8; 1024];
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while stream.read(&mut sink).await.is_ok_and(|read| read > 0) {}
+        })
+        .await
+        .is_ok()
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn frame_above_max_packet_size_closes_the_connection_at_its_header() -> Result<()> {
+        use tokio::io::AsyncWriteExt;
+        let server = spawn_local_relay().await?;
+        let mut stream = raw_upgrade(&server).await?;
+        // The header of a masked binary frame of MAX_PACKET_SIZE + 1 bytes, without its body.
+        let mut header = vec![0x82, 0x80 | 127];
+        header.extend((crate::protos::relay::MAX_PACKET_SIZE as u64 + 1).to_be_bytes());
+        header.extend([0u8; 4]);
+        stream.write_all(&header).await?;
+        assert!(closed_by_relay(&mut stream).await);
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn largest_datagram_and_batch_pass() -> Result<()> {
+        let server = spawn_local_relay().await?;
+        let url: RelayUrl = format!("http://{}", server.http_addr().unwrap()).parse()?;
+        let tls = CaTlsConfig::default()
+            .client_config(default_provider())
+            .unwrap();
+        let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(0u64);
+        let mut connect = async || {
+            let key = SecretKey::from_bytes(&rng.random());
+            let public = key.public();
+            let client = ClientBuilder::new(url.clone(), key, dns_resolver())
+                .tls_client_config(tls.clone())
+                .connect()
+                .await?;
+            Result::<_, n0_error::AnyError>::Ok((client, public))
+        };
+        let (mut a, _) = connect().await?;
+        let (mut b, b_key) = connect().await?;
+        // Frame type (1), endpoint id (32), ECN (1), and the segment size (2) of a batch.
+        let max = crate::protos::relay::MAX_PACKET_SIZE - 34;
+        for (len, segment_size) in [(max, None), (max - 2, std::num::NonZeroU16::new(1452))] {
+            let mut datagrams = Datagrams::from(vec![7u8; len]);
+            datagrams.segment_size = segment_size;
+            let got = try_send_recv(&mut a, &mut b, b_key, datagrams).await?;
+            let RelayToClientMsg::Datagrams { datagrams, .. } = got else {
+                panic!("unexpected message {got:?}");
+            };
+            assert_eq!(datagrams.contents.len(), len);
+        }
         Ok(())
     }
 }

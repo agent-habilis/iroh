@@ -1,7 +1,10 @@
 //! The "Server" side of the client. Uses the `ClientConnManager`.
 // Based on tailscale/derp/derp_server.go
 
-use std::{collections::HashSet, sync::Arc};
+use std::{
+    collections::HashSet,
+    sync::{Arc, atomic::AtomicUsize},
+};
 
 use dashmap::DashMap;
 use iroh_base::EndpointId;
@@ -10,7 +13,7 @@ use tokio::sync::mpsc::error::TrySendError;
 use tracing::{debug, trace};
 
 use super::{
-    ConnectionId, OnDisconnectGuard,
+    ConnectionId, DEFAULT_SEND_QUEUE_BYTES, OnDisconnectGuard,
     client::{Client, Config, ForwardPacketError},
 };
 use crate::{
@@ -20,6 +23,12 @@ use crate::{
     },
     server::{client::SendError, metrics::Metrics},
 };
+
+/// The most receivers that the relay remembers for 1 sender. When the sender
+/// leaves, the relay tells the remembered receivers that it is gone. A receiver
+/// above the limit gets the datagrams of the sender, but not this notice.
+/// A receiver that left gives its place to a new one.
+const MAX_RECEIVERS_PER_SENDER: usize = 256;
 
 /// Registry of connected relay clients.
 ///
@@ -33,7 +42,11 @@ struct Inner {
     /// The list of all currently connected clients.
     clients: DashMap<EndpointId, ClientState>,
     /// Map of which client has sent where
-    sent_to: DashMap<EndpointId, HashSet<EndpointId>>,
+    sent_to: DashMap<EndpointId, Receivers>,
+    /// Datagram bytes in the send queues of all clients.
+    queued_total: Arc<AtomicUsize>,
+    /// The most bytes in `queued_total`. `None` means the default.
+    send_queue_bytes: Option<usize>,
 }
 
 #[derive(Debug)]
@@ -53,7 +66,32 @@ impl ClientState {
     }
 }
 
+/// How often the relay looks for receivers that left, for 1 sender at the limit.
+const PRUNE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The receivers that the relay remembers for 1 sender.
+#[derive(Debug, Default)]
+struct Receivers {
+    ids: HashSet<EndpointId>,
+    pruned_at: Option<std::time::Instant>,
+}
+
 impl Clients {
+    pub(super) fn with_send_queue_bytes(bytes: usize) -> Self {
+        Self(Arc::new(Inner {
+            send_queue_bytes: Some(bytes),
+            ..Default::default()
+        }))
+    }
+
+    pub(super) fn queued_total(&self) -> Arc<AtomicUsize> {
+        self.0.queued_total.clone()
+    }
+
+    pub(super) fn send_queue_bytes(&self) -> usize {
+        self.0.send_queue_bytes.unwrap_or(DEFAULT_SEND_QUEUE_BYTES)
+    }
+
     /// Shuts down all connected clients.
     ///
     /// This method gracefully disconnects all active client connections managed by
@@ -129,7 +167,11 @@ impl Clients {
                     false
                 } else {
                     // No inactive clients: collect sent_to set for peer-gone notifications.
-                    notify_peers = self.0.sent_to.remove(&endpoint_id).map(|(_, peers)| peers);
+                    notify_peers = self
+                        .0
+                        .sent_to
+                        .remove(&endpoint_id)
+                        .map(|(_, receivers)| receivers.ids);
                     // Remove entry from the client map.
                     true
                 }
@@ -211,8 +253,9 @@ impl Clients {
         };
         match client.active.try_send_packet(src, data) {
             Ok(_) => {
-                // Record sent_to relationship
-                self.0.sent_to.entry(src).or_default().insert(dst);
+                // `remember_receiver` reads the map of the clients again.
+                drop(client);
+                self.remember_receiver(src, dst);
                 Ok(())
             }
             Err(TrySendError::Full(_)) => {
@@ -220,6 +263,7 @@ impl Clients {
                     dst = %dst.fmt_short(),
                     "client too busy to receive packet, dropping packet"
                 );
+                metrics.send_packets_dropped_recipient_queue.inc();
                 Err(ForwardPacketError::new(SendError::Full))
             }
             Err(TrySendError::Closed(_)) => {
@@ -228,7 +272,41 @@ impl Clients {
                     "can no longer write to client, dropping message and pruning connection"
                 );
                 client.active.start_shutdown();
+                metrics.send_packets_dropped_recipient_queue.inc();
                 Err(ForwardPacketError::new(SendError::Closed))
+            }
+        }
+    }
+
+    /// Records that `src` sent to `dst`, for the peer gone notice.
+    fn remember_receiver(&self, src: EndpointId, dst: EndpointId) {
+        let remembered: Vec<EndpointId> = {
+            let mut receivers = self.0.sent_to.entry(src).or_default();
+            if receivers.ids.len() < MAX_RECEIVERS_PER_SENDER || receivers.ids.contains(&dst) {
+                receivers.ids.insert(dst);
+                return;
+            }
+            if receivers
+                .pruned_at
+                .is_some_and(|at| at.elapsed() < PRUNE_INTERVAL)
+            {
+                return;
+            }
+            receivers.pruned_at = Some(std::time::Instant::now());
+            receivers.ids.iter().copied().collect()
+        };
+        // Without the lock of `sent_to`: `unregister` takes the 2 locks in the
+        // other order.
+        let gone: Vec<EndpointId> = remembered
+            .into_iter()
+            .filter(|id| !self.0.clients.contains_key(id))
+            .collect();
+        if let Some(mut receivers) = self.0.sent_to.get_mut(&src) {
+            for id in &gone {
+                receivers.ids.remove(id);
+            }
+            if receivers.ids.len() < MAX_RECEIVERS_PER_SENDER {
+                receivers.ids.insert(dst);
             }
         }
     }
@@ -259,6 +337,118 @@ mod tests {
         protos::{common::FrameType, relay::RelayToClientMsg, streams::WsBytesFramed},
         server::streams::{MaybeTlsStream, RateLimited, ServerRelayedStream},
     };
+
+    #[tokio::test]
+    #[traced_test]
+    async fn receivers_remembered_for_a_sender_are_limited() -> Result {
+        let sender = SecretKey::from_bytes(&[1; 32]).public();
+        let clients = Clients::default();
+        let metrics = Arc::new(Metrics::default());
+        let (builder, _sender_rw) = test_client_builder(sender);
+        clients.register(builder, metrics.clone());
+
+        // 1 receiver more than the relay remembers: each gets its datagram.
+        let mut receivers = Vec::new();
+        for number in 0..=MAX_RECEIVERS_PER_SENDER {
+            let mut seed = [2u8; 32];
+            seed[..8].copy_from_slice(&(number as u64).to_le_bytes());
+            let key = SecretKey::from_bytes(&seed).public();
+            let (builder, mut rw) = test_client_builder(key);
+            clients.register(builder, metrics.clone());
+            clients.send_packet(key, Datagrams::from(&b"x"[..]), sender, &metrics)?;
+            recv_frame(FrameType::RelayToClientDatagram, &mut rw).await?;
+            receivers.push((key, rw));
+        }
+
+        clients
+            .0
+            .clients
+            .get(&sender)
+            .unwrap()
+            .active
+            .start_shutdown();
+        let (last, mut last_rw) = receivers.pop().unwrap();
+        for (_, mut rw) in receivers {
+            let gone = tokio::time::timeout(
+                Duration::from_secs(5),
+                recv_frame(FrameType::EndpointGone, &mut rw),
+            )
+            .await
+            .std_context("no peer gone notice")??;
+            assert_eq!(gone, RelayToClientMsg::EndpointGone(sender));
+        }
+
+        // The notices are queued now. A notice for the last receiver would be
+        // ahead of this message in the same queue.
+        let client = clients.0.clients.get(&last).unwrap();
+        client.active.try_send_health(Status::Healthy).ok();
+        drop(client);
+        recv_frame(FrameType::Status, &mut last_rw).await?;
+        clients.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn a_receiver_that_left_gives_its_place_to_a_new_one() -> Result {
+        let sender = SecretKey::from_bytes(&[1; 32]).public();
+        let clients = Clients::default();
+        let metrics = Arc::new(Metrics::default());
+        let (builder, _sender_rw) = test_client_builder(sender);
+        clients.register(builder, metrics.clone());
+
+        let receiver = |number: usize| {
+            let mut seed = [2u8; 32];
+            seed[..8].copy_from_slice(&(number as u64).to_le_bytes());
+            SecretKey::from_bytes(&seed).public()
+        };
+        let connect_and_send = async |number: usize| -> Result<_> {
+            let key = receiver(number);
+            let (builder, mut rw) = test_client_builder(key);
+            clients.register(builder, metrics.clone());
+            clients.send_packet(key, Datagrams::from(&b"x"[..]), sender, &metrics)?;
+            recv_frame(FrameType::RelayToClientDatagram, &mut rw).await?;
+            Ok(rw)
+        };
+
+        let mut receivers = Vec::new();
+        for number in 0..MAX_RECEIVERS_PER_SENDER {
+            receivers.push(connect_and_send(number).await?);
+        }
+        let left = receiver(0);
+        clients
+            .0
+            .clients
+            .get(&left)
+            .unwrap()
+            .active
+            .start_shutdown();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while clients.0.clients.contains_key(&left) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .std_context("the receiver did not leave")?;
+
+        let mut new_rw = connect_and_send(MAX_RECEIVERS_PER_SENDER).await?;
+        clients
+            .0
+            .clients
+            .get(&sender)
+            .unwrap()
+            .active
+            .start_shutdown();
+        let gone = tokio::time::timeout(
+            Duration::from_secs(5),
+            recv_frame(FrameType::EndpointGone, &mut new_rw),
+        )
+        .await
+        .std_context("no peer gone notice")??;
+        assert_eq!(gone, RelayToClientMsg::EndpointGone(sender));
+        clients.shutdown().await;
+        Ok(())
+    }
 
     async fn recv_frame<
         E: std::error::Error + Sync + Send + 'static,
@@ -340,6 +530,40 @@ mod tests {
         .std_context("timeout")?;
         clients.shutdown().await;
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn test_full_queue_drops_are_counted() -> Result {
+        let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(0u64);
+        let a_key = SecretKey::from_bytes(&rng.random()).public();
+        let b_key = SecretKey::from_bytes(&rng.random()).public();
+
+        let (builder_a, _a_rw) = test_client_builder(a_key);
+
+        let clients = Clients::default();
+        let metrics = Arc::new(Metrics::default());
+        clients.register(builder_a, metrics.clone());
+
+        let data = [0u8; 200];
+        let mut full = 0;
+        for _ in 0..100 {
+            match clients.send_packet(a_key, Datagrams::from(&data[..]), b_key, &metrics) {
+                Ok(()) => {}
+                Err(ForwardPacketError {
+                    reason: SendError::Full,
+                    ..
+                }) => full += 1,
+                Err(err) => panic!("unexpected error: {err:#}"),
+            }
+        }
+
+        assert!(full > 0);
+        assert_eq!(metrics.send_packets_dropped_recipient_queue.get(), full);
+        assert_eq!(metrics.send_packets_dropped.get(), 0);
+
+        clients.shutdown().await;
         Ok(())
     }
 
@@ -514,6 +738,118 @@ mod tests {
         let frame = recv_frame(FrameType::EndpointGone, &mut b_rw).await?;
         assert_eq!(frame, RelayToClientMsg::EndpointGone(a_key));
 
+        clients.shutdown().await;
+        Ok(())
+    }
+
+    /// Sends datagrams of 32 KiB to a client that does not read, and counts
+    /// the accepted ones.
+    fn fill_queue(clients: &Clients, to: EndpointId, metrics: &Metrics) -> usize {
+        let from = SecretKey::from_bytes(&[9; 32]).public();
+        let data = vec![0u8; 32 * 1024];
+        (0..300)
+            .filter(|_| {
+                clients
+                    .send_packet(to, Datagrams::from(&data[..]), from, metrics)
+                    .is_ok()
+            })
+            .count()
+    }
+
+    fn idle_client(clients: &Clients, seed: u8, metrics: &Arc<Metrics>) -> (EndpointId, Conn) {
+        let key = SecretKey::from_bytes(&[seed; 32]).public();
+        let (mut builder, rw) = test_client_builder(key);
+        // Room for more packets than the byte limits hold.
+        builder.channel_capacity = 512;
+        builder.write_timeout = Duration::from_secs(60);
+        clients.register(builder, metrics.clone());
+        (key, rw)
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn send_queue_of_a_client_is_limited_in_bytes() -> Result {
+        let clients = Clients::default();
+        let metrics = Arc::new(Metrics::default());
+        let (key, mut rw) = idle_client(&clients, 1, &metrics);
+
+        // 4 MiB, plus the datagrams that are already on the way out.
+        let accepted = fill_queue(&clients, key, &metrics);
+        assert!((128..=130).contains(&accepted), "accepted {accepted}");
+
+        // The client reads again: the queue drains and takes new datagrams.
+        for _ in 0..accepted {
+            recv_frame(FrameType::RelayToClientDatagram, &mut rw).await?;
+        }
+        assert!(fill_queue(&clients, key, &metrics) >= 128);
+        clients.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn a_datagram_counts_until_it_is_written_or_dropped() -> Result {
+        const LEN: usize = 32 * 1024;
+        let clients = Clients::default();
+        let metrics = Arc::new(Metrics::default());
+        let (key, mut rw) = idle_client(&clients, 1, &metrics);
+        let from = SecretKey::from_bytes(&[9; 32]).public();
+        let queued = clients.queued_total();
+        let until = async |what: &str, done: &dyn Fn() -> bool| {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !done() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .std_context(what.to_string())
+        };
+
+        // The connection took the datagram, and its write waits for the reader.
+        clients.send_packet(key, Datagrams::from(&vec![0u8; LEN][..]), from, &metrics)?;
+        until("the connection did not take the datagram", &|| {
+            clients
+                .0
+                .clients
+                .get(&key)
+                .unwrap()
+                .active
+                .packets_waiting()
+                == 0
+        })
+        .await?;
+        assert_eq!(queued.load(std::sync::atomic::Ordering::Relaxed), LEN);
+        recv_frame(FrameType::RelayToClientDatagram, &mut rw).await?;
+        until("a written datagram still counts", &|| {
+            queued.load(std::sync::atomic::Ordering::Relaxed) == 0
+        })
+        .await?;
+
+        // A datagram that is dropped with its connection counts no more.
+        clients.send_packet(key, Datagrams::from(&vec![0u8; LEN][..]), from, &metrics)?;
+        clients.send_packet(key, Datagrams::from(&vec![0u8; LEN][..]), from, &metrics)?;
+        clients.shutdown().await;
+        until("a dropped datagram still counts", &|| {
+            queued.load(std::sync::atomic::Ordering::Relaxed) == 0
+        })
+        .await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn send_queues_of_all_clients_are_limited_in_bytes() -> Result {
+        let clients = Clients::with_send_queue_bytes(1024 * 1024);
+        let metrics = Arc::new(Metrics::default());
+        let (first, _first_rw) = idle_client(&clients, 1, &metrics);
+        let (second, _second_rw) = idle_client(&clients, 2, &metrics);
+
+        let accepted = fill_queue(&clients, first, &metrics);
+        assert!((32..=34).contains(&accepted), "accepted {accepted}");
+
+        // The total is full: a client with an empty queue still gets 1.
+        let accepted = fill_queue(&clients, second, &metrics);
+        assert!((1..=3).contains(&accepted), "accepted {accepted}");
         clients.shutdown().await;
         Ok(())
     }

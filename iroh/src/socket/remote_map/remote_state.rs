@@ -6,11 +6,12 @@ use std::{
     task::Poll,
 };
 
-use iroh_base::{CustomAddr, EndpointId, RelayUrl, TransportAddr};
+use iroh_base::{EndpointId, TransportAddr};
 use n0_error::StackResultExt;
 use n0_future::{
-    FuturesUnordered, MaybeFuture, MergeUnbounded, Stream, StreamExt,
+    FuturesUnordered, FuturesUnorderedBounded, MaybeFuture, MergeUnbounded, Stream, StreamExt,
     boxed::BoxStream,
+    future::{Boxed, now_or_never},
     task::JoinSet,
     time::{self, Duration, Instant},
 };
@@ -18,6 +19,7 @@ use n0_watcher::Watcher;
 use noq::{Closed, PathStats, PathStatus, WeakConnectionHandle};
 use noq_proto::{PathError, PathEvent as NoqPathEvent, PathId, n0_nat_traversal};
 use rustc_hash::{FxHashMap, FxHashSet};
+use smallvec::{SmallVec, smallvec};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, Level, Span, debug, error, event, info_span, instrument, trace, warn};
@@ -28,13 +30,12 @@ pub use self::{
     path_watcher::{Path, PathEvent, PathEventStream, PathList, PathListIter, PathListStream},
     remote_info::{RemoteInfo, TransportAddrInfo, TransportAddrUsage},
 };
-use super::Source;
+use super::{MappedAddrs, Source};
 use crate::{
     address_lookup::{AddressLookupFailed, AddressLookupServices, Item as AddressLookupItem},
     endpoint::DirectAddr,
     socket::{
         Metrics as SocketMetrics, RELAY_PATH_MAX_IDLE_TIMEOUT,
-        mapped_addrs::{AddrMap, CustomMappedAddr, RelayMappedAddr},
         remote_map::remote_state::path_watcher::PathStateSender,
         transports::{self, OwnedTransmit, TransportsSender},
     },
@@ -72,6 +73,23 @@ const UPGRADE_INTERVAL: Duration = Duration::from_secs(60);
 /// in a high frequency, and to keep data about previous path around for subsequent connections.
 const ACTOR_MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// The time from the end of an Address Lookup to the next one while a relay is selected.
+const LOOKUP_PAUSE: Duration = Duration::from_secs(1);
+
+// QUIC retransmits dropped Initials; a blocked transport must not retain them indefinitely.
+const DATAGRAM_SEND_TIMEOUT: Duration = Duration::from_secs(3);
+const MAX_DATAGRAM_SEND_TASKS: usize = 16;
+// Slots that only the copy of an Initial can use: sends to a dead relay link hold the others.
+const RESERVED_COPY_TASKS: usize = 4;
+// The datagrams of 1 flight leave together. A retransmission leaves a probe timeout later.
+const INITIAL_SENT_AGAIN_AFTER: Duration = Duration::from_millis(200);
+const MAX_REMEMBERED_INITIALS: usize = 16;
+/// How long an evicted relay waits before its open is tried again.
+const EVICTED_RELAY_RETRY: Duration = Duration::from_secs(2);
+/// The delay of the second holepunch round after an eviction: the freed path id returns with
+/// the Abandoned event.
+const EVICTION_ROUND_DELAY: Duration = Duration::from_millis(333);
+
 /// A stream of events from all paths for all connections.
 ///
 /// The connection is identified using [`ConnId`].  The event `Err` variant happens when the
@@ -91,6 +109,16 @@ type AddrEvents = MergeUnbounded<
     >,
 >;
 
+/// An Initial that left for a remote.
+struct SentInitial {
+    /// The destination connection id of the Initial.
+    id: Vec<u8>,
+    /// When its last flight left.
+    left: Instant,
+    /// The window of addresses of its last resend.
+    window: Option<usize>,
+}
+
 /// The state we need to know about a single remote endpoint.
 ///
 /// This actor manages all connections to the remote endpoint.  It will trigger holepunching
@@ -100,7 +128,8 @@ pub(super) struct RemoteStateActor {
     connections: FxHashMap<ConnId, ConnectionState>,
     /// State of the actor and hooks into the rest of the remote endpoint.
     ///
-    /// This is on a separate struct so that we can have parallel mutable borrows to `connections` and `state`.
+    /// This is on a separate struct so that we can have parallel mutable borrows to
+    /// `connections` and `state`.
     state: State,
 }
 
@@ -117,10 +146,8 @@ struct State {
     ///
     /// These are our local addresses and any reflexive transport addresses.
     local_direct_addrs: n0_watcher::Direct<BTreeSet<DirectAddr>>,
-    /// The mapping between endpoints via a relay and their [`RelayMappedAddr`]s.
-    relay_mapped_addrs: AddrMap<(RelayUrl, EndpointId), RelayMappedAddr>,
-    /// The mapping between custom transport addresses and their [`CustomMappedAddr`]s.
-    custom_mapped_addrs: AddrMap<CustomAddr, CustomMappedAddr>,
+    /// The mapped addresses for this endpoint.
+    mapped_addrs: MappedAddrs,
     /// Address lookup service, cloned from the socket.
     address_lookup: AddressLookupServices,
 
@@ -154,12 +181,18 @@ struct State {
     selected_path: Option<transports::FourTuple>,
     /// Time at which we should schedule the next holepunch attempt.
     scheduled_holepunch: Option<Instant>,
+    /// The scheduled holepunch round follows an eviction, and runs even if no address is new.
+    rerun_holepunch: bool,
     /// When to next attempt opening paths in [`Self::pending_open_paths`].
     scheduled_open_path: Option<Instant>,
     /// Paths which we still need to open.
     ///
     /// They failed to open because we did not have enough CIDs issued by the remote.
     pending_open_paths: VecDeque<transports::FourTuple>,
+    /// The idle timeout of each path that is not established yet, taken off it at its open.
+    unarmed_paths: std::collections::HashMap<(ConnId, PathId), Duration>,
+    /// The paths that were opened and are not known to be established or gone.
+    pending_opens: std::collections::HashMap<(ConnId, PathId), transports::FourTuple>,
 
     // Internal state - address lookup
     //
@@ -168,6 +201,35 @@ struct State {
 
     /// The path selector used to pick the preferred path among the candidates.
     path_selector: Arc<dyn PathSelector>,
+
+    /// The addresses that were removed while the current Address Lookup stream runs. A result
+    /// of that stream can be older than the removal.
+    removed_in_lookup: std::collections::HashSet<transports::Addr>,
+    /// When the last Address Lookup ended.
+    lookup_ended: Option<Instant>,
+    /// When to run the Address Lookup that a pause deferred.
+    lookup_due: Option<Instant>,
+    initials: VecDeque<SentInitial>,
+    /// The window that the first resend of the next Initial takes.
+    next_window: usize,
+
+    /// The removed addresses to which a connection still has a path, because it had no other
+    /// established one. No path selection takes them.
+    removed_kept: std::collections::HashSet<transports::Addr>,
+
+    /// The custom paths that broke, for each connection and address.
+    reopens: std::collections::HashMap<(ConnId, transports::Addr), Reopen>,
+}
+
+/// The reopen of a custom path that broke.
+#[derive(Debug, Clone, Copy)]
+struct Reopen {
+    /// When the last one was due.
+    at: Instant,
+    /// How many came in a row.
+    count: u32,
+    /// The one that is due at `at` did not run yet.
+    pending: bool,
 }
 
 impl RemoteStateActor {
@@ -175,8 +237,7 @@ impl RemoteStateActor {
     pub(super) fn new(
         endpoint_id: EndpointId,
         local_direct_addrs: n0_watcher::Direct<BTreeSet<DirectAddr>>,
-        relay_mapped_addrs: AddrMap<(RelayUrl, EndpointId), RelayMappedAddr>,
-        custom_mapped_addrs: AddrMap<CustomAddr, CustomMappedAddr>,
+        mapped_addrs: MappedAddrs,
         metrics: Arc<SocketMetrics>,
         address_lookup: AddressLookupServices,
         path_selector: Arc<dyn PathSelector>,
@@ -187,8 +248,7 @@ impl RemoteStateActor {
                 endpoint_id,
                 metrics: metrics.clone(),
                 local_direct_addrs,
-                relay_mapped_addrs,
-                custom_mapped_addrs,
+                mapped_addrs,
                 address_lookup,
                 connections_close: Default::default(),
                 path_events: Default::default(),
@@ -197,8 +257,18 @@ impl RemoteStateActor {
                 last_holepunch: None,
                 selected_path: Default::default(),
                 scheduled_holepunch: None,
+                rerun_holepunch: false,
                 scheduled_open_path: None,
                 pending_open_paths: VecDeque::new(),
+                unarmed_paths: Default::default(),
+                pending_opens: Default::default(),
+                removed_in_lookup: Default::default(),
+                lookup_ended: None,
+                lookup_due: None,
+                initials: Default::default(),
+                next_window: 0,
+                removed_kept: Default::default(),
+                reopens: Default::default(),
                 address_lookup_stream: None,
                 path_selector,
             },
@@ -232,10 +302,6 @@ impl RemoteStateActor {
     }
 
     /// Runs the main loop of the actor.
-    ///
-    /// Note that the actor uses async handlers for tasks from the main loop.  The actor is
-    /// not processing items from the inbox while waiting on any async calls.  So some
-    /// discipline is needed to not turn pending for a long time.
     async fn run(
         mut self,
         initial_msgs: Vec<RemoteStateMessage>,
@@ -243,8 +309,9 @@ impl RemoteStateActor {
         shutdown_token: CancellationToken,
     ) -> (EndpointId, Vec<RemoteStateMessage>) {
         trace!("actor started");
+        let mut send_tasks = new_send_tasks();
         for msg in initial_msgs {
-            self.handle_message(msg).await;
+            self.handle_message(msg, &mut send_tasks);
         }
         let idle_timeout = time::sleep(ACTOR_MAX_IDLE_TIMEOUT);
         n0_future::pin!(idle_timeout);
@@ -263,6 +330,17 @@ impl RemoteStateActor {
                 None => MaybeFuture::None,
             };
             n0_future::pin!(scheduled_hp);
+            let reopens = self.state.reopens.values().filter(|r| r.pending);
+            let scheduled_reopen = match reopens.map(|r| r.at).min() {
+                Some(when) => MaybeFuture::Some(time::sleep_until(when)),
+                None => MaybeFuture::None,
+            };
+            n0_future::pin!(scheduled_reopen);
+            let deferred_lookup = match self.state.lookup_due {
+                Some(when) => MaybeFuture::Some(time::sleep_until(when)),
+                None => MaybeFuture::None,
+            };
+            n0_future::pin!(deferred_lookup);
             if !self.is_idle(&inbox) {
                 idle_timeout
                     .as_mut()
@@ -276,12 +354,12 @@ impl RemoteStateActor {
                     trace!("actor cancelled");
                     break;
                 }
+                Some(()) = send_tasks.next(), if !send_tasks.is_empty() => {}
                 msg = inbox.recv() => {
                     match msg {
                         Some(msg) => {
-                            // A handshake in flight has no registered connection yet, so
-                            // its traffic must keep the actor alive: the actor's shutdown
-                            // evicts the mapped address that noq still sends to.
+                            // A handshake in flight has no connection yet, so its datagrams keep
+                            // the actor: the end of the actor frees the addr that noq sends to.
                             if matches!(
                                 msg,
                                 RemoteStateMessage::SendDatagram(..)
@@ -291,7 +369,7 @@ impl RemoteStateActor {
                                     .as_mut()
                                     .reset(Instant::now() + ACTOR_MAX_IDLE_TIMEOUT);
                             }
-                            self.handle_message(msg).await
+                            self.handle_message(msg, &mut send_tasks)
                         }
                         None => break,
                     }
@@ -301,6 +379,17 @@ impl RemoteStateActor {
                 }
                 Some((id, evt)) = self.state.addr_events.next() => {
                     trace!(?id, ?evt, "remote addrs updated, triggering holepunching");
+                    if let Ok(n0_nat_traversal::Event::AddressAdded(_)) = &evt
+                        && let Some(cs) = self.connections.get(&id)
+                        && let Some(c) = cs.handle.upgrade()
+                        && c.side().is_client()
+                        && self.state.evict_pending_relay(id, cs, &c)
+                    {
+                        self.state.last_holepunch = None;
+                        self.state.rerun_holepunch = true;
+                        self.state.scheduled_holepunch =
+                            Some(Instant::now() + EVICTION_ROUND_DELAY);
+                    }
                     self.trigger_holepunching();
                 }
                 Some((conn_id, closed)) = self.state.connections_close.next(), if !self.state.connections_close.is_empty() => {
@@ -323,13 +412,25 @@ impl RemoteStateActor {
                         self.open_path_on_all_conns(&addr);
                     }
                 }
+                _ = &mut deferred_lookup => {
+                    self.state.lookup_due = None;
+                    self.state.trigger_address_lookup();
+                }
+                _ = &mut scheduled_reopen => {
+                    self.reopen_custom_paths();
+                }
                 _ = &mut scheduled_hp => {
                     trace!("triggering scheduled holepunching");
                     self.state.scheduled_holepunch = None;
+                    if std::mem::take(&mut self.state.rerun_holepunch) {
+                        self.state.last_holepunch = None;
+                    }
                     self.trigger_holepunching();
                 }
                 Some(item) = maybe_next(self.state.address_lookup_stream.as_mut()), if self.state.address_lookup_stream.is_some() => {
-                    self.state.handle_address_lookup_item(item);
+                    for addr in self.state.handle_address_lookup_item(item) {
+                        self.open_looked_up_path(&addr);
+                    }
                 }
                 _ = check_connections.tick() => {
                     self.check_connections();
@@ -364,23 +465,30 @@ impl RemoteStateActor {
     }
 
     /// Handles an actor message.
-    ///
-    /// Error returns are fatal and kill the actor.
     #[instrument(skip(self))]
-    async fn handle_message(&mut self, msg: RemoteStateMessage) {
-        // trace!("handling message");
+    fn handle_message(
+        &mut self,
+        msg: RemoteStateMessage,
+        send_tasks: &mut FuturesUnorderedBounded<Boxed<()>>,
+    ) {
         match msg {
             RemoteStateMessage::SendDatagram(sender, transmit) => {
-                self.state.handle_msg_send_datagram(sender, transmit).await;
+                self.state
+                    .handle_msg_send_datagram(sender, transmit, send_tasks);
             }
-            RemoteStateMessage::AddConnection(handle, path_idle_timeout, tx) => {
-                self.handle_msg_add_connection(handle, path_idle_timeout, tx);
+            RemoteStateMessage::AddConnection(handle, tx) => {
+                self.handle_msg_add_connection(handle, tx);
             }
             RemoteStateMessage::ResolveRemote(addrs, tx) => {
-                self.state.handle_msg_resolve_remote(addrs, tx);
+                // Open the address on the connections that exist. A failed open uses a path
+                // id of each connection for good, so only a full connection retries it.
+                for addr in self.state.handle_msg_resolve_remote(addrs, tx) {
+                    self.open_path_on_all_conns(&addr);
+                }
             }
             RemoteStateMessage::RemoveAddrs(addrs, tx) => {
-                self.handle_msg_remove_addrs(addrs, tx);
+                self.handle_msg_remove_addrs(addrs);
+                tx.send(()).ok();
             }
             RemoteStateMessage::RemoteInfo(tx) => {
                 let addrs = self.state.paths.to_remote_addrs();
@@ -389,6 +497,22 @@ impl RemoteStateActor {
                     addrs,
                 };
                 tx.send(info).ok();
+            }
+            #[cfg(all(test, feature = "unstable-custom-transports"))]
+            RemoteStateMessage::PendingRelayOpens(tx) => {
+                let pending = self
+                    .state
+                    .pending_opens
+                    .iter()
+                    .filter(|((conn_id, path_id), addr)| {
+                        addr.is_relay()
+                            && self
+                                .connections
+                                .get(conn_id)
+                                .is_some_and(|conn| !conn.paths.contains_key(path_id))
+                    })
+                    .count();
+                tx.send(pending).ok();
             }
             RemoteStateMessage::NetworkChange { is_major } => {
                 self.handle_msg_network_change(is_major);
@@ -402,7 +526,6 @@ impl RemoteStateActor {
     fn handle_msg_add_connection(
         &mut self,
         conn: noq::Connection,
-        path_idle_timeout: Duration,
         tx: oneshot::Sender<PathStateReceiver>,
     ) {
         let (path_state_sender, path_state_receiver) = PathStateSender::new();
@@ -433,20 +556,9 @@ impl RemoteStateActor {
                 path_state: path_state_sender,
                 paths: Default::default(),
                 closing: Default::default(),
-                path_idle_timeout,
                 has_been_direct: false,
             })
             .into_mut();
-
-        // habilis-network patch (Initial fan-out, part 3): the mirror case of the
-        // learn-time hook — this connection may have been created *after* a
-        // custom-transport address was learned, and born on the relay path
-        // that won the handshake race. Queue the book's custom addresses so
-        // the client opens them on it; see `schedule_open_learned_paths`.
-        {
-            let known: Vec<transports::Addr> = self.state.paths.addrs().cloned().collect();
-            self.state.schedule_open_learned_paths(known.iter());
-        }
 
         // Store PathId(0), set path_status and select best path, check if holepunching
         // is needed.
@@ -454,7 +566,6 @@ impl RemoteStateActor {
             let path_remote = self
                 .state
                 .register_and_configure_path(conn_id, conn_state, &path);
-            conn_state.update_path_idle_timeouts(&conn);
 
             if let Some(path_remote) = path_remote
                 && !path_remote.is_relay()
@@ -474,6 +585,22 @@ impl RemoteStateActor {
                         .open_path_on_conn(conn_id, conn_state, &conn, &open_addr);
                 }
             }
+
+            // Nothing else opens a custom address on a new connection: its Initial goes to the
+            // selected path only. A direct pair keeps it as a backup.
+            if conn.side().is_client() {
+                let custom = self
+                    .state
+                    .paths
+                    .latest_custom_addrs()
+                    .into_iter()
+                    .map(|addr| transports::FourTuple::from_remote(addr.clone()))
+                    .collect::<Vec<_>>();
+                for open_addr in custom {
+                    self.state
+                        .open_path_on_conn(conn_id, conn_state, &conn, &open_addr);
+                }
+            }
         }
         self.trigger_holepunching();
         self.select_path();
@@ -481,25 +608,45 @@ impl RemoteStateActor {
     }
 
     /// Handles [`RemoteStateMessage::RemoveAddrs`].
-    fn handle_msg_remove_addrs(&mut self, addrs: BTreeSet<TransportAddr>, tx: oneshot::Sender<()>) {
+    fn handle_msg_remove_addrs(&mut self, addrs: BTreeSet<TransportAddr>) {
         let addrs: Vec<_> = to_transports_addr(self.state.endpoint_id, addrs).collect();
+        let removed = |tuple: &transports::FourTuple| addrs.contains(&tuple.remote());
+
         for addr in &addrs {
             self.state.paths.remove(addr);
         }
-        for conn_state in self.connections.values() {
+        if self.state.address_lookup_stream.is_some() {
+            self.state.removed_in_lookup.extend(addrs.iter().cloned());
+        }
+        self.state.pending_open_paths.retain(|addr| !removed(addr));
+        if self.state.selected_path.as_ref().is_some_and(removed) {
+            self.state.selected_path = None;
+        }
+
+        for (conn_id, conn_state) in self.connections.iter_mut() {
             let Some(conn) = conn_state.handle.upgrade() else {
                 continue;
             };
-            for (path_id, network_path) in &conn_state.paths {
-                if addrs.contains(&network_path.remote())
-                    && let Some(path) = conn.path(*path_id)
-                {
-                    // Refused for the last path of the connection, which stays.
-                    path.close().ok();
-                }
+            // An open that is not established yet would bring the address back if the remote
+            // answered it.
+            let pending = self
+                .state
+                .pending_opens
+                .iter()
+                .filter(|((id, path_id), addr)| {
+                    id == conn_id && removed(addr) && !conn_state.paths.contains_key(path_id)
+                })
+                .map(|((_, path_id), _)| *path_id)
+                .collect::<Vec<_>>();
+            for path_id in pending {
+                close_path(*conn_id, conn_state, &conn, path_id);
             }
+            let kept = close_established(*conn_id, conn_state, &conn, removed);
+            self.state.removed_kept.extend(kept);
         }
-        tx.send(()).ok();
+        self.state.drop_unwanted_reopens();
+        self.forget_unused_removed();
+        self.select_path();
     }
 
     /// Handles [`RemoteStateMessage::NetworkChange`].
@@ -532,13 +679,26 @@ impl RemoteStateActor {
             reason=?closed.reason,
         );
 
+        self.state.unarmed_paths.retain(|(id, _), _| *id != conn_id);
+        self.state.pending_opens.retain(|(id, _), _| *id != conn_id);
+        self.state.reopens.retain(|(id, _), _| *id != conn_id);
         if let Some(conn_state) = self.connections.remove(&conn_id) {
             self.state.metrics.num_conns_closed.inc();
             conn_state.path_state.close(closed);
         }
+        self.forget_unused_removed();
         if self.connections.is_empty() {
             trace!("last connection closed - clearing selected_path");
             self.state.selected_path = None;
+        } else if let Some(selected) = self.state.selected_path.as_ref().map(|p| p.remote())
+            && !self
+                .connections
+                .values()
+                .any(|conn| conn.live_paths().any(|(_, a)| a.remote() == selected))
+        {
+            trace!("no connection has the selected path any more - clearing selected_path");
+            self.state.selected_path = None;
+            self.select_path();
         }
     }
 
@@ -639,6 +799,10 @@ impl RemoteStateActor {
         trace!("path event");
         match event {
             NoqPathEvent::Established { id: path_id, .. } => {
+                // The event can be older than the close of the path.
+                if conn_state.closing.contains(&path_id) {
+                    return;
+                }
                 let Some(path) = conn.path(path_id) else {
                     trace!("path open event for unknown path");
                     return;
@@ -646,20 +810,39 @@ impl RemoteStateActor {
 
                 self.state
                     .register_and_configure_path(conn_id, conn_state, &path);
-                conn_state.update_path_idle_timeouts(&conn);
+                // A removed path that stayed because it was the only one can close now.
+                let kept = &self.state.removed_kept;
+                if !kept.is_empty() {
+                    close_established(conn_id, conn_state, &conn, |tuple| {
+                        kept.contains(&tuple.remote())
+                    });
+                    self.forget_unused_removed();
+                }
                 self.select_path();
             }
             NoqPathEvent::Abandoned { id, reason, .. } => {
+                self.state.unarmed_paths.remove(&(conn_id, id));
+                let pending = self.state.pending_opens.remove(&(conn_id, id));
                 // Remove abandoned path from the conn state.
-                let Some(network_path) = conn_state.remove_path(&id, &conn) else {
+                let removed = conn_state.remove_path(&id, &conn);
+                // A custom path that broke is opened again. noq replaces it after a network
+                // change, but with an idle timer, and the server can open no path.
+                if conn.side().is_client()
+                    && broke(&reason)
+                    && let Some(addr) = removed.as_ref().or(pending.as_ref())
+                    && custom_transport(addr).is_some()
+                {
+                    self.state.schedule_reopen(conn_id, addr.remote());
+                }
+                let Some(network_path) = removed else {
                     debug!(%id, "path not in path_id_map");
                     return;
                 };
-                conn_state.update_path_idle_timeouts(&conn);
 
-                // We track all known remote addresses for the peer in `State::paths`. The paths are tracked
-                // by remote address only (we ignore the local IP). Therefore, we mark a remote addr as abandoned
-                // in the remote-global state only once no connections have any path to that remote addr.
+                // We track all known remote addresses for the peer in `State::paths`. The
+                // paths are tracked by remote address only (we ignore the local
+                // IP). Therefore, we mark a remote addr as abandoned in the remote-global
+                // state only once no connections have any path to that remote addr.
                 if !conn_state
                     .paths
                     .values()
@@ -678,11 +861,13 @@ impl RemoteStateActor {
                     ?reason
                 );
 
+                self.forget_unused_removed();
+
                 // If the remote closed our selected path, select a new one.
                 self.select_path();
             }
             NoqPathEvent::Discarded { id, path_stats, .. } => {
-                debug!(%conn_id, path_id = %id, ?path_stats, "path discarded");
+                trace!(%id, ?path_stats, "path discarded");
             }
             NoqPathEvent::RemoteStatus { .. } | NoqPathEvent::ObservedAddr { .. } => {
                 // Nothing to do for these events.
@@ -693,6 +878,38 @@ impl RemoteStateActor {
                 // know how to handle.
                 #[cfg(test)]
                 panic!("Unhandled path event: {event:?}");
+            }
+        }
+    }
+
+    /// Opens each custom path that is due.
+    fn reopen_custom_paths(&mut self) {
+        self.state.drop_unwanted_reopens();
+        let now = Instant::now();
+        let mut due = Vec::new();
+        for (key, reopen) in &mut self.state.reopens {
+            if reopen.pending && reopen.at <= now {
+                reopen.pending = false;
+                due.push(key.clone());
+            }
+        }
+        for (conn_id, addr) in due {
+            let Some(conn_state) = self.connections.get(&conn_id) else {
+                continue;
+            };
+            let Some(conn) = conn_state.handle.upgrade() else {
+                continue;
+            };
+            let addr = transports::FourTuple::from_remote(addr);
+            // A newer address of the transport replaces this one.
+            let replaced = self.state.pending_opens.iter().any(|((id, _), other)| {
+                *id == conn_id
+                    && *other != addr
+                    && custom_transport(other) == custom_transport(&addr)
+            });
+            if !replaced {
+                self.state
+                    .open_path_on_conn(conn_id, conn_state, &conn, &addr);
             }
         }
     }
@@ -711,12 +928,10 @@ impl RemoteStateActor {
 
         if let Some(addr) = selected_addr
             && self.state.selected_path.as_ref() != Some(&addr)
+            // The last path of a connection can run to a removed address. A dial must not.
+            && !self.state.removed_kept.contains(&addr.remote())
         {
             let prev_remote = self.state.selected_path.replace(addr.clone());
-            if left_ip(prev_remote.as_ref(), &addr) {
-                let known: Vec<transports::Addr> = self.state.paths.addrs().cloned().collect();
-                self.state.schedule_open_learned_paths(known.iter());
-            }
             event!(
                 target: "iroh::_events::path::selected",
                 Level::DEBUG,
@@ -740,8 +955,9 @@ impl RemoteStateActor {
     /// - Sets the selected path to [`PathStatus::Available`]
     fn apply_selected_path(&mut self) {
         let Some(selected) = self.state.selected_path.clone() else {
-            // We can't open the selected path on all paths if we don't have one yet.
-            // And we can't close all "unselected" paths either, because we don't know which one is selected.
+            // We can't open the selected path on all paths if we don't have one yet.  And
+            // we can't close all "unselected" paths either, because we don't know which one
+            // is selected.
             return;
         };
 
@@ -754,7 +970,8 @@ impl RemoteStateActor {
             self.state
                 .open_path_on_conn(*conn_id, conn_state, &conn, &selected);
 
-            for (path_id, path_remote) in conn_state.paths.iter() {
+            let mut live_ip_paths = conn_state.live_paths().filter(|(_, a)| a.is_ip()).count();
+            for (path_id, path_fourtuple) in conn_state.paths.iter() {
                 if conn_state.closing.contains(path_id) {
                     continue;
                 }
@@ -768,47 +985,90 @@ impl RemoteStateActor {
                 // to avoid the client and server independently closing different paths
                 // and racing to abandon the last one.
                 if conn.side().is_client()
-                    && path_remote.is_ip()
-                    && path_remote != &selected
-                    && conn_state
-                        .paths
-                        .iter()
-                        .filter(|(id, a)| a.is_ip() && !conn_state.closing.contains(*id))
-                        .count()
-                        > 1
+                    && path_fourtuple.is_ip()
+                    && path_fourtuple != &selected
+                    && live_ip_paths > 1
                 {
-                    trace!(?path_remote, %conn_id, %path_id, "closing direct path");
-                    match path.close() {
+                    trace!(?path_fourtuple, %conn_id, %path_id, "closing direct path");
+                    let closed = match path.close() {
                         Err(noq_proto::ClosePathError::MultipathNotNegotiated) => {
                             error!("multipath not negotiated");
+                            false
                         }
                         Err(noq_proto::ClosePathError::LastOpenPath) => {
                             error!("could not close last open path");
+                            false
                         }
-                        Err(noq_proto::ClosePathError::ClosedPath) => {
-                            // We already closed this.
-                            conn_state.closing.insert(*path_id);
-                        }
-                        Ok(()) => {
-                            conn_state.closing.insert(*path_id);
-                        }
+                        // We already closed this.
+                        Err(noq_proto::ClosePathError::ClosedPath) => true,
+                        Ok(()) => true,
+                    };
+                    // A refused close gets no Abandoned event, and the path stays in use.
+                    if closed {
+                        conn_state.closing.insert(*path_id);
+                        live_ip_paths -= 1;
+                        continue;
                     }
-                    continue;
                 }
 
-                // Set path status: The selected path becomes Available, all other paths become Backup.
-                self.state.set_path_status(*conn_id, &path, path_remote);
+                // Set path status: The selected path becomes Available, all other paths
+                // become Backup.
+                self.state.set_path_status(*conn_id, &path, path_fourtuple);
             }
-
-            conn_state.update_path_idle_timeouts(&conn);
 
             // Record the new selected path in the path watcher.
             conn_state.path_state.record_selected(&selected);
         }
     }
 
+    /// Forgets each removed address to which no connection has a path any more.
+    fn forget_unused_removed(&mut self) {
+        let connections = &self.connections;
+        self.state.removed_kept.retain(|addr| {
+            connections
+                .values()
+                .any(|conn| conn.live_paths().any(|(_, a)| a.remote() == *addr))
+        });
+    }
+
     fn open_path_on_all_conns(&mut self, open_addr: &transports::FourTuple) {
         for (conn_id, conn_state) in self.connections.iter() {
+            let Some(conn) = conn_state.handle.upgrade() else {
+                continue;
+            };
+            self.state
+                .open_path_on_conn(*conn_id, conn_state, &conn, open_addr);
+        }
+    }
+
+    /// Opens an address of a lookup result on each connection that does not have it and does not
+    /// wait for it. It does not replace a custom path that a connection has or waits for.
+    fn open_looked_up_path(&mut self, open_addr: &transports::FourTuple) {
+        let transport = custom_transport(open_addr);
+        for (conn_id, conn_state) in self.connections.iter() {
+            let taken = transport.is_some()
+                && (conn_state
+                    .live_paths()
+                    .any(|(_, addr)| custom_transport(addr) == transport)
+                    || self.state.pending_opens.iter().any(|((id, _), addr)| {
+                        id == conn_id && custom_transport(addr) == transport
+                    }));
+            if taken {
+                continue;
+            }
+            let waits = self
+                .state
+                .pending_opens
+                .iter()
+                .any(|((id, _), addr)| id == conn_id && addr == open_addr)
+                || self
+                    .state
+                    .reopens
+                    .get(&(*conn_id, open_addr.remote()))
+                    .is_some_and(|reopen| reopen.pending);
+            if waits {
+                continue;
+            }
             let Some(conn) = conn_state.handle.upgrade() else {
                 continue;
             };
@@ -855,12 +1115,73 @@ impl RemoteStateActor {
     }
 }
 
+fn new_send_tasks() -> FuturesUnorderedBounded<Boxed<()>> {
+    FuturesUnorderedBounded::new(MAX_DATAGRAM_SEND_TASKS + RESERVED_COPY_TASKS)
+}
+
+fn send_task(
+    sender: Box<TransportsSender>,
+    transmit: OwnedTransmit,
+    targets: SmallVec<[transports::FourTuple; 8]>,
+) -> Boxed<()> {
+    Box::pin(
+        async move {
+            if time::timeout(
+                DATAGRAM_SEND_TIMEOUT,
+                send_datagram_to_targets(sender, transmit, targets),
+            )
+            .await
+            .is_err()
+            {
+                debug!("Datagram send timed out");
+            }
+        }
+        .instrument(Span::current()),
+    )
+}
+
+/// Whether a datagram starts with a QUIC version 1 Initial packet.
+fn is_initial(datagram: &[u8]) -> bool {
+    // Long header bit, and packet type 0. The fixed bit can be greased.
+    datagram.first().is_some_and(|first| first & 0xb0 == 0x80)
+}
+
 impl State {
+    /// Returns `None` for an Initial that leaves for the first time. When noq got no answer and
+    /// sends it again, returns which window of the addresses the copies go to.
+    ///
+    /// Each resend takes the next window, so that each address gets a copy. The count goes on
+    /// in the next Initial: a caller can give up on a dial before it reached each window.
+    fn resend_window(&mut self, datagram: &[u8]) -> Option<usize> {
+        // long header: 1 byte of flags, 4 of version, 1 of length, then the destination id
+        let len = usize::from(*datagram.get(5)?);
+        let id = datagram.get(6..6 + len)?;
+        let Some(initial) = self.initials.iter_mut().find(|initial| initial.id == id) else {
+            if self.initials.len() == MAX_REMEMBERED_INITIALS {
+                self.initials.pop_front();
+            }
+            self.initials.push_back(SentInitial {
+                id: id.to_vec(),
+                left: Instant::now(),
+                window: None,
+            });
+            return None;
+        };
+        if initial.left.elapsed() >= INITIAL_SENT_AGAIN_AFTER {
+            let window = initial.window.map_or(self.next_window, |last| last + 1);
+            initial.window = Some(window);
+            initial.left = Instant::now();
+            self.next_window = self.next_window.max(window + 1);
+        }
+        initial.window
+    }
+
     /// Handles [`RemoteStateMessage::SendDatagram`].
-    async fn handle_msg_send_datagram(
+    fn handle_msg_send_datagram(
         &mut self,
-        mut sender: Box<TransportsSender>,
+        sender: Box<TransportsSender>,
         transmit: OwnedTransmit,
+        send_tasks: &mut FuturesUnorderedBounded<Boxed<()>>,
     ) {
         // Sending datagrams might fail, e.g. because we don't have the right transports set
         // up to handle sending this owned transmit to.
@@ -868,16 +1189,45 @@ impl State {
         // though we might not have a relay transport or ip-capable transport set up.
         // So these errors must not be fatal for this actor (or even this operation).
 
-        // habilis-network patch (Initial fan-out): Initials always fan out to every
-        // known path, even when a path is already selected. The selected-only
-        // fast path starved custom-transport paths permanently: signalling
-        // over the relay leaves the relay *selected* for the remote, a later
-        // dial then sends its Initial to the relay alone, and — since live
-        // connections only ever gain new paths through IP holepunching — the
-        // custom transport (e.g. a negotiated WebRTC session) never becomes a
-        // path on any connection. Initials are rare and tiny, so the fan-out
-        // costs nothing measurable.
-        {
+        let mut copies = SmallVec::new();
+        let initial = is_initial(&transmit.contents);
+        let window = initial
+            .then(|| self.resend_window(&transmit.contents))
+            .flatten();
+        let sent_again = window.is_some();
+        let targets = if let Some(addr) = self.selected_path.as_ref() {
+            trace!(?addr, "sending datagram to selected path");
+
+            // TODO(Frando): We might want to include a local IP here in the future, if we confidently
+            // know that it is the correct one.
+            // See https://github.com/n0-computer/iroh/issues/4280.
+            let targets = smallvec![transports::FourTuple::from_remote(addr.remote())];
+            // The remote can have come back on another address while the selected one is dead:
+            // then noq sends the Initial again. A relay link can be dead while it is still
+            // selected, so the custom address gets the first one too.
+            if sent_again || (initial && addr.remote().is_relay()) {
+                if sent_again {
+                    trace!("no answer to the Initial, copying it to other addresses");
+                } else {
+                    trace!("copying the Initial to the custom addresses");
+                }
+                let selected = addr.remote();
+                let local = self.local_direct_addrs.peek();
+                let wanted = |addr: &transports::Addr| match addr {
+                    transports::Addr::Custom(_) => *addr != selected,
+                    transports::Addr::Ip(ip) => {
+                        sent_again && *addr != selected && !local.iter().any(|a| a.addr == *ip)
+                    }
+                    transports::Addr::Relay(..) => sent_again && *addr != selected,
+                };
+                copies.extend(
+                    self.paths
+                        .newest_addrs(window.unwrap_or(0), wanted)
+                        .map(|addr| transports::FourTuple::from_remote(addr.clone())),
+                );
+            }
+            targets
+        } else {
             trace!(
                 paths = ?self.paths.addrs().collect::<Vec<_>>(),
                 "sending datagram to all known paths",
@@ -886,6 +1236,7 @@ impl State {
                 warn!("Cannot send datagrams: No paths to remote endpoint known");
             }
 
+            let mut targets = SmallVec::new();
             for addr in self.paths.addrs() {
                 // We never want to send to our local addresses.
                 // The local address set is updated in the main loop so we can use `peek` here.
@@ -901,60 +1252,80 @@ impl State {
                 // TODO(Frando): We might want to include a local IP here in the future, if we confidently
                 // know that it is the correct one.
                 // See https://github.com/n0-computer/iroh/issues/4280.
-                } else if let Err(err) = send_datagram(
-                    &mut sender,
-                    transports::FourTuple::from_remote(addr.clone()),
-                    transmit.clone(),
-                )
-                .await
-                {
-                    debug!(?addr, "failed to send datagram: {err:#}");
+                } else {
+                    targets.push(transports::FourTuple::from_remote(addr.clone()));
                 }
             }
             // This message is received *before* a connection is added.  So we do
             // not yet have a connection to holepunch.  Instead we trigger
             // holepunching when AddConnection is received.
+            targets
+        };
+
+        if targets.is_empty() {
+            return;
+        }
+        if !copies.is_empty()
+            && send_tasks
+                .try_push(send_task(sender.clone(), transmit.clone(), copies))
+                .is_err()
+        {
+            debug!("dropping the copy of an Initial: send task limit reached");
+        }
+        if send_tasks.len() >= MAX_DATAGRAM_SEND_TASKS
+            || send_tasks
+                .try_push(send_task(sender, transmit, targets))
+                .is_err()
+        {
+            debug!("dropping datagram: send task limit reached");
         }
     }
 
-    /// Handles [`RemoteStateMessage::ResolveRemote`].
+    /// Handles [`RemoteStateMessage::ResolveRemote`]. Returns the addresses to open: each
+    /// custom and each relay address that the dial names.
     fn handle_msg_resolve_remote(
         &mut self,
         addrs: BTreeSet<TransportAddr>,
         tx: oneshot::Sender<Result<(), AddressLookupFailed>>,
-    ) {
+    ) -> Vec<transports::FourTuple> {
         let addrs: Vec<_> = to_transports_addr(self.endpoint_id, addrs).collect();
-        // habilis-network patch (Initial fan-out, part 3): see `schedule_open_learned_paths`.
-        self.schedule_open_learned_paths(addrs.iter());
+        let to_open = addrs
+            .iter()
+            .filter(|addr| !matches!(addr, transports::Addr::Ip(_)))
+            .map(|addr| transports::FourTuple::from_remote(addr.clone()))
+            .collect();
+        for addr in &addrs {
+            self.removed_in_lookup.remove(addr);
+            self.removed_kept.remove(addr);
+        }
         self.paths.insert_multiple(addrs.into_iter(), Source::App);
         self.paths.resolve_remote(tx);
         // Start Address Lookup if we have no selected path.
         self.trigger_address_lookup();
+        to_open
     }
 
     /// Triggers Address Lookup for the remote endpoint, if needed.
     ///
-    /// Does not start Address Lookup if we have a selected path or if Address Lookup is
-    /// currently running.
+    /// Does not start Address Lookup while one is running, or if the selected path is IP or
+    /// custom. A selected relay does not stop it: the lookup can know a better address. It then
+    /// starts at most once in [`LOOKUP_PAUSE`]: a call inside the pause runs it at the end.
     fn trigger_address_lookup(&mut self) {
         if self.address_lookup_stream.is_some() {
             return;
         }
-        // habilis-network patch (Initial fan-out, part 2): a *relay*-selected path
-        // must not suppress Address Lookup. Signalling over the relay leaves
-        // the relay selected for the remote; skipping the lookup then means
-        // an address registered later — a custom-transport address for a
-        // negotiated WebRTC session, say — is never discovered, the Initial
-        // fan-out has nothing better to fan to, and the connection is pinned
-        // to the relay for as long as the pair lives. A non-relay selected
-        // path still suppresses the lookup, as before.
-        if self
-            .selected_path
-            .as_ref()
-            .is_some_and(|selected| !selected.remote().is_relay())
-        {
-            return;
+        if let Some(selected) = &self.selected_path {
+            if !selected.remote().is_relay() {
+                return;
+            }
+            if let Some(ended) = self.lookup_ended
+                && ended.elapsed() < LOOKUP_PAUSE
+            {
+                self.lookup_due = Some(ended + LOOKUP_PAUSE);
+                return;
+            }
         }
+        self.lookup_due = None;
         let stream = self.address_lookup.resolve(self.endpoint_id);
         let stream = stream.filter_map(|item| match item {
             // We don't care about errors from individual services, we just continue.
@@ -970,15 +1341,19 @@ impl State {
     /// Handles an address lookup result.
     ///
     /// All address lookup results end up being sent here. It takes care of updating the
-    /// [`RemotePathState`] with the results.
+    /// [`RemotePathState`] with the results. Returns the addresses to open: each custom and
+    /// each relay address of the item.
     fn handle_address_lookup_item(
         &mut self,
         item: Option<Result<AddressLookupItem, AddressLookupFailed>>,
-    ) {
+    ) -> Vec<transports::FourTuple> {
+        let mut to_open = Vec::new();
         match item {
             None => {
                 self.paths.address_lookup_finished(Ok(()));
                 self.address_lookup_stream = None;
+                self.lookup_ended = Some(Instant::now());
+                self.removed_in_lookup.clear();
             }
             Some(Err(err)) => {
                 if let AddressLookupFailed::NoServiceConfigured { .. } = err {
@@ -988,6 +1363,8 @@ impl State {
                 }
                 self.paths.address_lookup_finished(Err(err));
                 self.address_lookup_stream = None;
+                self.lookup_ended = Some(Instant::now());
+                self.removed_in_lookup.clear();
             }
             Some(Ok(item)) => {
                 if item.endpoint_id() != self.endpoint_id {
@@ -999,16 +1376,21 @@ impl State {
                     let source = Source::AddressLookup {
                         name: item.provenance().to_string(),
                     };
-                    let addrs: Vec<_> =
+                    let addrs =
                         to_transports_addr(self.endpoint_id, item.into_endpoint_addr().addrs)
-                            .collect();
-                    // habilis-network patch (Initial fan-out, part 3): see
-                    // `schedule_open_learned_paths`.
-                    self.schedule_open_learned_paths(addrs.iter());
+                            .filter(|addr| !self.removed_in_lookup.contains(addr))
+                            .collect::<Vec<_>>();
+                    for addr in &addrs {
+                        self.removed_kept.remove(addr);
+                        if !matches!(addr, transports::Addr::Ip(_)) {
+                            to_open.push(transports::FourTuple::from_remote(addr.clone()));
+                        }
+                    }
                     self.paths.insert_multiple(addrs.into_iter(), source);
                 }
             }
         }
+        to_open
     }
 
     /// Unconditionally perform holepunching.
@@ -1061,15 +1443,19 @@ impl State {
     ///
     /// This inserts the path in the [`ConnectionState`] and [`Self::paths`].
     ///
-    /// It configures the path with the correct path status (see [`Self::set_path_status`]).
-    /// The idle timeout of the path is set by [`ConnectionState::update_path_idle_timeouts`].
+    /// It configures the path with the correct path status (see [`Self::set_path_status`]),
+    /// and applies path-type-specific settings:
+    /// Relay paths get a longer idle timeout to accommodate transparent reconnection
+    /// by the relay actor (see [`RELAY_PATH_MAX_IDLE_TIMEOUT`]).
     fn register_and_configure_path(
         &mut self,
         conn_id: ConnId,
         conn_state: &mut ConnectionState,
         path: &noq::Path,
     ) -> Option<transports::FourTuple> {
-        let network_path = self.transport_tuple_for_path(path)?;
+        let network_path = self
+            .mapped_addrs
+            .to_transport_tuple(&path.network_path().ok()?)?;
         event!(
             target: "iroh::_events::path::open",
             Level::DEBUG,
@@ -1078,7 +1464,24 @@ impl State {
             path_id=%path.id(),
             %network_path,
         );
+        // A path that the remote opens from a removed address makes it known again.
+        if !conn_state.paths.contains_key(&path.id()) {
+            self.removed_kept.remove(&network_path.remote());
+        }
         conn_state.add_open_path(network_path.clone(), path.id(), &self.metrics);
+        if let Some(configured) = self.unarmed_paths.remove(&(conn_id, path.id()))
+            && let Err(e) = path.set_max_idle_timeout(Some(configured))
+        {
+            debug!(?e, "failed to restore path idle timeout");
+        }
+        // A path that is established is never unarmed: the restore above is the only way out.
+        debug_assert!(!self.unarmed_paths.contains_key(&(conn_id, path.id())));
+        if network_path.is_relay()
+            && let Err(e) = path.set_max_idle_timeout(Some(RELAY_PATH_MAX_IDLE_TIMEOUT))
+        {
+            debug!(?e, "failed to set relay path idle timeout");
+        }
+
         self.set_path_status(conn_id, path, &network_path);
         self.paths
             .insert_open_path(network_path.remote(), Source::Connection);
@@ -1110,12 +1513,45 @@ impl State {
         }
     }
 
+    /// The first reopen is at once. A path that breaks again soon after it waits 1, 2, 4 ..
+    /// seconds, so that a peer or a link that breaks each new path gets few opens.
+    fn schedule_reopen(&mut self, conn_id: ConnId, addr: transports::Addr) {
+        /// A path that lived this long after its reopen starts the count again.
+        const STABLE: Duration = Duration::from_secs(10);
+        let now = Instant::now();
+        let reopen = self.reopens.entry((conn_id, addr)).or_insert(Reopen {
+            at: now,
+            count: 0,
+            pending: false,
+        });
+        if now.saturating_duration_since(reopen.at) > STABLE {
+            reopen.count = 0;
+        }
+        let delay = match reopen.count {
+            0 => Duration::ZERO,
+            n => Duration::from_secs(1 << (n - 1).min(6)).min(UPGRADE_INTERVAL),
+        };
+        *reopen = Reopen {
+            at: now + delay,
+            count: reopen.count + 1,
+            pending: true,
+        };
+        self.drop_unwanted_reopens();
+    }
+
+    /// An address that is removed or forgotten is not opened again.
+    fn drop_unwanted_reopens(&mut self) {
+        let (paths, removed) = (&self.paths, &self.removed_kept);
+        self.reopens
+            .retain(|(_, addr), _| paths.addrs().any(|a| a == addr) && !removed.contains(addr));
+    }
+
     fn open_path_on_conn(
         &mut self,
         conn_id: ConnId,
         conn_state: &ConnectionState,
         conn: &noq::Connection,
-        open_addr: &transports::FourTuple,
+        open_4tuple: &transports::FourTuple,
     ) {
         // Only the client opens paths; the server receives them via
         // QUIC frames and reacts to PathOpened events.
@@ -1123,18 +1559,49 @@ impl State {
             return;
         }
         // Already open on this connection; nothing to do.
-        if conn_state.paths.values().any(|a| a == open_addr) {
+        if conn_state.live_paths().any(|(_, a)| a == open_4tuple) {
             return;
         }
 
-        let quic_addr =
-            open_addr.to_noq_four_tuple(&self.relay_mapped_addrs, &self.custom_mapped_addrs);
-        let path_status = self.path_status_for_addr(open_addr);
+        let transport = custom_transport(open_4tuple);
+        if let Some(transport) = transport {
+            self.give_up_pending_custom(conn_id, conn_state, conn, transport, open_4tuple);
+        }
 
-        let fut = conn.open_path_ensure(quic_addr, path_status);
+        let mapped_4tuple = self.mapped_addrs.to_mapped_tuple(open_4tuple);
+        let path_status = self.path_status_for_addr(open_4tuple);
+
+        let fut = conn.open_path_ensure(mapped_4tuple, path_status);
         match fut.path_id() {
             Some(path_id) => {
-                debug!(%conn_id, %path_id, ?path_status, "opening new path");
+                // noq answers with the path that has this address already, as the path of the
+                // dial. It is not new: its idle timeout stays armed.
+                if conn_state.paths.contains_key(&path_id) {
+                    trace!(%conn_id, %path_id, "the address is an established path");
+                    return;
+                }
+                trace!(%conn_id, %path_id, ?path_status, "opening new path");
+                self.pending_opens
+                    .insert((conn_id, path_id), open_4tuple.clone());
+                if transport.is_some() {
+                    let custom_opens = self
+                        .pending_opens
+                        .values()
+                        .filter(|addr| custom_transport(addr).is_some())
+                        .count();
+                    trace!(custom_opens, "custom path opened");
+                }
+                // An open that times out uses its path id for good. A custom path has no timer, so
+                // it stays pending, and the next open of the address finds it. A relay or IP open
+                // keeps its timer: a connection that joins has many dead ones, and pending opens
+                // hold every path id, so that no address that comes later can be opened.
+                if transport.is_some()
+                    && let Some(path) = conn.path(path_id)
+                    && let Ok(Some(configured)) = path.set_max_idle_timeout(None)
+                {
+                    debug_assert!(!conn_state.paths.contains_key(&path_id));
+                    self.unarmed_paths.insert((conn_id, path_id), configured);
+                }
             }
             None => {
                 let ret = now_or_never(fut);
@@ -1143,8 +1610,13 @@ impl State {
                     | Some(Err(PathError::MaxPathIdReached)) => {
                         self.scheduled_open_path =
                             Some(Instant::now() + Duration::from_millis(333));
-                        queue_open_retry(&mut self.pending_open_paths, open_addr);
-                        trace!(?open_addr, ?ret, "scheduling open_path");
+                        // The number of distinct candidate 4-tuples for a remote is
+                        // small (single digits), so `contains` is a short linear scan
+                        // and bounds the queue to that set.
+                        if !self.pending_open_paths.contains(open_4tuple) {
+                            self.pending_open_paths.push_back(open_4tuple.clone());
+                        }
+                        trace!(?open_4tuple, ?ret, "scheduling open_path");
                     }
                     _ => warn!(?ret, "Opening path failed"),
                 }
@@ -1152,66 +1624,102 @@ impl State {
         }
     }
 
-    /// habilis-network patch (Initial fan-out, part 3): queue newly learned
-    /// custom-transport and relay addresses for opening on every live connection.
-    ///
-    /// Paths are only ever opened on a live connection for the *selected*
-    /// address (`apply_selected_path`), and the selector can only select
-    /// among paths a connection already has — so an address learned *after*
-    /// the connection exists (a custom-transport address for a WebRTC
-    /// session negotiated over the relay, say) never becomes a path, the
-    /// selector never sees it, and the connection is pinned to the relay for
-    /// as long as the pair lives. Queuing the address through
-    /// `pending_open_paths` lets the client open it as a backup path; once
-    /// validated, the configured `PathSelector` can promote it.
-    ///
-    /// Custom and relay addresses only: IP addresses have the whole holepunching
-    /// machinery. A relay address is added to a new connection on `AddConnection`, but
-    /// one that is learned later (`Endpoint::add_endpoint_addr`, say) is never a path of
-    /// a connection that already exists, so a pair that was dialed before its relay was
-    /// known has no relay fallback for as long as it lives. The drain opens it on each
-    /// client connection; `open_path_on_conn` skips a connection that has the exact
-    /// address already, and a relay that moved gets a path of its own.
-    ///
-    /// Custom addresses are skipped when an IP path is already selected — holepunching
-    /// handles the pair from there. A selected custom path does not skip: another custom
-    /// transport can rank above it, and only an open path lets the selector see it. The
-    /// relay is not skipped when an IP path is selected: it is the fallback for the day
-    /// that the IP path is lost. The cost is one `Backup` relay path on each client
-    /// connection of a pair that learned its relay late, with its keep-alive.
-    ///
-    /// This makes a learned relay a path. It does not make the relay learned.
-    fn schedule_open_learned_paths<'a>(
+    /// A direct address comes when every path id of the connection is in use. A relay open that
+    /// nothing answers keeps its id until it times out, so the address has no id for 15 s. This
+    /// closes the oldest relay path that is pending and has received nothing, and gives its
+    /// address a later retry. An established path stays. A refused close keeps the path.
+    /// Returns true if it closed one.
+    fn evict_pending_relay(
         &mut self,
-        addrs: impl Iterator<Item = &'a transports::Addr>,
-    ) {
-        // An IP path that is selected skips the custom addresses (holepunching owns the pair),
-        // and not the relay: the relay is the fallback for the day that the IP path is lost.
-        let ip_selected = self
-            .selected_path
-            .as_ref()
-            .is_some_and(|selected| selected.is_ip());
-        let mut queued = false;
-        for addr in addrs {
-            if !matches!(
-                addr,
-                transports::Addr::Custom(_) | transports::Addr::Relay(..)
-            ) {
-                continue;
-            }
-            if ip_selected && matches!(addr, transports::Addr::Custom(_)) {
-                continue;
-            }
-            let four_tuple = transports::FourTuple::from_remote(addr.clone());
-            if self.pending_open_paths.contains(&four_tuple) {
-                continue;
-            }
-            debug!(?addr, "scheduling open_path for a learned address");
-            self.pending_open_paths.push_back(four_tuple);
-            queued = true;
+        conn_id: ConnId,
+        conn_state: &ConnectionState,
+        conn: &noq::Connection,
+    ) -> bool {
+        let pending = self
+            .pending_opens
+            .keys()
+            .filter(|(id, _)| *id == conn_id)
+            .count();
+        let in_use = conn_state.paths.len() + pending + conn_state.closing.len();
+        if in_use < crate::socket::MAX_MULTIPATH_PATHS as usize {
+            return false;
         }
-        if queued && self.scheduled_open_path.is_none() {
-            self.scheduled_open_path = Some(Instant::now());
+        let oldest = self
+            .pending_opens
+            .iter()
+            .filter(|((id, path_id), addr)| {
+                *id == conn_id
+                    && matches!(addr, transports::FourTuple::Relay { .. })
+                    && !conn_state.paths.contains_key(path_id)
+            })
+            .map(|((_, path_id), addr)| (*path_id, addr.clone()))
+            .min_by_key(|(path_id, _)| *path_id);
+        let Some((path_id, addr)) = oldest else {
+            return false;
+        };
+        let Some(path) = conn.path(path_id) else {
+            return false;
+        };
+        if path.stats().udp_rx.datagrams != 0 {
+            return false;
+        }
+        match path.close() {
+            Ok(()) | Err(noq_proto::ClosePathError::ClosedPath) => {}
+            Err(err) => {
+                debug!(%conn_id, %path_id, ?err, "could not evict a pending relay path");
+                return false;
+            }
+        }
+        self.pending_opens.remove(&(conn_id, path_id));
+        if !self.pending_open_paths.contains(&addr) {
+            self.pending_open_paths.push_back(addr);
+        }
+        let retry = Instant::now() + EVICTED_RELAY_RETRY;
+        if self.scheduled_open_path.is_none_or(|due| due < retry) {
+            self.scheduled_open_path = Some(retry);
+        }
+        debug!(%conn_id, %path_id, "evicted a pending relay path");
+        true
+    }
+
+    /// A connection has few path ids, and an open that nothing answers keeps its id. So a custom
+    /// transport has at most 1 path that is not established on a connection: the address that
+    /// is named now replaces the older one. An established path stays.
+    fn give_up_pending_custom(
+        &mut self,
+        conn_id: ConnId,
+        conn_state: &ConnectionState,
+        conn: &noq::Connection,
+        transport: u64,
+        next: &transports::FourTuple,
+    ) {
+        self.pending_open_paths
+            .retain(|addr| addr == next || custom_transport(addr) != Some(transport));
+        let older = self
+            .pending_opens
+            .iter()
+            .filter(|((id, _), addr)| {
+                *id == conn_id && *addr != next && custom_transport(addr) == Some(transport)
+            })
+            .map(|((_, path_id), _)| *path_id)
+            .collect::<Vec<_>>();
+        for path_id in older {
+            // The peer answered on it: it is established, even if its event is still on the way.
+            if !conn_state.paths.contains_key(&path_id)
+                && let Some(path) = conn.path(path_id)
+                && path.stats().udp_rx.datagrams == 0
+            {
+                // A refused close leaves the path pending: keep it, so that the next open tries
+                // again.
+                match path.close() {
+                    Ok(()) | Err(noq_proto::ClosePathError::ClosedPath) => {}
+                    Err(err) => {
+                        debug!(%conn_id, %path_id, ?err, "could not give up a pending custom path");
+                        continue;
+                    }
+                }
+            }
+            self.pending_opens.remove(&(conn_id, path_id));
         }
     }
 
@@ -1227,16 +1735,6 @@ impl State {
         }
     }
 
-    /// Returns the [`transports::FourTuple] for a path.
-    fn transport_tuple_for_path(&self, path: &noq::Path) -> Option<transports::FourTuple> {
-        let noq_network_path = path.network_path().ok()?;
-        transports::FourTuple::from_noq(
-            noq_network_path,
-            &self.relay_mapped_addrs,
-            &self.custom_mapped_addrs,
-        )
-    }
-
     /// Returns the current set of local direct addresses.
     fn local_candidates(&mut self) -> BTreeSet<SocketAddr> {
         self.local_direct_addrs
@@ -1245,6 +1743,49 @@ impl State {
             .map(|d| d.addr)
             .collect()
     }
+}
+
+fn close_path(
+    conn_id: ConnId,
+    conn_state: &mut ConnectionState,
+    conn: &noq::Connection,
+    path_id: PathId,
+) {
+    let Some(path) = conn.path(path_id) else {
+        return;
+    };
+    match path.close() {
+        Ok(()) | Err(noq_proto::ClosePathError::ClosedPath) => {
+            conn_state.closing.insert(path_id);
+        }
+        Err(err) => debug!(%conn_id, %path_id, ?err, "could not close a removed path"),
+    }
+}
+
+/// Closes the established paths of a connection that `removed` matches, but never the last
+/// established one. Returns the addresses of the paths that stay.
+fn close_established(
+    conn_id: ConnId,
+    conn_state: &mut ConnectionState,
+    conn: &noq::Connection,
+    removed: impl Fn(&transports::FourTuple) -> bool,
+) -> Vec<transports::Addr> {
+    let matching = conn_state
+        .live_paths()
+        .filter(|(_, tuple)| removed(tuple))
+        .map(|(path_id, tuple)| (*path_id, tuple.remote()))
+        .collect::<Vec<_>>();
+    for (path_id, _) in &matching {
+        // noq counts a pending path as open, so it does not protect the last established one.
+        if conn_state.live_paths().count() > 1 {
+            close_path(conn_id, conn_state, conn, *path_id);
+        }
+    }
+    matching
+        .into_iter()
+        .filter(|(path_id, _)| !conn_state.closing.contains(path_id))
+        .map(|(_, addr)| addr)
+        .collect()
 }
 
 /// Updates QNT's candidate addresses to be the current set of direct addresses.
@@ -1290,6 +1831,26 @@ fn send_datagram<'a>(
     })
 }
 
+async fn send_datagram_to_targets(
+    sender: Box<TransportsSender>,
+    transmit: OwnedTransmit,
+    targets: SmallVec<[transports::FourTuple; 8]>,
+) {
+    let mut sends = targets
+        .into_iter()
+        .map(|target| {
+            let mut sender = sender.clone();
+            let transmit = transmit.clone();
+            async move {
+                if let Err(err) = send_datagram(&mut sender, target.clone(), transmit).await {
+                    debug!(?target, "failed to send datagram: {err:#}");
+                }
+            }
+        })
+        .collect::<FuturesUnordered<_>>();
+    while sends.next().await.is_some() {}
+}
+
 /// Messages to send to the [`RemoteStateActor`].
 #[derive(derive_more::Debug)]
 pub(crate) enum RemoteStateMessage {
@@ -1311,11 +1872,7 @@ pub(crate) enum RemoteStateMessage {
     ///
     /// The actor will actively manage paths on the connection and start holepunching as needed.
     #[debug("AddConnection({})", _0.stable_id())]
-    AddConnection(
-        noq::Connection,
-        Duration,
-        oneshot::Sender<PathStateReceiver>,
-    ),
+    AddConnection(noq::Connection, oneshot::Sender<PathStateReceiver>),
     /// Asks if there is any possible path that could be used.
     ///
     /// This adds the provided transport addresses to the list of potential paths for this
@@ -1329,14 +1886,16 @@ pub(crate) enum RemoteStateMessage {
         BTreeSet<TransportAddr>,
         oneshot::Sender<Result<(), AddressLookupFailed>>,
     ),
-    /// Forgets these transport addresses of the remote, and closes the paths of the live
-    /// connections that run to them, unless one is the last path of its connection.
+    /// Forgets these transport addresses of the remote, and closes the paths that run to them.
     #[debug("RemoveAddrs(..)")]
     RemoveAddrs(BTreeSet<TransportAddr>, oneshot::Sender<()>),
     /// Returns information about the remote.
     ///
     /// This currently only includes a list of all known transport addresses for the remote.
     RemoteInfo(oneshot::Sender<RemoteInfo>),
+    /// The number of relay opens that no path answered yet, on every connection.
+    #[cfg(all(test, feature = "unstable-custom-transports"))]
+    PendingRelayOpens(oneshot::Sender<usize>),
     /// The network status has changed in some way
     NetworkChange { is_major: bool },
 }
@@ -1370,7 +1929,11 @@ struct HolepunchAttempt {
 #[display("{_0}")]
 struct ConnId(usize);
 
-/// State about one connection.
+/// A connection managed by the [`RemoteStateActor`].
+///
+/// - A handle to the connection.
+/// - The paths we know about.
+/// - Some stuff to make observers happy.
 #[derive(Debug)]
 struct ConnectionState {
     /// Weak handle to the connection.
@@ -1382,14 +1945,16 @@ struct ConnectionState {
     /// [`Connection`]: crate::endpoint::Connection
     path_state: PathStateSender,
     /// The open paths that exist on this connection.
-    paths: FxHashMap<PathId, transports::FourTuple>,
-    /// The paths in [`Self::paths`] that this endpoint has closed.
     ///
-    /// noq reports a closed path as abandoned a short time after the close, and until then the
-    /// path stays in [`Self::paths`]. It is not open, so it does not count as a path to keep.
+    /// This might be lagging from the connection state inside noq itself as this can only
+    /// be updated once we received the event from noq.
+    ///
+    /// IP paths *should* have the local IP address filled in by the time we receive the
+    /// event. The noq established event is only emitted once at least one datagram is
+    /// received from the peer on the path.
+    paths: FxHashMap<PathId, transports::FourTuple>,
+    /// The paths in `paths` that are closed but not abandoned yet. They carry nothing.
     closing: FxHashSet<PathId>,
-    /// The idle timeout of the paths of the connection, from its transport config.
-    path_idle_timeout: Duration,
     /// Whether this connection has ever had a direct path.
     ///
     /// Used for recording metrics.
@@ -1423,44 +1988,10 @@ impl ConnectionState {
         }
     }
 
-    /// Sets the idle timeout of the open paths of the connection.
-    ///
-    /// A path that idles is closed by noq. That is useful only when another path can carry
-    /// the connection. With one open path, noq refuses to close it and logs a warning, and the
-    /// connection idle timeout ends the connection anyway. So the paths have no idle timeout
-    /// while only one is open, and get it back when a second one opens.
-    fn update_path_idle_timeouts(&mut self, conn: &noq::Connection) {
-        let open: Vec<_> = self
-            .paths
+    fn live_paths(&self) -> impl Iterator<Item = (&PathId, &transports::FourTuple)> {
+        self.paths
             .iter()
-            .filter(|(id, _)| !self.closing.contains(*id))
-            .map(|(id, addr)| (*id, addr.is_relay()))
-            .collect();
-        for path_id in &self.closing {
-            if let Some(path) = conn.path(*path_id) {
-                path.set_max_idle_timeout(None).ok();
-            }
-        }
-        for (path_id, is_relay) in &open {
-            let Some(path) = conn.path(*path_id) else {
-                continue;
-            };
-            let timeout = if open.len() <= 1 {
-                None
-            } else if *is_relay {
-                Some(RELAY_PATH_MAX_IDLE_TIMEOUT)
-            } else {
-                Some(self.path_idle_timeout)
-            };
-            let result = path.set_max_idle_timeout(timeout);
-            debug!(
-                conn_id = %ConnId(conn.stable_id()),
-                %path_id,
-                ?timeout,
-                ?result,
-                "set path idle timeout"
-            );
-        }
+            .filter(|(path_id, _)| !self.closing.contains(path_id))
     }
 
     /// Removes a path from this connection.
@@ -1471,14 +2002,28 @@ impl ConnectionState {
     ) -> Option<transports::FourTuple> {
         self.closing.remove(path_id);
         let addr = self.paths.remove(path_id)?;
-        // noq keeps the path until it is drained, and it arms the idle timer again for each
-        // packet on the path or for a timeout that we set before we saw the event. The timer
-        // then fires on a path that is closed already.
-        if let Some(path) = conn.path(*path_id) {
-            path.set_max_idle_timeout(None).ok();
-        }
         self.path_state.record_abandoned(*path_id, conn);
         Some(addr)
+    }
+}
+
+/// Whether a path ended because it stopped to work, and not because a side closed it on purpose.
+/// The peer sends 1 code for a network change and for a timeout.
+fn broke(reason: &noq_proto::PathAbandonReason) -> bool {
+    use noq_proto::{PathAbandonReason, TransportErrorCode};
+    match reason {
+        PathAbandonReason::UnusableAfterNetworkChange | PathAbandonReason::TimedOut => true,
+        PathAbandonReason::RemoteAbandoned { error_code } => {
+            *error_code == TransportErrorCode::PATH_UNSTABLE_OR_POOR.into()
+        }
+        _ => false,
+    }
+}
+
+fn custom_transport(addr: &transports::FourTuple) -> Option<u64> {
+    match addr.remote() {
+        transports::Addr::Custom(custom) => Some(custom.id()),
+        transports::Addr::Ip(_) | transports::Addr::Relay(..) => None,
     }
 }
 
@@ -1535,7 +2080,6 @@ impl<'a> PathSelectionContext<'a> {
     ///
     /// The same address may appear more than once when it is a path on multiple
     /// connections to the remote.  Selectors that care should aggregate as appropriate.
-    /// A path that this endpoint has closed is not a candidate, see `ConnectionState::closing`.
     pub fn paths(&self) -> Box<dyn Iterator<Item = PathSelectionData<'a>> + '_> {
         match &self.source {
             PathsSource::Live(connections) => Box::new(
@@ -1543,13 +2087,9 @@ impl<'a> PathSelectionContext<'a> {
                     .values()
                     .filter_map(|state| state.handle.upgrade().map(|conn| (state, conn)))
                     .flat_map(|(state, conn)| {
-                        state
-                            .paths
-                            .iter()
-                            .filter(|(path_id, _)| !state.closing.contains(*path_id))
-                            .map(move |(path_id, addr)| {
-                                PathSelectionData::live(addr, *path_id, conn.clone())
-                            })
+                        state.live_paths().map(move |(path_id, addr)| {
+                            PathSelectionData::live(addr, *path_id, conn.clone())
+                        })
                     }),
             ),
             #[cfg(any(test, feature = "selector-test-utils"))]
@@ -1686,15 +2226,6 @@ impl PathSelection {
     }
 }
 
-/// Poll a future once, like n0_future::future::poll_once but sync.
-fn now_or_never<T, F: Future<Output = T>>(fut: F) -> Option<T> {
-    let fut = std::pin::pin!(fut);
-    match fut.poll(&mut std::task::Context::from_waker(std::task::Waker::noop())) {
-        Poll::Ready(res) => Some(res),
-        Poll::Pending => None,
-    }
-}
-
 /// Future that resolves to the `conn_id` once a connection is closed.
 ///
 /// This uses [`noq::Connection::on_closed`], which does not keep the connection alive
@@ -1738,34 +2269,6 @@ fn to_transports_addr(
     })
 }
 
-/// Queues `open_addr` to be opened again on the next scheduled attempt, unless it is queued.
-///
-/// The attempt opens each queued address on every connection of the remote, and each
-/// connection that still has no free path id queues the address again. A queued copy
-/// is enough: without this check the queue grows by the number of connections at every
-/// attempt, and a remote with a few such connections takes gigabytes in seconds.
-fn queue_open_retry(
-    queue: &mut VecDeque<transports::FourTuple>,
-    open_addr: &transports::FourTuple,
-) {
-    if !queue.contains(open_addr) {
-        queue.push_back(open_addr.clone());
-    }
-}
-
-/// Whether the selected path moved off an IP path to another kind.
-///
-/// `schedule_open_learned_paths` skips a pair whose selected path is IP, so a custom
-/// address learned meanwhile is queued by nobody. When the IP path goes away, the
-/// pair is pinned to its relay path unless the learned addresses are queued again.
-///
-/// Cost: once a pair has left IP, its custom path stays open on every connection of the
-/// pair, also after IP returns. Each custom address keeps one more path id and its
-/// keep-alive for as long as the connections live.
-fn left_ip(prev: Option<&transports::FourTuple>, now: &transports::FourTuple) -> bool {
-    prev.is_some_and(|prev| prev.is_ip()) && !now.is_ip()
-}
-
 /// Returns the next item if `maybe_stream` is `Some`, or `None` otherwise.
 async fn maybe_next<S: Stream + Unpin>(maybe_stream: Option<&mut S>) -> Option<Option<S::Item>> {
     match maybe_stream {
@@ -1774,122 +2277,715 @@ async fn maybe_next<S: Stream + Unpin>(maybe_stream: Option<&mut S>) -> Option<O
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(wasm_browser)))]
 mod tests {
-    use std::net::{Ipv4Addr, SocketAddr};
-
     use super::*;
 
-    /// Replays the timer that retries the queue: it takes every queued address and
-    /// opens it on every connection of the remote. A connection that still has no free
-    /// path id queues the address again.
-    fn drain_pass(queue: &mut VecDeque<transports::FourTuple>, conns: usize) {
-        let mut taken = std::mem::take(queue);
-        while let Some(addr) = taken.pop_front() {
-            for _ in 0..conns {
-                queue_open_retry(queue, &addr);
+    #[tokio::test]
+    async fn blocked_relay_does_not_delay_direct_initial() {
+        let receiver = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (mut sender, _relay_receiver) = TransportsSender::with_bounded_relay(
+            1,
+            [transports::IpConfig::V4 {
+                ip_net: "127.0.0.1/8".parse().unwrap(),
+                port: 0,
+                is_required: true,
+                is_default: true,
+            }]
+            .into_iter(),
+        );
+        let relay = transports::FourTuple::Relay {
+            url: "https://relay.example.invalid".parse().unwrap(),
+            endpoint_id: iroh_base::SecretKey::from_bytes(&[1; 32]).public(),
+        };
+        let transmit = OwnedTransmit {
+            ecn: None,
+            contents: bytes::Bytes::from_static(b"initial"),
+            segment_size: None,
+        };
+        send_datagram(&mut sender, relay.clone(), transmit.clone())
+            .await
+            .unwrap();
+        let sends = send_datagram_to_targets(
+            Box::new(sender),
+            transmit,
+            smallvec![
+                relay,
+                transports::FourTuple::from_remote(transports::Addr::Ip(
+                    receiver.local_addr().unwrap(),
+                )),
+            ],
+        );
+        let mut buf = [0; 64];
+        // The Relay queue stays full while the later Direct target receives its Initial.
+        tokio::select! {
+            _ = sends => panic!("blocked Relay send unexpectedly completed"),
+            received = time::timeout(Duration::from_secs(1), receiver.recv(&mut buf)) => {
+                let len = received.expect("Direct send blocked behind Relay").unwrap();
+                assert_eq!(&buf[..len], b"initial");
             }
         }
     }
 
-    // A path that this endpoint closed stays in `paths` until noq reports it abandoned. It is
-    // not open, so the selector must not see it: a selector that picks it selects a path that
-    // is gone, and `open_path_on_conn` takes the path for open and opens nothing.
+    #[derive(Debug, Default, Clone)]
+    struct Recording(Arc<std::sync::Mutex<Vec<Vec<u8>>>>);
+
+    impl crate::socket::transports::custom::CustomSender for Recording {
+        fn is_valid_send_addr(&self, _addr: &iroh_base::CustomAddr) -> bool {
+            true
+        }
+
+        fn poll_send(
+            &self,
+            _cx: &mut std::task::Context,
+            _dst: &iroh_base::CustomAddr,
+            _src: Option<&iroh_base::CustomAddr>,
+            transmit: &crate::socket::transports::Transmit<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            self.0.lock().unwrap().push(transmit.contents.to_vec());
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// A dead relay link fills the relay queue, and each send to it then waits in a send slot.
+    /// The copy of an Initial to the custom address must still leave.
+    #[cfg(not(wasm_browser))]
+    #[tokio::test]
+    async fn stuck_relay_sends_do_not_stop_the_copy_of_an_initial() {
+        let endpoint_id = iroh_base::SecretKey::from_bytes(&[1; 32]).public();
+        let relay = transports::FourTuple::Relay {
+            url: "https://relay.example.invalid".parse().unwrap(),
+            endpoint_id,
+        };
+        let recording = Recording::default();
+        let (sender, _relay_queue) = TransportsSender::with_bounded_relay(1, std::iter::empty());
+        let mut sender = sender.with_custom(Arc::new(recording.clone()));
+        let datagram = |contents: &'static [u8]| OwnedTransmit {
+            ecn: None,
+            contents: bytes::Bytes::from_static(contents),
+            segment_size: None,
+        };
+        // fills the queue
+        send_datagram(&mut sender, relay.clone(), datagram(b"queued"))
+            .await
+            .unwrap();
+
+        let mut actor = RemoteStateActor::new(
+            endpoint_id,
+            n0_watcher::Watchable::new(BTreeSet::new()).watch(),
+            MappedAddrs::default(),
+            Arc::new(SocketMetrics::default()),
+            AddressLookupServices::default(),
+            Arc::new(crate::socket::biased_rtt_path_selector::BiasedRttPathSelector::default()),
+        );
+        let custom = transports::Addr::Custom(iroh_base::CustomAddr::from_parts(1, &[1]));
+        actor
+            .state
+            .paths
+            .insert_multiple([custom].into_iter(), Source::App);
+        actor.state.selected_path = Some(relay);
+
+        let mut send_tasks = new_send_tasks();
+        for _ in 0..MAX_DATAGRAM_SEND_TASKS + 8 {
+            // a short header: not an Initial
+            actor.state.handle_msg_send_datagram(
+                Box::new(sender.clone()),
+                datagram(b"\x40data"),
+                &mut send_tasks,
+            );
+        }
+        assert_eq!(send_tasks.len(), MAX_DATAGRAM_SEND_TASKS);
+        actor.state.handle_msg_send_datagram(
+            Box::new(sender),
+            datagram(b"\xc0initial"),
+            &mut send_tasks,
+        );
+        // the stuck sends stay, the copy runs
+        let _ = time::timeout(Duration::from_millis(200), async {
+            while send_tasks.next().await.is_some() {}
+        })
+        .await;
+        assert_eq!(*recording.0.lock().unwrap(), vec![b"\xc0initial".to_vec()]);
+    }
+
+    #[derive(Debug, Default, Clone)]
+    struct Destinations(Arc<std::sync::Mutex<Vec<iroh_base::CustomAddr>>>);
+
+    impl crate::socket::transports::custom::CustomSender for Destinations {
+        fn is_valid_send_addr(&self, _addr: &iroh_base::CustomAddr) -> bool {
+            true
+        }
+
+        fn poll_send(
+            &self,
+            _cx: &mut std::task::Context,
+            dst: &iroh_base::CustomAddr,
+            _src: Option<&iroh_base::CustomAddr>,
+            _transmit: &crate::socket::transports::Transmit<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            self.0.lock().unwrap().push(dst.clone());
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// The first Initial goes to the selected path only. When noq sends it again, the newest
+    /// known addresses get a copy too, and their number has a limit.
+    #[cfg(not(wasm_browser))]
+    #[tokio::test(start_paused = true)]
+    async fn an_initial_that_is_sent_again_also_goes_to_the_newest_addresses() {
+        use super::path_state::MAX_INITIAL_COPIES;
+
+        let custom = |id: u64| iroh_base::CustomAddr::from_parts(id, &[1]);
+        let destinations = Destinations::default();
+        let (sender, _relay_queue) = TransportsSender::with_bounded_relay(1, std::iter::empty());
+        let sender = sender.with_custom(Arc::new(destinations.clone()));
+        let mut actor = RemoteStateActor::new(
+            iroh_base::SecretKey::from_bytes(&[1; 32]).public(),
+            n0_watcher::Watchable::new(BTreeSet::new()).watch(),
+            MappedAddrs::default(),
+            Arc::new(SocketMetrics::default()),
+            AddressLookupServices::default(),
+            Arc::new(crate::socket::biased_rtt_path_selector::BiasedRttPathSelector::default()),
+        );
+        let known = |ids: std::ops::Range<u64>| ids.map(|id| transports::Addr::Custom(custom(id)));
+        actor.state.paths.insert_multiple(known(0..40), Source::App);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        actor
+            .state
+            .paths
+            .insert_multiple(known(40..41), Source::App);
+        actor.state.selected_path = Some(transports::FourTuple::from_remote(
+            transports::Addr::Custom(custom(0)),
+        ));
+
+        let mut send_tasks = new_send_tasks();
+        let mut send = async |actor: &mut RemoteStateActor| {
+            let initial = OwnedTransmit {
+                ecn: None,
+                contents: bytes::Bytes::from_static(b"\xc0\x00\x00\x00\x01\x04dcid"),
+                segment_size: None,
+            };
+            actor.state.handle_msg_send_datagram(
+                Box::new(sender.clone()),
+                initial,
+                &mut send_tasks,
+            );
+            while send_tasks.next().await.is_some() {}
+            std::mem::take(&mut *destinations.0.lock().unwrap())
+        };
+
+        assert_eq!(send(&mut actor).await, vec![custom(0)]);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let again = send(&mut actor).await;
+        assert_eq!(again.len(), 1 + MAX_INITIAL_COPIES, "{again:?}");
+        assert!(again.contains(&custom(40)), "{again:?}");
+    }
+
+    /// The custom addresses that get the datagrams of each resend. The remote has 43 addresses of
+    /// 1 batch, and `resends[i]` is the count of resends of dial `i`.
+    async fn resend_targets(resends: &[usize]) -> Vec<Vec<iroh_base::CustomAddr>> {
+        let custom = |id: u64| iroh_base::CustomAddr::from_parts(id, &[1]);
+        let destinations = Destinations::default();
+        let (sender, _relay_queue) = TransportsSender::with_bounded_relay(1, std::iter::empty());
+        let sender = sender.with_custom(Arc::new(destinations.clone()));
+        let mut actor = RemoteStateActor::new(
+            iroh_base::SecretKey::from_bytes(&[1; 32]).public(),
+            n0_watcher::Watchable::new(BTreeSet::new()).watch(),
+            MappedAddrs::default(),
+            Arc::new(SocketMetrics::default()),
+            AddressLookupServices::default(),
+            Arc::new(crate::socket::biased_rtt_path_selector::BiasedRttPathSelector::default()),
+        );
+        actor.state.paths.insert_multiple(
+            (0..43).map(|id| transports::Addr::Custom(custom(id))),
+            Source::App,
+        );
+        actor.state.selected_path = Some(transports::FourTuple::from_remote(
+            transports::Addr::Custom(custom(0)),
+        ));
+
+        let mut send_tasks = new_send_tasks();
+        let mut send = async |actor: &mut RemoteStateActor, dial: u8| {
+            let initial = OwnedTransmit {
+                ecn: None,
+                contents: [b"\xc0\x00\x00\x00\x01\x01".as_slice(), &[dial]]
+                    .concat()
+                    .into(),
+                segment_size: None,
+            };
+            actor.state.handle_msg_send_datagram(
+                Box::new(sender.clone()),
+                initial,
+                &mut send_tasks,
+            );
+            while send_tasks.next().await.is_some() {}
+            let mut sent = std::mem::take(&mut *destinations.0.lock().unwrap());
+            sent.retain(|addr| *addr != custom(0));
+            sent.sort();
+            sent
+        };
+
+        let mut targets = Vec::new();
+        for (dial, resends) in resends.iter().enumerate() {
+            let dial = dial as u8;
+            // A large ClientHello takes 2 datagrams, and both must reach the same addresses.
+            assert_eq!(send(&mut actor, dial).await, vec![]);
+            assert_eq!(send(&mut actor, dial).await, vec![]);
+            for _ in 0..*resends {
+                tokio::time::advance(Duration::from_secs(1)).await;
+                let first = send(&mut actor, dial).await;
+                assert_eq!(send(&mut actor, dial).await, first);
+                targets.push(first);
+            }
+        }
+        targets
+    }
+
+    /// 42 addresses that are not selected need 3 windows of 16.
+    async fn each_address_gets_a_copy_in_3_resends(resends: &[usize]) {
+        let mut before = None;
+        // Each map has its own order.
+        for _ in 0..32 {
+            let targets = resend_targets(resends).await;
+            let reached: BTreeSet<_> = targets.iter().flatten().collect();
+            assert_eq!(reached.len(), 42, "{targets:?}");
+            // Each actor starts at the first window: the counter goes with the remote.
+            assert_eq!(
+                targets[0].first(),
+                Some(&iroh_base::CustomAddr::from_parts(1, &[1]))
+            );
+            assert_eq!(*before.get_or_insert_with(|| targets.clone()), targets);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_resends_of_an_initial_reach_each_address() {
+        each_address_gets_a_copy_in_3_resends(&[3]).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dials_that_give_up_after_1_resend_reach_each_address() {
+        each_address_gets_a_copy_in_3_resends(&[1, 1, 1]).await;
+    }
+
+    /// A client connection with 3 paths to 1 server on raw noq, so that no actor of iroh acts
+    /// on it. The actor under test reads paths 0 and 1 as IP paths and path 2 as a relay path.
+    #[cfg(with_crypto_provider)]
+    struct ThreePaths {
+        actor: RemoteStateActor,
+        conn: noq::Connection,
+        events: n0_future::boxed::BoxStream<Result<NoqPathEvent, noq::Lagged>>,
+        first: (PathId, transports::FourTuple),
+        second: (PathId, transports::FourTuple),
+        relay: (PathId, transports::FourTuple),
+        _endpoints: (noq::Endpoint, noq::Endpoint, noq::Connection),
+    }
+
+    #[cfg(with_crypto_provider)]
+    async fn three_paths() -> ThreePaths {
+        const ALPN: &[u8] = b"/iroh/test/close-paths";
+        let server_key = iroh_base::SecretKey::from_bytes(&[2; 32]);
+        let client_key = iroh_base::SecretKey::from_bytes(&[3; 32]);
+        let tls = |key: iroh_base::SecretKey| {
+            crate::tls::TlsConfig::new(
+                key,
+                crate::tls::DEFAULT_MAX_TLS_TICKETS,
+                crate::tls::default_provider(),
+            )
+        };
+        let mut transport = noq::TransportConfig::default();
+        transport.max_concurrent_multipath_paths(8);
+        let transport = Arc::new(transport);
+
+        let mut server_crypto = tls(server_key.clone()).make_server_config(false).unwrap();
+        server_crypto.set_alpn_protocols(vec![ALPN.to_vec()]);
+        let token_key = Arc::new(
+            crate::tls::misc::RustlsTokenKey::new(
+                &mut rand::rng(),
+                &crate::tls::default_provider(),
+            )
+            .unwrap(),
+        );
+        let mut server_config = noq::ServerConfig::new(Arc::new(server_crypto), token_key);
+        server_config.transport_config(transport.clone());
+        let server = noq::Endpoint::server(server_config, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let server_addr = server.local_addr().unwrap();
+
+        let mut client_crypto = tls(client_key).make_client_config(false).unwrap();
+        client_crypto.set_alpn_protocols(vec![ALPN.to_vec()]);
+        let mut client_config = noq::ClientConfig::new(Arc::new(client_crypto));
+        client_config.transport_config(transport);
+        let client = noq::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+
+        let connecting = client
+            .connect_with(
+                client_config,
+                server_addr,
+                &crate::tls::name::encode(server_key.public()),
+            )
+            .unwrap();
+        let (conn, server_conn) = tokio::join!(connecting, async {
+            server.accept().await.unwrap().await.unwrap()
+        });
+        let conn = conn.unwrap();
+        for _ in 0..2 {
+            let opened = time::timeout(Duration::from_secs(5), async {
+                loop {
+                    match conn
+                        .open_path(
+                            noq_proto::FourTuple::from_remote(server_addr),
+                            PathStatus::Backup,
+                        )
+                        .await
+                    {
+                        Ok(path) => return path,
+                        // The server has not sent the connection ids yet.
+                        Err(_) => time::sleep(Duration::from_millis(20)).await,
+                    }
+                }
+            })
+            .await
+            .expect("a path opens");
+            drop(opened);
+        }
+
+        let ip = |port| {
+            transports::FourTuple::from_remote(transports::Addr::Ip(std::net::SocketAddr::from((
+                [127, 0, 0, 1],
+                port,
+            ))))
+        };
+        let mut ids = vec![PathId::ZERO];
+        let mut id = 1u32;
+        while ids.len() < 3 {
+            if conn.path(PathId::from(id)).is_some() {
+                ids.push(PathId::from(id));
+            }
+            id += 1;
+            assert!(id < 16, "3 paths exist");
+        }
+        let first = (ids[0], ip(4000));
+        let second = (ids[1], ip(4001));
+        let relay = (
+            ids[2],
+            transports::FourTuple::Relay {
+                url: "https://relay.example.invalid".parse().unwrap(),
+                endpoint_id: server_key.public(),
+            },
+        );
+
+        let mut actor = RemoteStateActor::new(
+            server_key.public(),
+            n0_watcher::Watchable::new(BTreeSet::new()).watch(),
+            MappedAddrs::default(),
+            Arc::new(SocketMetrics::default()),
+            AddressLookupServices::default(),
+            Arc::new(crate::socket::biased_rtt_path_selector::BiasedRttPathSelector::default()),
+        );
+        let (path_state, _receiver) = PathStateSender::new();
+        actor.connections.insert(
+            ConnId(conn.stable_id()),
+            ConnectionState {
+                handle: conn.weak_handle(),
+                path_state,
+                paths: [first.clone(), second.clone(), relay.clone()]
+                    .into_iter()
+                    .collect(),
+                closing: Default::default(),
+                has_been_direct: true,
+            },
+        );
+        let events = Box::pin(conn.path_events());
+        ThreePaths {
+            actor,
+            conn,
+            events,
+            first,
+            second,
+            relay,
+            _endpoints: (server, client, server_conn),
+        }
+    }
+
+    #[cfg(with_crypto_provider)]
+    impl ThreePaths {
+        /// One close pass of the actor with `selected`. The actor reads no path event, so each
+        /// path that an earlier pass closed is still in its state.
+        fn pass(&mut self, selected: transports::FourTuple) {
+            self.actor.state.selected_path = Some(selected);
+            self.actor.apply_selected_path();
+        }
+
+        /// The IP paths that noq has not abandoned, and the time until the first Abandoned event.
+        async fn live_ip_paths(&mut self) -> usize {
+            let start = std::time::Instant::now();
+            let mut gone = Vec::new();
+            while let Ok(Some(event)) =
+                time::timeout(Duration::from_millis(300), self.events.next()).await
+            {
+                if let Ok(NoqPathEvent::Abandoned { id, .. }) = event {
+                    eprintln!("abandoned {id} after {:?}", start.elapsed());
+                    gone.push(id);
+                }
+            }
+            [self.first.0, self.second.0]
+                .iter()
+                .filter(|id| !gone.contains(id))
+                .count()
+        }
+    }
+
     #[cfg(with_crypto_provider)]
     #[tokio::test]
-    async fn a_path_that_is_closing_is_not_offered_to_the_selector() -> n0_error::Result {
-        use crate::endpoint::presets;
-
-        const ALPN: &[u8] = b"/iroh/test/closing-path";
-        let server = crate::Endpoint::builder(presets::Minimal)
-            .alpns(vec![ALPN.to_vec()])
-            .bind()
-            .await?;
-        let client = crate::Endpoint::bind(presets::Minimal).await?;
-        let accepting = tokio::spawn({
-            let server = server.clone();
-            async move {
-                server
-                    .accept()
-                    .await
-                    .expect("an incoming connection")
-                    .await
-                    .expect("the handshake")
-            }
-        });
-        let conn = client.connect(server.addr(), ALPN).await?;
-        let noq_conn = conn.noq_connection().clone();
-        let (path_state, _path_state_receiver) = PathStateSender::new();
-        let open = transports::FourTuple::from_remote(transports::Addr::from(SocketAddr::from((
-            Ipv4Addr::LOCALHOST,
-            4000,
-        ))));
-        let closing = transports::FourTuple::from_remote(transports::Addr::from(SocketAddr::from(
-            (Ipv4Addr::LOCALHOST, 4001),
-        )));
-        let mut state = ConnectionState {
-            handle: noq_conn.weak_handle(),
-            path_state,
-            paths: Default::default(),
-            closing: Default::default(),
-            path_idle_timeout: Duration::from_secs(15),
-            has_been_direct: false,
-        };
-        state.paths.insert(PathId::ZERO, open.clone());
-        state.paths.insert(PathId::MAX, closing);
-        state.closing.insert(PathId::MAX);
-        let mut connections = FxHashMap::default();
-        connections.insert(ConnId(noq_conn.stable_id()), state);
-
-        let offered: Vec<_> = PathSelectionContext::new(None, &connections)
-            .paths()
-            .map(|path| path.network_path().clone())
-            .collect();
-
-        assert_eq!(offered, vec![open]);
-        drop(connections);
-        conn.close(0u32.into(), b"done");
-        let _ = accepting.await;
-        client.close().await;
-        server.close().await;
-        Ok(())
-    }
-
-    // A pair on an IP path queues no learned custom address. The addresses must be queued
-    // when the pair leaves that path, or its connection stays on the relay for good.
-    #[test]
-    fn leaving_an_ip_path_is_told_from_moving_between_other_paths() {
-        let ip = transports::FourTuple::from_remote(transports::Addr::from(SocketAddr::from((
-            Ipv4Addr::LOCALHOST,
-            4000,
-        ))));
-        let relay = transports::FourTuple::from_remote(transports::Addr::Relay(
-            "http://127.0.0.1:1".parse().expect("a relay url"),
-            iroh_base::SecretKey::from_bytes(&[7; 32]).public(),
+    async fn closing_the_last_conn_with_the_selected_path_drops_the_selection() {
+        let mut t = three_paths().await;
+        let mut other = three_paths().await;
+        let other_id = ConnId(other.conn.stable_id());
+        let mut state = other.actor.connections.remove(&other_id).unwrap();
+        let live = transports::FourTuple::from_remote(transports::Addr::Ip(
+            std::net::SocketAddr::from(([127, 0, 0, 1], 5000)),
         ));
-        assert!(left_ip(Some(&ip), &relay), "IP to relay");
-        assert!(!left_ip(None, &relay), "nothing before");
-        assert!(!left_ip(Some(&relay), &ip), "relay to IP");
-        assert!(!left_ip(Some(&relay), &relay), "no move");
+        state.paths = [(PathId::ZERO, live)].into_iter().collect();
+        t.actor.connections.insert(other_id, state);
+        let dead = t.first.1.clone();
+        t.actor.state.selected_path = Some(dead.clone());
+        let closed = t.conn.on_closed();
+        t.conn.close(0u32.into(), b"gone");
+        let closed = closed.await;
+        let id = ConnId(t.conn.stable_id());
+        t.actor.handle_connection_close(id, closed);
+        assert_ne!(t.actor.state.selected_path, Some(dead));
     }
 
-    // A connection with no free path id queues the address for a later attempt. The
-    // timer opens the queued addresses on all connections of the remote, and each one
-    // that is still exhausted queues the address again. Without a check for a copy, the
-    // queue grows by the number of connections at every pass, without bound.
-    #[test]
-    fn exhausted_connections_do_not_grow_the_retry_queue() {
-        let addr = transports::FourTuple::from_remote(transports::Addr::from(SocketAddr::from((
-            Ipv4Addr::LOCALHOST,
-            4000,
-        ))));
-        let mut queue = VecDeque::new();
-        queue_open_retry(&mut queue, &addr);
+    #[cfg(with_crypto_provider)]
+    #[tokio::test]
+    async fn close_pass_twice_with_the_same_selection_keeps_an_ip_path() {
+        let mut t = three_paths().await;
+        let first = t.first.1.clone();
+        t.pass(first.clone());
+        t.pass(first);
+        assert_eq!(t.live_ip_paths().await, 1);
+    }
 
-        for _ in 0..5 {
-            drain_pass(&mut queue, 3);
+    #[cfg(with_crypto_provider)]
+    #[tokio::test]
+    async fn close_pass_after_a_move_to_the_relay_keeps_an_ip_path() {
+        let mut t = three_paths().await;
+        let (first, relay) = (t.first.1.clone(), t.relay.1.clone());
+        t.pass(first);
+        t.pass(relay);
+        assert_eq!(
+            t.live_ip_paths().await,
+            1,
+            "the last live IP path was closed"
+        );
+    }
+
+    #[cfg(with_crypto_provider)]
+    #[tokio::test]
+    async fn close_pass_after_a_move_to_the_closing_path_keeps_an_ip_path() {
+        let mut t = three_paths().await;
+        let (first, second) = (t.first.1.clone(), t.second.1.clone());
+        t.pass(first);
+        t.pass(second);
+        assert_eq!(
+            t.live_ip_paths().await,
+            1,
+            "the last live IP path was closed"
+        );
+    }
+
+    /// The control with no closing path: 1 pass, the relay is selected, 2 live IP paths.
+    #[cfg(with_crypto_provider)]
+    #[tokio::test]
+    async fn one_close_pass_with_the_relay_selected_keeps_an_ip_path() {
+        let mut t = three_paths().await;
+        let relay = t.relay.1.clone();
+        t.pass(relay);
+        assert_eq!(t.live_ip_paths().await, 1, "1 pass closed each IP path");
+    }
+
+    #[cfg(with_crypto_provider)]
+    #[tokio::test]
+    async fn a_closing_path_is_not_offered_to_the_selector() {
+        let mut t = three_paths().await;
+        let first = t.first.1.clone();
+        t.pass(first);
+        let closing = t.second.1.clone();
+        let offered = PathSelectionContext::new(None, &t.actor.connections)
+            .paths()
+            .any(|path| path.network_path() == &closing);
+        assert_eq!(t.live_ip_paths().await, 1);
+        assert!(
+            !offered,
+            "the selector got a path that the client had closed"
+        );
+    }
+
+    #[cfg(with_crypto_provider)]
+    #[tokio::test]
+    async fn a_refused_close_leaves_the_path_for_the_selector() {
+        let mut t = three_paths().await;
+        for id in [t.second.0, t.relay.0] {
+            t.conn
+                .path(id)
+                .expect("the path exists")
+                .close()
+                .expect("noq closes it");
+        }
+        let (first, second) = (t.first.1.clone(), t.second.1.clone());
+        t.pass(second);
+        let offered = PathSelectionContext::new(None, &t.actor.connections)
+            .paths()
+            .any(|path| path.network_path() == &first);
+        assert!(
+            offered,
+            "the only open path is hidden after noq refused to close it"
+        );
+    }
+
+    // A connection with no free path id queues the address for a later attempt. The timer opens
+    // the queued addresses on all connections of the remote, and each one that is still
+    // exhausted queues the address again. A queued copy is enough, or the queue grows without
+    // bound.
+    #[cfg(with_crypto_provider)]
+    #[tokio::test]
+    async fn exhausted_connections_do_not_grow_the_retry_queue() {
+        let mut paths = three_paths().await;
+        let conn = paths.conn.clone();
+        let id = ConnId(conn.stable_id());
+        let ip = |port| {
+            transports::FourTuple::from_remote(transports::Addr::Ip(std::net::SocketAddr::from((
+                [127, 0, 0, 1],
+                port,
+            ))))
+        };
+        let mut open = |addr: &transports::FourTuple| {
+            let conn_state = paths.actor.connections.get(&id).expect("registered");
+            paths
+                .actor
+                .state
+                .open_path_on_conn(id, conn_state, &conn, addr);
+            paths.actor.state.pending_open_paths.clone()
+        };
+        let full = (5000..5032)
+            .map(ip)
+            .find(|addr| !open(addr).is_empty())
+            .expect("the connection runs out of path ids");
+
+        for _ in 0..3 {
+            open(&full);
         }
 
-        assert_eq!(queue.len(), 1, "one address queued, once");
+        assert_eq!(open(&full), [full], "one address queued, once");
+    }
+
+    #[cfg(not(wasm_browser))]
+    // A relay whose queue is full keeps each send to it pending. Such a send cannot come from a
+    // custom transport: iroh drops a transmit that a custom sender does not take.
+    #[tokio::test]
+    async fn a_full_relay_queue_does_not_delay_the_selected_path() {
+        use std::pin::Pin;
+
+        use iroh_base::{RelayUrl, SecretKey};
+
+        use crate::socket::{
+            biased_rtt_path_selector::BiasedRttPathSelector,
+            transports::{IpConfig, Transmit},
+        };
+
+        let receiver = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let selected = transports::Addr::Ip(receiver.local_addr().expect("local addr"));
+        let endpoint_id = SecretKey::from_bytes(&[1u8; 32]).public();
+        let relay_url: RelayUrl = "https://relay.example.invalid".parse().expect("url");
+        let relay = transports::Addr::Relay(relay_url.clone(), endpoint_id);
+
+        let ip = IpConfig::V4 {
+            ip_net: ipnet::Ipv4Net::new([127, 0, 0, 1].into(), 8).expect("prefix"),
+            port: 0,
+            is_required: true,
+            is_default: true,
+        };
+        let (mut sender, _relay_queue) =
+            TransportsSender::with_bounded_relay(1, std::iter::once(ip));
+        let queued = Transmit {
+            ecn: None,
+            contents: b"queued",
+            segment_size: None,
+        };
+        let relay_path = transports::FourTuple::Relay {
+            url: relay_url,
+            endpoint_id,
+        };
+        n0_future::future::poll_fn(|cx| Pin::new(&mut sender).poll_send(cx, &relay_path, &queued))
+            .await
+            .expect("fill the relay queue");
+
+        // A new socket reports that it is not writable until the reactor saw it, and 2 sends
+        // that wait at the same time share 1 waker. The socket of an endpoint is past that.
+        let selected_path = transports::FourTuple::from_remote(selected.clone());
+        n0_future::future::poll_fn(|cx| {
+            Pin::new(&mut sender).poll_send(cx, &selected_path, &queued)
+        })
+        .await
+        .expect("first send");
+        receiver.recv(&mut [0u8; 16]).await.expect("first receive");
+
+        let local_direct_addrs = n0_watcher::Watchable::new(BTreeSet::new());
+        let mut actor = RemoteStateActor::new(
+            endpoint_id,
+            local_direct_addrs.watch(),
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            Arc::new(BiasedRttPathSelector::default()),
+        );
+        actor.state.paths.insert_open_path(relay, Source::App);
+        actor
+            .state
+            .paths
+            .insert_open_path(selected.clone(), Source::App);
+        actor.state.selected_path = Some(selected_path);
+
+        // More datagrams than there are send slots, all within the time for which a send to
+        // the full queue holds its slot.
+        let count = MAX_DATAGRAM_SEND_TASKS + 8;
+        let mut send_tasks = new_send_tasks();
+        // In pairs, as the 2 datagrams of a post-quantum ClientHello arrive.
+        for _ in 0..count / 2 {
+            for _ in 0..2 {
+                let transmit = OwnedTransmit {
+                    ecn: None,
+                    contents: bytes::Bytes::from_static(b"initial"),
+                    segment_size: None,
+                };
+                actor.state.handle_msg_send_datagram(
+                    Box::new(sender.clone()),
+                    transmit,
+                    &mut send_tasks,
+                );
+            }
+            // Lets the sends that can finish do so.
+            time::timeout(Duration::from_millis(20), async {
+                while send_tasks.next().await.is_some() {}
+            })
+            .await
+            .ok();
+        }
+
+        let mut received = 0;
+        let mut buf = [0u8; 16];
+        while time::timeout(Duration::from_millis(500), receiver.recv(&mut buf))
+            .await
+            .is_ok()
+        {
+            received += 1;
+        }
+        assert_eq!(
+            received, count,
+            "the full relay queue delayed the selected path"
+        );
     }
 }

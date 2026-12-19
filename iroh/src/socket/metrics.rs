@@ -10,12 +10,23 @@ pub struct Metrics {
     /// (never incremented).
     pub update_direct_addrs: Counter,
 
+    /// Incoming handshakes that the remote left to time out.
+    pub incoming_timed_out: Counter,
+    /// Incoming handshakes that the remote reset.
+    pub incoming_reset: Counter,
+    /// Incoming handshakes that the remote closed.
+    pub incoming_closed: Counter,
+    /// Incoming handshakes whose dialer did not trust the certificate of this endpoint.
+    pub incoming_untrusted: Counter,
+
     /// Number of bytes sent over IPv4.
     pub send_ipv4: Counter,
     /// Number of bytes sent over IPv6.
     pub send_ipv6: Counter,
     /// Number of bytes sent over the relay transport.
     pub send_relay: Counter,
+    /// Number of datagrams dropped because the send queue of a relay connection was full.
+    pub send_relay_queue_full: Counter,
 
     /// Number of data bytes received over the relay transport.
     pub recv_data_relay: Counter,
@@ -37,6 +48,27 @@ pub struct Metrics {
     ///
     /// This includes the initial assignment from no home relay to a home relay.
     pub relay_home_change: Counter,
+
+    /// Number of connections to a relay server that were established.
+    ///
+    /// Failed dial attempts are not counted. A relay that is reconnected to is counted
+    /// once per connection, so this grows on every reconnect.
+    pub relay_conns_success: Counter,
+    /// Number of failed attempts to connect to a relay server.
+    ///
+    /// Each attempt is counted, so an unreachable relay increments this on every retry.
+    pub relay_conns_failed: Counter,
+    /// Number of connections to a relay server that ended.
+    ///
+    /// Paired with [`Self::relay_conns_success`], so the number of current connections is
+    /// `relay_conns_success` - `relay_conns_closed`.
+    pub relay_conns_closed: Counter,
+    /// Number of relay connections on which the relay reported rate limiting.
+    ///
+    /// This is incremented at most once per connection, so it counts the affected
+    /// connections and not how often the relay reported the problem. Relate it to
+    /// [`Self::relay_conns_success`] to see how many connections were affected.
+    pub relay_conns_ratelimited: Counter,
 
     /*
      * Holepunching metrics
