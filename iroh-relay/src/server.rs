@@ -44,9 +44,9 @@ use n0_error::{e, stack_error};
 use n0_future::{StreamExt, task::AbortOnDropHandle};
 use rustls::server::WantsServerCert;
 use serde::Serialize;
-use tokio::sync::Semaphore;
 use tokio::{
     net::TcpListener,
+    sync::Semaphore,
     task::{JoinError, JoinSet},
 };
 use tokio_rustls_acme::{

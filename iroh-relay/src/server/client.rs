@@ -24,7 +24,6 @@ use tokio::{
 use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 use tracing::{Instrument, debug, trace, warn};
 
-use crate::server::MAX_QUEUED_BYTES_PER_CLIENT;
 use crate::{
     PingTracker,
     defaults::timeouts::SERVER_WRITE_TIMEOUT,
@@ -37,7 +36,7 @@ use crate::{
         streams::BytesStreamSink,
     },
     server::{
-        ConnectionId, OnDisconnectGuard,
+        ConnectionId, MAX_QUEUED_BYTES_PER_CLIENT, OnDisconnectGuard,
         clients::Clients,
         metrics::Metrics,
         streams::{RecvError as RelayRecvError, RelayedStream, SendError as RelaySendError},
