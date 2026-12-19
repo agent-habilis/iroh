@@ -2211,6 +2211,8 @@ mod tests {
 
     enum LateAddress {
         Ip,
+        /// A late IP address on connections that both sides configured for 12 paths.
+        IpWithTwelvePaths,
         TwoIps,
         /// A late IP address, then the peer moves to the relay that the join named first. The
         /// relay of the join was closed for the IP address, and must become a path.
@@ -2233,12 +2235,20 @@ mod tests {
         for _ in 0..6 {
             dead.push(run_relay_server().await?);
         }
+        let twelve_paths = matches!(kind, LateAddress::IpWithTwelvePaths);
         let bind = |key: SecretKey| {
-            Endpoint::builder(presets::N0)
+            let mut builder = Endpoint::builder(presets::N0)
                 .secret_key(key)
                 .relay_mode(RelayMode::Custom(relay_map.clone()))
-                .ca_tls_config(crate::tls::CaTlsConfig::insecure_skip_verify())
-                .bind()
+                .ca_tls_config(crate::tls::CaTlsConfig::insecure_skip_verify());
+            if twelve_paths {
+                builder = builder.transport_config(
+                    crate::endpoint::QuicTransportConfig::builder()
+                        .max_concurrent_multipath_paths(12)
+                        .build(),
+                );
+            }
+            builder.bind()
         };
         let s2 = SecretKey::generate();
         let ep1 = bind(SecretKey::generate()).await?;
@@ -2271,7 +2281,10 @@ mod tests {
 
         let mut also = None;
         let (late, events) = match kind {
-            LateAddress::Ip | LateAddress::TwoIps | LateAddress::IpThenOldRelayHome => {
+            LateAddress::Ip
+            | LateAddress::IpWithTwelvePaths
+            | LateAddress::TwoIps
+            | LateAddress::IpThenOldRelayHome => {
                 let port = ep2
                     .bound_sockets()
                     .into_iter()
@@ -2461,6 +2474,23 @@ mod tests {
             Duration::from_secs(5),
         )
         .await
+    }
+
+    /// Both sides allow 12 paths, so the dead opens of a join leave ids free: the late address
+    /// opens without the eviction of a pending relay.
+    #[tokio::test]
+    #[traced_test]
+    async fn test_late_ip_address_evicts_no_relay_when_the_negotiated_paths_are_not_used()
+    -> Result<()> {
+        late_address_after_a_join_with_dead_relays(
+            LateAddress::IpWithTwelvePaths,
+            1,
+            Duration::ZERO,
+            Duration::from_secs(5),
+        )
+        .await?;
+        assert!(!logs_contain("evicted a pending relay path"));
+        Ok(())
     }
 
     #[tokio::test]

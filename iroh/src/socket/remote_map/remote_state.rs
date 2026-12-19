@@ -784,93 +784,29 @@ impl RemoteStateActor {
 
     #[instrument(skip(self))]
     fn handle_path_event(&mut self, conn_id: ConnId, event: Result<NoqPathEvent, noq::Lagged>) {
-        let Ok(event) = event else {
-            warn!("missed a PathEvent, RemoteStateActor lagging");
-            // TODO: Is it possible to recover using the sync APIs to figure out what the
-            //    state of the connection and it's paths are?
-            return;
+        let event = match event {
+            Ok(event) => event,
+            Err(noq::Lagged(skipped)) => {
+                warn!(skipped, "missed PathEvents, RemoteStateActor lagging");
+                self.resync_paths(conn_id);
+                return;
+            }
         };
-        let Some(conn_state) = self.connections.get_mut(&conn_id) else {
+        let Some(conn_state) = self.connections.get(&conn_id) else {
             trace!("event for removed connection");
             return;
         };
-        let Some(conn) = conn_state.handle.upgrade() else {
+        if conn_state.handle.upgrade().is_none() {
             trace!("event for closed connection");
             return;
-        };
+        }
         trace!("path event");
         match event {
             NoqPathEvent::Established { id: path_id, .. } => {
-                // The event can be older than the close of the path.
-                if conn_state.closing.contains(&path_id) {
-                    return;
-                }
-                let Some(path) = conn.path(path_id) else {
-                    trace!("path open event for unknown path");
-                    return;
-                };
-
-                self.state
-                    .register_and_configure_path(conn_id, conn_state, &path);
-                // The open is answered: the path is not pending any more.
-                if conn_state.paths.contains_key(&path_id) {
-                    self.state.pending_opens.remove(&(conn_id, path_id));
-                }
-                // A removed path that stayed because it was the only one can close now.
-                let kept = &self.state.removed_kept;
-                if !kept.is_empty() {
-                    close_established(conn_id, conn_state, &conn, |tuple| {
-                        kept.contains(&tuple.remote())
-                    });
-                    self.forget_unused_removed();
-                }
-                self.select_path();
+                self.path_established(conn_id, path_id);
             }
             NoqPathEvent::Abandoned { id, reason, .. } => {
-                self.state.unarmed_paths.remove(&(conn_id, id));
-                let pending = self.state.pending_opens.remove(&(conn_id, id));
-                // Remove abandoned path from the conn state.
-                let removed = conn_state.remove_path(&id, &conn);
-                // A custom path that broke is opened again. noq replaces it after a network
-                // change, but with an idle timer, and the server can open no path.
-                if conn.side().is_client()
-                    && broke(&reason)
-                    && let Some(addr) = removed.as_ref().or(pending.as_ref())
-                    && custom_transport(addr).is_some()
-                {
-                    self.state.schedule_reopen(conn_id, addr.remote());
-                }
-                let Some(network_path) = removed else {
-                    debug!(%id, "path not in path_id_map");
-                    return;
-                };
-
-                // We track all known remote addresses for the peer in `State::paths`. The
-                // paths are tracked by remote address only (we ignore the local
-                // IP). Therefore, we mark a remote addr as abandoned in the remote-global
-                // state only once no connections have any path to that remote addr.
-                if !conn_state
-                    .paths
-                    .values()
-                    .any(|tuple| tuple.remote() == network_path.remote())
-                {
-                    self.state.paths.abandoned_path(&network_path.remote());
-                }
-
-                event!(
-                    target: "iroh::_events::path::abandoned",
-                    Level::DEBUG,
-                    remote = %self.state.endpoint_id.fmt_short(),
-                    %conn_id,
-                    path_id = %id,
-                    %network_path,
-                    ?reason
-                );
-
-                self.forget_unused_removed();
-
-                // If the remote closed our selected path, select a new one.
-                self.select_path();
+                self.path_abandoned(conn_id, id, broke(&reason));
             }
             NoqPathEvent::Discarded { id, path_stats, .. } => {
                 trace!(%id, ?path_stats, "path discarded");
@@ -885,6 +821,126 @@ impl RemoteStateActor {
                 #[cfg(test)]
                 panic!("Unhandled path event: {event:?}");
             }
+        }
+    }
+
+    /// A path of the connection is established.
+    fn path_established(&mut self, conn_id: ConnId, path_id: PathId) {
+        let Some(conn_state) = self.connections.get_mut(&conn_id) else {
+            return;
+        };
+        let Some(conn) = conn_state.handle.upgrade() else {
+            return;
+        };
+        // The event can be older than the close of the path.
+        if conn_state.closing.contains(&path_id) {
+            return;
+        }
+        let Some(path) = conn.path(path_id) else {
+            trace!("path open event for unknown path");
+            return;
+        };
+
+        self.state
+            .register_and_configure_path(conn_id, conn_state, &path);
+        // The open is answered: the path is not pending any more.
+        if conn_state.paths.contains_key(&path_id) {
+            self.state.pending_opens.remove(&(conn_id, path_id));
+        }
+        // A removed path that stayed because it was the only one can close now.
+        let kept = &self.state.removed_kept;
+        if !kept.is_empty() {
+            close_established(conn_id, conn_state, &conn, |tuple| {
+                kept.contains(&tuple.remote())
+            });
+            self.forget_unused_removed();
+        }
+        self.select_path();
+    }
+
+    /// A path of the connection is abandoned. `broke` is true if the reason is a broken path.
+    fn path_abandoned(&mut self, conn_id: ConnId, id: PathId, broke: bool) {
+        let Some(conn_state) = self.connections.get_mut(&conn_id) else {
+            return;
+        };
+        let Some(conn) = conn_state.handle.upgrade() else {
+            return;
+        };
+        self.state.unarmed_paths.remove(&(conn_id, id));
+        let pending = self.state.pending_opens.remove(&(conn_id, id));
+        // Remove abandoned path from the conn state.
+        let removed = conn_state.remove_path(&id, &conn);
+        // A custom path that broke is opened again. noq replaces it after a network
+        // change, but with an idle timer, and the server can open no path.
+        if conn.side().is_client()
+            && broke
+            && let Some(addr) = removed.as_ref().or(pending.as_ref())
+            && custom_transport(addr).is_some()
+        {
+            self.state.schedule_reopen(conn_id, addr.remote());
+        }
+        let Some(network_path) = removed else {
+            debug!(%id, "path not in path_id_map");
+            return;
+        };
+
+        // We track all known remote addresses for the peer in `State::paths`. The
+        // paths are tracked by remote address only (we ignore the local
+        // IP). Therefore, we mark a remote addr as abandoned in the remote-global
+        // state only once no connections have any path to that remote addr.
+        if !conn_state
+            .paths
+            .values()
+            .any(|tuple| tuple.remote() == network_path.remote())
+        {
+            self.state.paths.abandoned_path(&network_path.remote());
+        }
+
+        event!(
+            target: "iroh::_events::path::abandoned",
+            Level::DEBUG,
+            remote = %self.state.endpoint_id.fmt_short(),
+            %conn_id,
+            path_id = %id,
+            %network_path,
+            broke
+        );
+
+        self.forget_unused_removed();
+
+        // If the remote closed our selected path, select a new one.
+        self.select_path();
+    }
+
+    /// Brings the paths of a connection back in line with noq after events were lost: a path
+    /// that noq has not open is gone, and an open path that the state does not know is new.
+    fn resync_paths(&mut self, conn_id: ConnId) {
+        let Some(conn_state) = self.connections.get(&conn_id) else {
+            return;
+        };
+        let Some(conn) = conn_state.handle.upgrade() else {
+            return;
+        };
+        let open = conn.open_paths();
+        // The reason of a lost Abandoned event is not known. A custom path of the client is
+        // opened again if it was not closed by this side.
+        let gone: Vec<(PathId, bool)> = conn_state
+            .paths
+            .keys()
+            .filter(|id| !open.contains(id))
+            .map(|id| (*id, !conn_state.closing.contains(id)))
+            .collect();
+        let new: Vec<PathId> = open
+            .iter()
+            .filter(|id| !conn_state.paths.contains_key(id) && !conn_state.closing.contains(id))
+            .copied()
+            .collect();
+        debug!(%conn_id, ?gone, ?new, "resync of the paths after lost events");
+        for (id, broke) in gone {
+            self.path_abandoned(conn_id, id, broke);
+        }
+        for id in new {
+            self.path_established(conn_id, id);
         }
     }
 
@@ -1636,7 +1692,8 @@ impl State {
     /// A direct address comes when every path id of the connection is in use. A relay open that
     /// nothing answers keeps its id until it times out, so the address has no id for 15 s. This
     /// closes the oldest relay path that is pending and has received nothing, and gives its
-    /// address a later retry. An established path stays. A refused close keeps the path.
+    /// address a later retry. The close frees an id only after the peer raises the limit of
+    /// path ids. An established path stays. A refused close keeps the path.
     /// Returns true if it closed one.
     fn evict_pending_relay(
         &mut self,
@@ -1644,15 +1701,9 @@ impl State {
         conn_state: &mut ConnectionState,
         conn: &noq::Connection,
     ) -> bool {
-        let in_use = path_ids_in_use(
-            conn_state.paths.keys().copied(),
-            self.pending_opens
-                .keys()
-                .filter(|(id, _)| *id == conn_id)
-                .map(|(_, path_id)| *path_id),
-            conn_state.closing.iter().copied(),
-        );
-        if in_use < crate::socket::MAX_MULTIPATH_PATHS as usize {
+        // noq never reuses a path id: an open fails when the next id is above the limit that
+        // the peer allows. The peer raises the limit after it drops a path.
+        if conn.remaining_path_ids() != Some(0) {
             return false;
         }
         let oldest = self
@@ -1761,21 +1812,6 @@ impl State {
             .map(|d| d.addr)
             .collect()
     }
-}
-
-/// How many path ids a connection uses. An id counts once, whether its path is established,
-/// pending or closed and not abandoned yet.
-fn path_ids_in_use(
-    paths: impl IntoIterator<Item = PathId>,
-    pending: impl IntoIterator<Item = PathId>,
-    closing: impl IntoIterator<Item = PathId>,
-) -> usize {
-    paths
-        .into_iter()
-        .chain(pending)
-        .chain(closing)
-        .collect::<BTreeSet<_>>()
-        .len()
 }
 
 /// Closes a path and records its id in `closing` until the Abandoned event of the path. Returns
@@ -2321,33 +2357,6 @@ async fn maybe_next<S: Stream + Unpin>(maybe_stream: Option<&mut S>) -> Option<O
 mod tests {
     use super::*;
 
-    fn ids(ids: &[u32]) -> Vec<PathId> {
-        ids.iter().map(|id| PathId::from(*id)).collect()
-    }
-
-    /// Path 0 and 3 paths that this side opened and that are established (the open stays in the
-    /// pending map until the path is abandoned), and 1 relay open that nothing answered. That is
-    /// 5 ids, so 3 ids are free.
-    #[test]
-    fn a_path_id_counts_once_in_the_ids_in_use() {
-        let in_use = path_ids_in_use(ids(&[0, 1, 2, 3]), ids(&[1, 2, 3, 4]), Vec::new());
-        assert_eq!(in_use, 5);
-    }
-
-    /// A closed path is in the paths and in the closing set, and counts once.
-    #[test]
-    fn a_closing_path_counts_once_in_the_ids_in_use() {
-        let in_use = path_ids_in_use(ids(&[0, 1, 2]), Vec::new(), ids(&[1, 2]));
-        assert_eq!(in_use, 3);
-    }
-
-    /// A pending path that was closed is in the closing set only: its id is still used.
-    #[test]
-    fn a_closed_pending_path_still_uses_its_id() {
-        let in_use = path_ids_in_use(ids(&[0]), Vec::new(), ids(&[4]));
-        assert_eq!(in_use, 2);
-    }
-
     #[tokio::test]
     async fn blocked_relay_does_not_delay_direct_initial() {
         let receiver = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -2800,6 +2809,64 @@ mod tests {
                 .filter(|id| !gone.contains(id))
                 .count()
         }
+    }
+
+    /// noq keeps 32 path events per connection. A reader that lags loses the oldest ones, and
+    /// an Abandoned event among them leaves a dead path in the state of the connection.
+    #[cfg(with_crypto_provider)]
+    #[tokio::test]
+    async fn a_lost_abandoned_event_does_not_leave_a_dead_path_in_the_state() {
+        let mut t = three_paths().await;
+        let conn_id = ConnId(t.conn.stable_id());
+        t.conn
+            .path(t.first.0)
+            .expect("the path exists")
+            .close()
+            .expect("the path closes");
+        // Read the event from the stream of the test, so that the actor never sees it.
+        let abandoned = time::timeout(Duration::from_secs(5), async {
+            while let Some(event) = t.events.next().await {
+                if matches!(event, Ok(NoqPathEvent::Abandoned { id, .. }) if id == t.first.0) {
+                    return true;
+                }
+            }
+            false
+        })
+        .await;
+        assert_eq!(abandoned, Ok(true), "noq abandons the closed path");
+
+        t.actor.handle_path_event(conn_id, Err(noq::Lagged(1)));
+
+        let paths = &t.actor.connections[&conn_id].paths;
+        assert!(
+            !paths.contains_key(&t.first.0),
+            "the abandoned path is still in the state after the actor lagged: {paths:?}"
+        );
+    }
+
+    /// A lost Established event leaves a working path unknown to the actor.
+    #[cfg(with_crypto_provider)]
+    #[tokio::test]
+    async fn a_lost_established_event_does_not_leave_a_working_path_unknown() {
+        let mut t = three_paths().await;
+        let conn_id = ConnId(t.conn.stable_id());
+        let unknown = t.second.0;
+        t.actor
+            .connections
+            .get_mut(&conn_id)
+            .expect("the connection exists")
+            .paths
+            .remove(&unknown);
+
+        t.actor.handle_path_event(conn_id, Err(noq::Lagged(1)));
+
+        // The harness names the paths by made-up addresses. The actor reads the address of the
+        // path from noq, so only the id is compared.
+        let paths = &t.actor.connections[&conn_id].paths;
+        assert!(
+            paths.contains_key(&unknown),
+            "the open path is still unknown after the actor lagged: {paths:?}"
+        );
     }
 
     #[cfg(with_crypto_provider)]
