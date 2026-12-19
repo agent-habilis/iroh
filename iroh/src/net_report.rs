@@ -715,7 +715,17 @@ impl Client {
             }
             false
         } else {
-            // Incremental reports, here the requirements are reduced further
+            // Incremental reports, here the requirements are reduced further.
+            // A relay that the last report did not measure by QAD has only its HTTPS probes as a
+            // latency source. The report waits for them.
+            if let Some(last) = &self.reports.last
+                && self.relay_map.relays::<Vec<_>>().iter().any(|relay| {
+                    !last.relay_latency.has_qad(&relay.url)
+                        && !report.relay_latency.has_https(&relay.url)
+                })
+            {
+                return false;
+            }
             match (state.have_v4, state.have_v6) {
                 (true, true) => {
                     // Both IPv4 and IPv6 are expected to be available
@@ -1203,6 +1213,60 @@ mod tests {
 
         drop(client);
         server.shutdown().await?;
+        Ok(())
+    }
+
+    /// With a relay that has QAD and a relay that has not, an incremental report is not done
+    /// after the QAD result: the relay without QAD still needs its HTTPS probes.
+    #[tokio::test(flavor = "multi_thread")]
+    #[traced_test]
+    async fn test_incremental_reports_measure_a_relay_without_qad_beside_one_with_qad() -> Result<()>
+    {
+        let (qad_server, qad_relay) = test_utils::relay().await;
+        let plain_server =
+            iroh_relay::server::Server::spawn(iroh_relay::server::testing::server_config())
+                .await
+                .anyerr()?;
+        let plain_url = plain_server.https_url().expect("should work as relay");
+        let plain_relay = RelayConfig::new(plain_url.clone(), None);
+        let relay_map = RelayMap::from_iter([qad_relay, plain_relay]);
+
+        let ep = noq::Endpoint::client(SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0)).anyerr()?;
+        let quic_config = QuicConfig {
+            ep: ep.clone(),
+            client_config: iroh_relay::tls::make_dangerous_client_config(),
+            ipv4: true,
+            ipv6: true,
+        };
+        let resolver = DnsResolver::new();
+        let tls_config = CaTlsConfig::insecure_skip_verify()
+            .client_config(default_provider())
+            .expect("infallible");
+        let opts = Options::new(tls_config).quic_config(Some(quic_config));
+        let mut client = Client::new(resolver, relay_map, opts, Default::default());
+        // A host with IPv4 only: 1 IPv4 QAD result is all that an incremental report asks for.
+        let if_state = IfStateDetails {
+            have_v4: true,
+            have_v6: false,
+        };
+
+        // The first report is a full report, the next ones are incremental.
+        for i in 0..3 {
+            let cancel = CancellationToken::new();
+            let r = client
+                .get_report(if_state.clone(), false, cancel.child_token())
+                .await;
+            assert!(
+                r.relay_latency.get(&plain_url).is_some(),
+                "report {i} has no latency for the relay without QAD: {r:?}"
+            );
+            cancel.cancel();
+        }
+
+        drop(client);
+        ep.wait_idle().await;
+        qad_server.shutdown().await?;
+        plain_server.shutdown().await?;
         Ok(())
     }
 
