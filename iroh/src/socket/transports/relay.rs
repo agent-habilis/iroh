@@ -115,7 +115,11 @@ impl RelayTransport {
             let dm = match self.poll_recv_queue(cx) {
                 Poll::Ready(Some(recv)) => recv,
                 Poll::Ready(None) => {
-                    error!("relay_recv_channel closed");
+                    if self.actor_stop.is_cancelled() {
+                        debug!("relay_recv_channel closed after the relay actor stopped");
+                    } else {
+                        error!("relay_recv_channel closed");
+                    }
                     return Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::NotConnected,
                         "connection closed",
@@ -216,6 +220,15 @@ impl RelayTransport {
         }
     }
 
+    /// Whether the relay actor dropped the queue after it was told to stop. Nothing can wake
+    /// a poll on a closed queue, so the caller must not poll the transport again.
+    pub(super) fn is_closed(&self) -> bool {
+        self.pending_item.is_none()
+            && self.actor_stop.is_cancelled()
+            && self.relay_datagram_recv_queue.is_closed()
+            && self.relay_datagram_recv_queue.is_empty()
+    }
+
     pub(super) fn local_addr_watch(&self) -> RelayAddrWatcher {
         let my_endpoint_id = self.my_endpoint_id;
         self.my_relay
@@ -235,7 +248,8 @@ impl RelayTransport {
     }
 
     /// Makes sure we have a pending item stored, if not, it'll poll a new one from the queue.
-    /// Is pending, not `None`, if the actor was told to stop and dropped the queue.
+    /// Is `None` when the actor dropped the queue, also after it was told to stop. A pending
+    /// poll on a closed queue would never wake the caller.
     ///
     /// Returns a mutable reference to the stored pending item.
     #[inline]
@@ -250,9 +264,6 @@ impl RelayTransport {
 
         let item = match self.relay_datagram_recv_queue.poll_recv(cx) {
             Poll::Ready(Some(item)) => item,
-            // The actor drops the queue when it is told to stop. The socket is marked closed
-            // only later, so noq can still poll until then.
-            Poll::Ready(None) if self.actor_stop.is_cancelled() => return Poll::Pending,
             Poll::Ready(None) => return Poll::Ready(None),
             Poll::Pending => return Poll::Pending,
         };
@@ -719,6 +730,30 @@ mod tests {
                 "empty queue must not self-wake"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_closed_relay_queue_never_leaves_a_poll_without_a_wake() {
+        let (mut transport, sender) = test_relay_transport();
+        transport.actor_stop.cancel();
+        drop(sender);
+
+        let wakes = Arc::new(WakeCounter::default());
+        let waker = Waker::from(wakes.clone());
+        let mut cx = Context::from_waker(&waker);
+        let mut storage = [[0u8; 1472]; 2];
+        let mut bufs = storage.each_mut().map(|buf| io::IoSliceMut::new(buf));
+        let mut metas = [noq_udp::RecvMeta::default(); 2];
+        let mut recv_infos: [RecvInfo; 2] = std::array::from_fn(|_| RecvInfo::default());
+
+        let polled = transport.poll_recv(&mut cx, &mut bufs, &mut metas, &mut recv_infos);
+
+        // Nothing can wake a poll on a closed queue, so a Pending result would park the
+        // caller for good unless another transport wakes it.
+        assert!(
+            polled.is_ready() || wakes.0.load(Ordering::Relaxed) > 0,
+            "poll_recv returned Pending on a closed queue and will never wake the caller"
+        );
     }
 
     #[tokio::test]

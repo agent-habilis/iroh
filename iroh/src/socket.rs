@@ -3032,6 +3032,73 @@ mod tests {
         Ok(())
     }
 
+    // An endpoint with a relay and no IP transport has nothing else that wakes its driver while
+    // it closes. The close must still send the close frame to the peer, end without a warning,
+    // and take no more time than before.
+    #[tokio::test]
+    #[traced_test]
+    async fn a_relay_only_endpoint_closes_clean_with_an_open_connection() -> Result {
+        use crate::{RelayMode, test_utils::run_relay_server};
+
+        let (relay_map, _relay_url, _guard) = run_relay_server().await?;
+        let bind = || {
+            let relay_map = relay_map.clone();
+            async move {
+                let ep = Endpoint::builder(presets::Minimal)
+                    .relay_mode(RelayMode::Custom(relay_map))
+                    .alpns(vec![ALPN.to_vec()])
+                    .ca_tls_config(CaTlsConfig::insecure_skip_verify())
+                    .bind()
+                    .await?;
+                ep.online().await;
+                Ok::<_, n0_error::AnyError>(ep)
+            }
+        };
+        let (closing, peer) = (bind().await?, bind().await?);
+        let accepting = tokio::spawn({
+            let closing = closing.clone();
+            async move {
+                let incoming = closing.accept().await.expect("the endpoint is open");
+                incoming.await.expect("a connection")
+            }
+        });
+        let full = closing.addr();
+        let relay_only = EndpointAddr::new(full.id).with_addrs(
+            full.relay_urls()
+                .map(|url| TransportAddr::Relay(url.clone()))
+                .collect::<Vec<_>>(),
+        );
+        let conn = peer.connect(relay_only, ALPN).await?;
+        let _accepted = accepting.await.anyerr()?;
+
+        let start = std::time::Instant::now();
+        closing.close().await;
+        let elapsed = start.elapsed();
+        let reason = time::timeout(Duration::from_secs(10), conn.closed())
+            .await
+            .anyerr()?;
+        eprintln!("RELAYONLYCLOSE elapsed {elapsed:?} peer saw {reason:?}");
+
+        assert!(
+            matches!(
+                reason,
+                crate::endpoint::ConnectionError::ApplicationClosed(_)
+            ),
+            "the peer did not get the close frame: {reason:?}"
+        );
+        logs_assert(|lines: &[&str]| {
+            match lines.iter().find(|line| {
+                (line.contains(" WARN ") && !line.contains("Insecure TLS"))
+                    || line.contains(" ERROR ")
+            }) {
+                Some(line) => Err(format!("a warning or error during the close: {line}")),
+                None => Ok(()),
+            }
+        });
+        peer.close().await;
+        Ok(())
+    }
+
     // The handler of a message can wait on a remote actor, and that actor stops at the close as
     // well. The actor of the socket must still end within the budget of `close` and not make it
     // log that its tasks did not finish.

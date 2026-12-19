@@ -320,7 +320,7 @@ impl Transports {
             for transport in self.ip.iter_mut() {
                 poll_transport!(transport);
             }
-            for transport in self.relay.iter_mut() {
+            for transport in self.relay.iter_mut().filter(|t| !t.is_closed()) {
                 poll_transport!(transport);
             }
             for transport in self.custom.iter_mut() {
@@ -330,7 +330,7 @@ impl Transports {
             for transport in self.custom.iter_mut().rev() {
                 poll_transport!(transport);
             }
-            for transport in self.relay.iter_mut().rev() {
+            for transport in self.relay.iter_mut().rev().filter(|t| !t.is_closed()) {
                 poll_transport!(transport);
             }
             #[cfg(not(wasm_browser))]
