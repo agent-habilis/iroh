@@ -1358,7 +1358,7 @@ impl EndpointInner {
         rx.await.ok()
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "unstable-custom-transports"))]
     pub(crate) async fn pending_relay_opens(&self, id: EndpointId) -> Option<usize> {
         let (tx, rx) = oneshot::channel();
         self.remote_actors

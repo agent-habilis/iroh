@@ -498,7 +498,7 @@ impl RemoteStateActor {
                 };
                 tx.send(info).ok();
             }
-            #[cfg(test)]
+            #[cfg(all(test, feature = "unstable-custom-transports"))]
             RemoteStateMessage::PendingRelayOpens(tx) => {
                 let pending = self
                     .state
@@ -1894,7 +1894,7 @@ pub(crate) enum RemoteStateMessage {
     /// This currently only includes a list of all known transport addresses for the remote.
     RemoteInfo(oneshot::Sender<RemoteInfo>),
     /// The number of relay opens that no path answered yet, on every connection.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "unstable-custom-transports"))]
     PendingRelayOpens(oneshot::Sender<usize>),
     /// The network status has changed in some way
     NetworkChange { is_major: bool },
