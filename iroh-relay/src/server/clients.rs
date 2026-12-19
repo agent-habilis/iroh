@@ -836,6 +836,74 @@ mod tests {
         Ok(())
     }
 
+    /// The owner of a block of memory that tells when the block is freed.
+    struct Block(Vec<u8>, Arc<std::sync::atomic::AtomicBool>);
+
+    impl AsRef<[u8]> for Block {
+        fn as_ref(&self) -> &[u8] {
+            &self.0
+        }
+    }
+
+    impl Drop for Block {
+        fn drop(&mut self) {
+            self.1.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// The counted bytes of a queue equal the memory that it holds: a queued datagram has a
+    /// buffer of its own.
+    #[tokio::test]
+    #[traced_test]
+    async fn a_queued_datagram_holds_a_buffer_of_its_own() -> Result {
+        let clients = Clients::default();
+        let metrics = Arc::new(Metrics::default());
+        let (key, rw) = idle_client(&clients, 1, &metrics);
+        let from = SecretKey::from_bytes(&[9; 32]).public();
+
+        // The connection takes this datagram, and its write waits for the reader. The next
+        // datagram stays in the queue.
+        clients.send_packet(
+            key,
+            Datagrams::from(&vec![0u8; 32 * 1024][..]),
+            from,
+            &metrics,
+        )?;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while clients
+                .0
+                .clients
+                .get(&key)
+                .unwrap()
+                .active
+                .packets_waiting()
+                != 0
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .std_context("the connection did not take the datagram")?;
+
+        let freed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let block = bytes::Bytes::from_owner(Block(vec![7u8; 64 * 1024], freed.clone()));
+        let datagram = Datagrams {
+            ecn: None,
+            segment_size: None,
+            contents: block.slice(0..1),
+        };
+        clients.send_packet(key, datagram, from, &metrics)?;
+        drop(block);
+
+        assert!(
+            freed.load(std::sync::atomic::Ordering::SeqCst),
+            "a queued datagram shares memory with the block that it was cut from"
+        );
+        drop(rw);
+        clients.shutdown().await;
+        Ok(())
+    }
+
     #[tokio::test]
     #[traced_test]
     async fn send_queues_of_all_clients_are_limited_in_bytes() -> Result {

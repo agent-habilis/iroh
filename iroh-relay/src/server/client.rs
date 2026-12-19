@@ -236,7 +236,7 @@ impl Client {
         let len = data.contents.len();
         let before = self.queued.fetch_add(len, Ordering::Relaxed);
         let total_before = self.queued_total.fetch_add(len, Ordering::Relaxed);
-        let packet = Packet {
+        let mut packet = Packet {
             src,
             data,
             _reserved: Some(Arc::new(Reservation {
@@ -252,6 +252,9 @@ impl Client {
         if before > 0 && over {
             return Err(TrySendError::Full(packet));
         }
+        // The queued datagram holds a buffer of its own, so that the counted bytes equal the
+        // memory that the queue holds.
+        packet.data.contents = bytes::Bytes::copy_from_slice(&packet.data.contents);
         self.packet_queue.try_send(packet)
     }
 
