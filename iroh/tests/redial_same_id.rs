@@ -2,7 +2,14 @@
 //! that address must work, while the connection to the dead one still lives.
 #![cfg(all(with_crypto_provider, not(wasm_browser)))]
 
-use std::{sync::mpsc, thread};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    },
+    thread,
+};
 
 use iroh::{
     Endpoint, EndpointAddr, RelayMode, SecretKey,
@@ -136,4 +143,55 @@ async fn redial_with_only_the_dead_connection() -> Result<()> {
 #[tokio::test(flavor = "multi_thread")]
 async fn redial_while_the_returned_remote_holds_a_connection_in() -> Result<()> {
     redial_after_death(true).await
+}
+
+/// A guard, not a red test: it passes with and without the copies of the first Initial. The
+/// copies of the second dial go to other addresses of the same remote. The remote must make 1
+/// connection of them, and no more. The test prints the datagrams that the remote gets.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_dial_to_a_healthy_remote_makes_one_connection() -> Result<()> {
+    let server = bind(SecretKey::generate()).await?;
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let counter = accepted.clone();
+    let endpoint = server.clone();
+    tokio::spawn(async move {
+        while let Some(incoming) = endpoint.accept().await {
+            counter.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let connection = incoming.await.anyerr()?;
+                while let Ok((mut send, mut recv)) = connection.accept_bi().await {
+                    let body = recv.read_to_end(16).await.anyerr()?;
+                    send.write_all(&body).await.anyerr()?;
+                    send.finish().anyerr()?;
+                }
+                n0_error::Ok(())
+            });
+        }
+    });
+    let addr = server.addr();
+    let ips = addr.ip_addrs().count();
+    if ips < 2 {
+        eprintln!("GUARD skipped: the remote has {ips} IP address, the guard needs 2");
+        return Ok(());
+    }
+
+    let client = bind(SecretKey::generate()).await?;
+    let first = client.connect(addr.clone(), ALPN).await.anyerr()?;
+    ping(&first).await?;
+    assert_eq!(accepted.load(Ordering::SeqCst), 1);
+
+    let metrics = server.metrics().socket.clone();
+    let datagrams = || metrics.recv_datagrams.get();
+    let bytes = || metrics.recv_data_ipv4.get() + metrics.recv_data_ipv6.get();
+    let (datagrams_before, bytes_before) = (datagrams(), bytes());
+    let second = client.connect(addr, ALPN).await.anyerr()?;
+    ping(&second).await?;
+    time::sleep(Duration::from_millis(500)).await;
+    eprintln!(
+        "GUARD remote IPs {ips}, the second dial: {} datagrams, {} bytes at the remote",
+        datagrams() - datagrams_before,
+        bytes() - bytes_before
+    );
+    assert_eq!(accepted.load(Ordering::SeqCst), 2);
+    Ok(())
 }
