@@ -12,6 +12,10 @@ pub struct Metrics {
 
     /// Incoming handshakes that the remote left to time out.
     pub incoming_timed_out: Counter,
+    /// Incoming handshakes that timed out before this endpoint accepted them: the remote went
+    /// silent, or the Initial waited in the queue of this endpoint for longer than the idle
+    /// timeout.
+    pub incoming_handshake_timed_out: Counter,
     /// Incoming handshakes that the remote reset.
     pub incoming_reset: Counter,
     /// Incoming handshakes that the remote closed.

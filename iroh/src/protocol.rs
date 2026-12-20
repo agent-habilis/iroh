@@ -737,6 +737,19 @@ fn is_own_close(err: &ConnectionError, endpoint: &Endpoint) -> bool {
     matches!(err, ConnectionError::LocallyClosed) && close_has_started(endpoint)
 }
 
+/// Counts the error of `Incoming::accept`.
+///
+/// `TimedOut` is not an end that the remote caused: the remote can have gone silent, or the
+/// Initial can have waited in the queue of this endpoint for longer than the idle timeout. This
+/// endpoint cannot tell which.
+fn count_accept_end(err: &ConnectionError, endpoint: &Endpoint, in_a_row: &AtomicUsize) {
+    if matches!(err, ConnectionError::TimedOut) {
+        endpoint.socket_metrics().incoming_handshake_timed_out.inc();
+    } else {
+        count_orderly_end(err, endpoint, in_a_row);
+    }
+}
+
 /// Whether `close` of the endpoint was called. `Endpoint::is_closed` is true only at its end.
 fn close_has_started(endpoint: &Endpoint) -> bool {
     n0_future::future::now_or_never(endpoint.closed()).is_some()
@@ -793,7 +806,7 @@ async fn handle_connection(
     let mut accepting = match incoming.accept() {
         Ok(conn) => conn,
         Err(err) => {
-            count_orderly_end(&err, &endpoint, &in_a_row);
+            count_accept_end(&err, &endpoint, &in_a_row);
             log_unless_orderly!(
                 is_orderly_end(&err),
                 ?remote_addr,
@@ -1558,6 +1571,28 @@ mod tests {
 
         client.close().await;
         router.shutdown().await.anyerr()?;
+        Ok(())
+    }
+
+    // `Incoming::accept` fails with `TimedOut` for a handshake that did not start: the remote
+    // vanished, or the Initial waited in the queue of this endpoint for longer than the idle
+    // timeout. This end cannot tell which. So such a handshake is not a proof that the remote
+    // ended it, and it must not count toward the run of ends that the remote caused.
+    #[tokio::test]
+    async fn a_handshake_that_timed_out_at_accept_is_not_counted_as_an_end_by_the_remote() -> Result
+    {
+        let endpoint = Endpoint::bind(presets::Minimal).await?;
+        let in_a_row = AtomicUsize::new(0);
+
+        for _ in 0..ORDERLY_ENDS_IN_A_ROW {
+            count_accept_end(&ConnectionError::TimedOut, &endpoint, &in_a_row);
+        }
+
+        assert_eq!(in_a_row.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            endpoint.socket_metrics().incoming_handshake_timed_out.get(),
+            ORDERLY_ENDS_IN_A_ROW as u64
+        );
         Ok(())
     }
 
