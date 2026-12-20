@@ -341,7 +341,7 @@ pub enum RunError {
         source: ForwardPacketError,
     },
     #[error("Flush")]
-    Flush {},
+    Flush { source: WriteFrameError },
     #[error(transparent)]
     HandleFrame {
         #[error(from)]
@@ -354,7 +354,7 @@ pub enum RunError {
     #[error("Writing a frame failed")]
     WriteFrame { source: WriteFrameError },
     #[error("Tick flush")]
-    TickFlush {},
+    TickFlush { source: WriteFrameError },
 }
 
 /// Whether the error says that the client went away: its connection reset, broke, or ended in the
@@ -479,7 +479,9 @@ where
                 _ = done.cancelled() => {
                     trace!("actor loop cancelled, exiting");
                     // final flush
-                    self.flush().await.map_err(|_| e!(RunError::Flush))?;
+                    self.flush()
+                        .await
+                        .map_err(|err| e!(RunError::Flush, err))?;
                     break;
                 }
                 limited = rate_limited_signal(&mut self.rate_limited), if !rate_limit_notified => {
@@ -534,7 +536,9 @@ where
                 }
             }
 
-            self.flush().await.map_err(|_| e!(RunError::TickFlush))?;
+            self.flush()
+                .await
+                .map_err(|err| e!(RunError::TickFlush, err))?;
         }
         Ok(())
     }
@@ -1216,11 +1220,76 @@ mod tests {
         }
     }
 
+    /// A stream that never has a frame to read, and fails each flush with `kind`, as the socket
+    /// of a client that is gone does.
+    struct FailsOnFlush(std::io::ErrorKind);
+
+    impl Stream for FailsOnFlush {
+        type Item = Result<bytes::Bytes, crate::protos::streams::StreamError>;
+
+        fn poll_next(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Self::Item>> {
+            std::task::Poll::Pending
+        }
+    }
+
+    impl n0_future::Sink<bytes::Bytes> for FailsOnFlush {
+        type Error = crate::protos::streams::StreamError;
+
+        fn poll_ready(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn start_send(
+            self: std::pin::Pin<&mut Self>,
+            _item: bytes::Bytes,
+        ) -> Result<(), Self::Error> {
+            Ok(())
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Err(n0_error::AnyError::from_std(
+                tokio_websockets::Error::Io(std::io::Error::from(self.0)),
+            )))
+        }
+
+        fn poll_close(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
     /// Runs the actor of a client on `stream` until it exits.
     async fn run_client_with_stream(stream: FailsOnRead) {
+        run_client(stream, CancellationToken::new(), None).await;
+    }
+
+    /// Runs the actor of a client on `stream` until it exits. The actor has `message` to send
+    /// when it starts.
+    async fn run_client<S>(stream: S, done: CancellationToken, message: Option<RelayToClientMsg>)
+    where
+        S: Stream<Item = Result<bytes::Bytes, crate::protos::streams::StreamError>>
+            + n0_future::Sink<bytes::Bytes, Error = crate::protos::streams::StreamError>
+            + Unpin
+            + Send
+            + 'static,
+    {
         let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(0u64);
         let (_send_queue_s, send_queue_r) = mpsc::channel(10);
-        let (_message_s, message_r) = mpsc::channel(10);
+        let (message_s, message_r) = mpsc::channel(10);
+        if let Some(message) = message {
+            message_s.send(message).await.expect("the queue has room");
+        }
         let endpoint_id = SecretKey::from_bytes(&rng.random()).public();
         let actor = Actor {
             stream: RelayedStream::new(stream, crate::KeyCache::test()),
@@ -1235,7 +1304,7 @@ mod tests {
             rate_limited: None,
             metrics: Arc::new(Metrics::default()),
         };
-        actor.run(CancellationToken::new()).await;
+        actor.run(done).await;
     }
 
     /// Runs the actor of a client whose stream fails its first read with `error`.
@@ -1262,6 +1331,60 @@ mod tests {
             {
                 Some(line) => Err(format!("a client that went away is a warning: {line}")),
                 None => Ok(()),
+            }
+        });
+    }
+
+    /// A client that is gone can also show it first in a flush: the final flush of the actor,
+    /// or the flush after a frame. Neither is a warning.
+    #[tokio::test]
+    #[traced_test]
+    async fn a_client_that_is_gone_at_a_flush_is_not_a_warning() {
+        for kind in [
+            std::io::ErrorKind::ConnectionReset,
+            std::io::ErrorKind::BrokenPipe,
+        ] {
+            let done = CancellationToken::new();
+            done.cancel();
+            run_client(FailsOnFlush(kind), done, None).await;
+            run_client(
+                FailsOnFlush(kind),
+                CancellationToken::new(),
+                Some(RelayToClientMsg::Status(Status::RateLimited)),
+            )
+            .await;
+        }
+        logs_assert(|lines: &[&str]| {
+            match lines
+                .iter()
+                .find(|line| line.contains(" WARN ") && line.contains("actor errored"))
+            {
+                Some(line) => Err(format!("a client that went away is a warning: {line}")),
+                None => Ok(()),
+            }
+        });
+    }
+
+    /// Any other error at a flush is a fault that the relay must say.
+    #[tokio::test]
+    #[traced_test]
+    async fn another_error_at_a_flush_stays_a_warning() {
+        let done = CancellationToken::new();
+        done.cancel();
+        run_client(
+            FailsOnFlush(std::io::ErrorKind::PermissionDenied),
+            done,
+            None,
+        )
+        .await;
+        logs_assert(|lines: &[&str]| {
+            if lines
+                .iter()
+                .any(|line| line.contains(" WARN ") && line.contains("actor errored"))
+            {
+                Ok(())
+            } else {
+                Err("an error of a flush was not logged as a warning".to_owned())
             }
         });
     }
