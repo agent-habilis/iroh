@@ -13,7 +13,7 @@ use std::{
 
 use iroh::{
     Endpoint, EndpointAddr, RelayMode, SecretKey,
-    endpoint::{Connection, presets},
+    endpoint::{Connection, QuicTransportConfig, presets},
 };
 use n0_error::{Result, StdResultExt};
 use n0_future::{
@@ -34,6 +34,21 @@ async fn bind(secret: SecretKey) -> Result<Endpoint> {
         .secret_key(secret)
         .relay_mode(RelayMode::Disabled)
         .alpns(vec![ALPN.to_vec()])
+        .bind()
+        .await
+        .anyerr()
+}
+
+async fn bind_with_keep_alive(secret: SecretKey, keep_alive: Duration) -> Result<Endpoint> {
+    Endpoint::builder(presets::Minimal)
+        .secret_key(secret)
+        .relay_mode(RelayMode::Disabled)
+        .alpns(vec![ALPN.to_vec()])
+        .transport_config(
+            QuicTransportConfig::builder()
+                .keep_alive_interval(keep_alive)
+                .build(),
+        )
         .bind()
         .await
         .anyerr()
@@ -199,12 +214,16 @@ async fn a_second_dial_to_a_healthy_remote_makes_one_connection() -> Result<()> 
     Ok(())
 }
 
-/// A connection to a remote that died with no close ends when its idle time ends: 30 s. The
-/// reopen of its dead path must not add to that time.
+/// A connection to a remote that died with no close ends when its idle time ends: 30 s after the
+/// first packet that the connection sends after its last receive. That packet is a keep-alive in
+/// the worst case, so the close comes at most 1 keep-alive interval later. The reopen of its dead
+/// path must not add to that time.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_connection_to_a_dead_remote_closes_when_its_idle_time_ends() -> Result<()> {
     const IDLE: Duration = Duration::from_secs(30);
-    let client = bind(SecretKey::generate()).await?;
+    const KEEP_ALIVE: Duration = Duration::from_secs(5);
+    const MARGIN: Duration = Duration::from_secs(5);
+    let client = bind_with_keep_alive(SecretKey::generate(), KEEP_ALIVE).await?;
     let server = Mortal::start(SecretKey::generate(), None).await?;
     let connection = client.connect(server.addr.clone(), ALPN).await.anyerr()?;
     ping(&connection).await?;
@@ -255,7 +274,7 @@ async fn a_connection_to_a_dead_remote_closes_when_its_idle_time_ends() -> Resul
     let timeline = timeline.lock().expect("lock").join("\n");
     closed.std_context("the connection to the dead remote stays open")?;
     assert!(
-        closed_after < IDLE + Duration::from_secs(5),
+        closed_after < IDLE + KEEP_ALIVE + MARGIN,
         "the connection closed {closed_after:?} after the death of the remote:\n{timeline}"
     );
     Ok(())
