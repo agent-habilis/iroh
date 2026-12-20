@@ -308,8 +308,6 @@ async fn rate_limited_signal(rx: &mut Option<watch::Receiver<u64>>) -> bool {
 pub enum HandleFrameError {
     #[error(transparent)]
     ForwardPacket { source: ForwardPacketError },
-    #[error("Stream terminated")]
-    StreamTerminated {},
     #[error(transparent)]
     Recv { source: RelayRecvError },
     #[error(transparent)]
