@@ -2214,6 +2214,8 @@ mod tests {
         /// A late IP address on connections that both sides configured for 12 paths.
         IpWithTwelvePaths,
         TwoIps,
+        /// 2 late IP addresses that the peer adds without a wait between them.
+        TwoIpsAtTheSameTime,
         /// A late IP address, then the peer moves to the relay that the join named first. The
         /// relay of the join was closed for the IP address, and must become a path.
         IpThenOldRelayHome,
@@ -2284,6 +2286,7 @@ mod tests {
             LateAddress::Ip
             | LateAddress::IpWithTwelvePaths
             | LateAddress::TwoIps
+            | LateAddress::TwoIpsAtTheSameTime
             | LateAddress::IpThenOldRelayHome => {
                 let port = ep2
                     .bound_sockets()
@@ -2294,7 +2297,15 @@ mod tests {
                 let late =
                     udp_forwarder(std::net::SocketAddr::from(([127, 0, 0, 1], port))).await?;
                 let events = conn.path_events();
-                ep2.add_external_addr(late).await;
+                if matches!(kind, LateAddress::TwoIpsAtTheSameTime) {
+                    let second =
+                        udp_forwarder(std::net::SocketAddr::from(([127, 0, 0, 1], port))).await?;
+                    let events2 = conn.path_events();
+                    tokio::join!(ep2.add_external_addr(late), ep2.add_external_addr(second));
+                    also = Some((TransportAddr::Ip(second), events2));
+                } else {
+                    ep2.add_external_addr(late).await;
+                }
                 if matches!(kind, LateAddress::TwoIps) {
                     let second =
                         udp_forwarder(std::net::SocketAddr::from(([127, 0, 0, 1], port))).await?;
@@ -2372,6 +2383,20 @@ mod tests {
     -> Result<()> {
         late_address_after_a_join_with_dead_relays(
             LateAddress::TwoIps,
+            1,
+            Duration::ZERO,
+            Duration::from_secs(5),
+        )
+        .await
+    }
+
+    /// Each late address gets a path id, also when the peer adds both without a wait between them.
+    #[tokio::test]
+    #[traced_test]
+    async fn test_two_late_ip_addresses_added_at_the_same_time_are_paths_at_once_after_a_join_with_dead_relays()
+    -> Result<()> {
+        late_address_after_a_join_with_dead_relays(
+            LateAddress::TwoIpsAtTheSameTime,
             1,
             Duration::ZERO,
             Duration::from_secs(5),
