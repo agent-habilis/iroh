@@ -755,8 +755,9 @@ fn close_has_started(endpoint: &Endpoint) -> bool {
     n0_future::future::now_or_never(endpoint.closed()).is_some()
 }
 
-/// The router warns after this many incoming handshakes in a row that the remote ended. Each one
-/// alone is orderly, but a fault of this endpoint can look the same from here.
+/// The router warns after this many incoming handshakes in a row that the remote ended, and again
+/// each time the run doubles. Each one alone is orderly, but a fault of this endpoint can look the
+/// same from here.
 const ORDERLY_ENDS_IN_A_ROW: usize = 20;
 
 /// Counts an end that the remote caused, by its kind, and warns for a long run of them with no
@@ -776,10 +777,10 @@ fn count_orderly_end(err: &ConnectionError, endpoint: &Endpoint, in_a_row: &Atom
         }
         _ => metrics.incoming_closed.inc(),
     };
-    if in_a_row.fetch_add(1, Ordering::Relaxed) + 1 == ORDERLY_ENDS_IN_A_ROW {
-        warn!(
-            "{ORDERLY_ENDS_IN_A_ROW} incoming handshakes in a row ended by the remote, last: {err:#}"
-        );
+    let run = in_a_row.fetch_add(1, Ordering::Relaxed) + 1;
+    if run.is_multiple_of(ORDERLY_ENDS_IN_A_ROW) && (run / ORDERLY_ENDS_IN_A_ROW).is_power_of_two()
+    {
+        warn!("{run} incoming handshakes in a row ended by the remote, last: {err:#}");
     }
 }
 
@@ -1593,6 +1594,31 @@ mod tests {
             endpoint.socket_metrics().incoming_handshake_timed_out.get(),
             ORDERLY_ENDS_IN_A_ROW as u64
         );
+        Ok(())
+    }
+
+    // A run of ends by the remote that goes on must stay visible. The warning comes at 20 ends,
+    // and again each time the run doubles: at 40 and at 80. A run of 100 has 3 warnings.
+    #[tokio::test]
+    #[traced_test]
+    async fn a_run_of_ends_by_the_remote_that_goes_on_warns_each_time_it_doubles() -> Result {
+        let endpoint = Endpoint::bind(presets::Minimal).await?;
+        let in_a_row = AtomicUsize::new(0);
+
+        for _ in 0..100 {
+            count_orderly_end(&ConnectionError::Reset, &endpoint, &in_a_row);
+        }
+
+        logs_assert(|lines: &[&str]| {
+            let warnings = lines
+                .iter()
+                .filter(|line| line.contains("incoming handshakes in a row ended by the remote"))
+                .count();
+            match warnings {
+                3 => Ok(()),
+                n => Err(format!("{n} warnings, wanted 3")),
+            }
+        });
         Ok(())
     }
 
