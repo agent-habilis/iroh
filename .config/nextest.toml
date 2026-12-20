@@ -34,6 +34,15 @@ slow-timeout = { period = "30s", terminate-after = 3 }
 filter = 'test(=socket::tests::test_mapped_addr_survives_handshake_to_unreachable_remote)'
 slow-timeout = { period = "30s", terminate-after = 3 }
 
+# Waits for the idle time of a connection to a remote that died: 30 s or more.
+[[profile.ci.overrides]]
+filter = 'test(a_connection_to_a_dead_remote_closes_when_its_idle_time_ends)'
+slow-timeout = { period = "30s", terminate-after = 4 }
+
+[[profile.default.overrides]]
+filter = 'test(a_connection_to_a_dead_remote_closes_when_its_idle_time_ends)'
+slow-timeout = { period = "30s", terminate-after = 4 }
+
 [profile.default]
 default-filter = 'not binary(patchbay)'
 slow-timeout = { period = "10s", terminate-after = 3 }

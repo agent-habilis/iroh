@@ -195,3 +195,26 @@ async fn a_second_dial_to_a_healthy_remote_makes_one_connection() -> Result<()> 
     assert_eq!(accepted.load(Ordering::SeqCst), 2);
     Ok(())
 }
+
+/// A connection to a remote that died with no close ends when its idle time ends: 30 s. The
+/// reopen of its dead path must not add to that time.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connection_to_a_dead_remote_closes_when_its_idle_time_ends() -> Result<()> {
+    const IDLE: Duration = Duration::from_secs(30);
+    let client = bind(SecretKey::generate()).await?;
+    let server = Mortal::start(SecretKey::generate(), None).await?;
+    let connection = client.connect(server.addr.clone(), ALPN).await.anyerr()?;
+    ping(&connection).await?;
+    server.kill();
+
+    let started = time::Instant::now();
+    time::timeout(IDLE + Duration::from_secs(60), connection.closed())
+        .await
+        .std_context("the connection to the dead remote stays open")?;
+    let closed_after = started.elapsed();
+    assert!(
+        closed_after < IDLE + Duration::from_secs(5),
+        "the connection closed {closed_after:?} after the death of the remote"
+    );
+    Ok(())
+}

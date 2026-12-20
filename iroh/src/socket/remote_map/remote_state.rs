@@ -982,6 +982,17 @@ impl RemoteStateActor {
     /// direct paths are closed for all connections.
     #[instrument(skip_all)]
     fn select_path(&mut self) {
+        // A selected path that no connection has any more must not be opened again: the new path
+        // would restart the idle time of a connection to a remote that does not answer.
+        if let Some(selected) = self.state.selected_path.as_ref().map(|p| p.remote())
+            && !self
+                .connections
+                .values()
+                .any(|conn| conn.live_paths().any(|(_, a)| a.remote() == selected))
+        {
+            trace!("no connection has the selected path any more - clearing selected_path");
+            self.state.selected_path = None;
+        }
         let current_path = self.state.selected_path.as_ref();
         let selected_addr = {
             let ctx = PathSelectionContext::new(current_path, &self.connections);
