@@ -589,27 +589,34 @@ impl TlsConfig {
 pub struct Limits {
     /// Rate limits for incoming traffic from a client connection.
     pub client_rx: Option<ClientRateLimit>,
-    /// The most TCP connections that have not finished the relay handshake, on
-    /// the relay and captive portal listeners together. Above it, a new one is
-    /// closed at once. `None` means 512.
-    pub max_pending_connections: Option<usize>,
-    /// The most QUIC address discovery connections. A client keeps 1 for IPv4
-    /// and 1 for IPv6 open. `None` means 8192.
-    pub max_quic_connections: Option<usize>,
     /// Rate limit for accepting new connections. Unlimited if not set.
     ///
     /// Not currently implemented, setting this has no effect.
     pub accept_conn_limit: Option<f64>,
+    /// Burst limit for accepting new connections. Unlimited if not set.
+    ///
+    /// Not currently implemented, setting this has no effect.
+    pub accept_conn_burst: Option<usize>,
+    /// The most TCP connections that have not finished the relay handshake, on
+    /// the relay and captive portal listeners together. Above it, a new one is
+    /// closed at once. `None` means 512.
+    ///
+    /// The limit is for the whole relay, and not for each address or each
+    /// listener. When it is full, a new client is refused until a pending
+    /// connection finishes its handshake or times out. The counter
+    /// `conns_closed_pending_limit` counts the connections that this closes.
+    /// `Some(0)` refuses every connection.
+    pub max_pending_connections: Option<usize>,
+    /// The most QUIC address discovery connections. A client keeps 1 for IPv4
+    /// and 1 for IPv6 open. `None` means 8192. `Some(0)` refuses every
+    /// connection.
+    pub max_quic_connections: Option<usize>,
     /// The most datagram bytes that wait in the send queues of all clients.
     /// Above it, a new datagram is dropped, except for a client with an empty
     /// queue. 1 client gets at most 4 MiB. `None` means 128 MiB.
     ///
     /// So the queues hold at most this many bytes plus 64 KiB for each client.
     pub send_queue_bytes: Option<usize>,
-    /// Burst limit for accepting new connections. Unlimited if not set.
-    ///
-    /// Not currently implemented, setting this has no effect.
-    pub accept_conn_burst: Option<usize>,
 }
 
 /// The default of [`Limits::max_pending_connections`].
