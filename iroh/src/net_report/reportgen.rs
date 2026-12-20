@@ -41,7 +41,7 @@ use n0_future::{
     time::{self, Duration, Instant},
 };
 use rand::seq::IteratorRandom;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, debug, error, info_span, trace, warn};
 #[cfg(not(wasm_browser))]
@@ -127,10 +127,16 @@ impl Client {
         shutdown_token: CancellationToken,
         #[cfg(not(wasm_browser))] socket_state: SocketState,
         #[cfg(not(wasm_browser))] tls_config: rustls::ClientConfig,
-    ) -> (Self, mpsc::Receiver<ProbeFinished>) {
+    ) -> (
+        Self,
+        mpsc::Receiver<ProbeFinished>,
+        oneshot::Sender<Vec<RelayUrl>>,
+    ) {
         let (msg_tx, msg_rx) = mpsc::channel(32);
+        let (fallback_tx, fallback_rx) = oneshot::channel();
         let actor = Actor {
             msg_tx,
+            fallback_rx: Some(fallback_rx),
             last_report,
             relay_map,
             protocols,
@@ -151,6 +157,7 @@ impl Client {
                 _drop_guard: AbortOnDropHandle::new(task),
             },
             msg_rx,
+            fallback_tx,
         )
     }
 }
@@ -161,6 +168,9 @@ impl Client {
 #[derive(Debug)]
 struct Actor {
     msg_tx: mpsc::Sender<ProbeFinished>,
+    /// The relays whose QAD failed in this report. They get HTTPS probes. The actor waits for
+    /// this message before it ends, so the sender must send it, also with an empty list.
+    fallback_rx: Option<oneshot::Receiver<Vec<RelayUrl>>>,
 
     // Provided state
     /// The previous report, if it exists.
@@ -230,7 +240,7 @@ impl Actor {
     ///   - Receives actor messages (sent by those futures).
     ///   - Updates the report, cancels unneeded futures.
     /// - Sends the report to the net_report actor.
-    async fn run_inner(self) {
+    async fn run_inner(mut self) {
         trace!("reportgen actor starting");
 
         let mut probes = JoinSet::default();
@@ -239,12 +249,33 @@ impl Actor {
         let mut num_probes = probes.len();
 
         let captive_token = self.prepare_captive_portal_task(&mut probes);
+        let mut fallback_rx = self.fallback_rx.take();
 
         // any reports of working UDP/QUIC?
         let mut have_udp = false;
 
-        // Check for probes finishing.
-        while let Some(probe_result) = probes.join_next().await {
+        // Check for probes finishing, and for the relays whose QAD failed.
+        loop {
+            let probe_result = tokio::select! {
+                biased;
+
+                failed = async { fallback_rx.as_mut().expect("guarded").await },
+                    if fallback_rx.is_some() =>
+                {
+                    fallback_rx = None;
+                    if let Ok(failed) = failed {
+                        let plan =
+                            ProbePlan::https_for(&self.relay_map, &failed, &self.protocols);
+                        trace!(%plan, "probe plan for the relays whose QAD failed");
+                        let before = probes.len();
+                        self.spawn_plan(&plan, &mut probes);
+                        num_probes += probes.len() - before;
+                    }
+                    continue;
+                }
+                Some(probe_result) = probes.join_next() => probe_result,
+                else => break,
+            };
             trace!(?probe_result, num_probes, "processing finished probe");
             match probe_result {
                 Ok(report) => {
@@ -379,7 +410,15 @@ impl Actor {
             None => ProbePlan::initial(&self.relay_map, &self.protocols),
         };
         trace!(%plan, "probe plan");
+        self.spawn_plan(&plan, probes)
+    }
 
+    /// Starts the probes of `plan`. The token cancels them.
+    fn spawn_plan(
+        &self,
+        plan: &ProbePlan,
+        probes: &mut JoinSet<ProbeFinished>,
+    ) -> CancellationToken {
         let token = CancellationToken::new();
 
         for probe_set in plan.iter() {
