@@ -2556,7 +2556,9 @@ mod tests {
         peer.write_all(request.as_bytes()).await.anyerr()?;
         // Paused time: this sleep returns only once the server has nothing else to run.
         tokio::time::sleep(Duration::from_millis(100)).await;
-        serve.abort();
+        // The peer leaves: its end of the connection is dropped, as a client that went away.
+        drop(peer);
+        serve.await.anyerr()?.ok();
         // The upgrade task ends with the canceled upgrade. Let it run to its end.
         tokio::time::sleep(Duration::from_millis(100)).await;
 
