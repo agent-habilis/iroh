@@ -151,7 +151,7 @@ pub(crate) mod server {
                                      }
                                      // With many connections, a new client proves its address
                                      // first: a false source address then takes no place.
-                                     if set.len() >= max_connections / 4
+                                     if set.len() >= (max_connections / 4).max(1)
                                          && !incoming.remote_address_validated()
                                          && incoming.may_retry()
                                      {
@@ -496,6 +496,45 @@ mod tests {
         for connection in connections {
             connection.close(QUIC_ADDR_DISC_CLOSE_CODE, QUIC_ADDR_DISC_CLOSE_REASON);
         }
+        client_endpoint.wait_idle().await;
+        quic_server.shutdown().await;
+        Ok(())
+    }
+
+    // The check of the address starts when a quarter of the limit is in use. A limit below 4 has
+    // a quarter of 0, and then even the first connection had to prove its address.
+    #[tokio::test]
+    #[traced_test]
+    #[cfg(feature = "test-utils")]
+    async fn a_small_limit_does_not_ask_the_first_connection_for_address_validation() -> Result {
+        use super::server::QuicServer;
+
+        let host: Ipv4Addr = "127.0.0.1".parse().unwrap();
+        let (_, server_config) = super::super::server::testing::self_signed_tls_certs_and_config();
+        let metrics = Arc::new(crate::server::Metrics::default());
+        let bind_addr = SocketAddr::new(host.into(), 0);
+        let quic_server = QuicServer::spawn(bind_addr, server_config, metrics.clone(), 3)?;
+
+        let client_endpoint =
+            noq::Endpoint::client(SocketAddr::new(host.into(), 0)).std_context("client")?;
+        let quic_client = QuicClient::new(
+            client_endpoint.clone(),
+            crate::tls::make_dangerous_client_config(),
+        );
+        let connection = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            quic_client.create_conn(quic_server.bind_addr(), &host.to_string()),
+        )
+        .await
+        .std_context("no answer")??;
+
+        assert_eq!(
+            metrics.qad_retries.get(),
+            0,
+            "the first connection of an empty server was asked to prove its address"
+        );
+
+        connection.close(QUIC_ADDR_DISC_CLOSE_CODE, QUIC_ADDR_DISC_CLOSE_REASON);
         client_endpoint.wait_idle().await;
         quic_server.shutdown().await;
         Ok(())
