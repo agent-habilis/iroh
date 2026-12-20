@@ -388,8 +388,8 @@ impl RemoteStateActor {
                     {
                         self.state.last_holepunch = None;
                         self.state.rerun_holepunch = true;
-                        self.state.scheduled_holepunch =
-                            Some(Instant::now() + EVICTION_ROUND_DELAY);
+                        self.state
+                            .schedule_holepunch(Instant::now() + EVICTION_ROUND_DELAY);
                     }
                     self.trigger_holepunching();
                 }
@@ -422,10 +422,7 @@ impl RemoteStateActor {
                 }
                 _ = &mut scheduled_hp => {
                     trace!("triggering scheduled holepunching");
-                    self.state.scheduled_holepunch = None;
-                    if std::mem::take(&mut self.state.rerun_holepunch) {
-                        self.state.last_holepunch = None;
-                    }
+                    self.state.holepunch_round_is_due();
                     self.trigger_holepunching();
                 }
                 Some(item) = maybe_next(self.state.address_lookup_stream.as_mut()), if self.state.address_lookup_stream.is_some() => {
@@ -774,7 +771,7 @@ impl RemoteStateActor {
             let now = Instant::now();
             if next_hp > now {
                 trace!(scheduled_in = ?(next_hp - now), "not holepunching: no new addresses");
-                self.state.scheduled_holepunch = Some(next_hp);
+                self.state.schedule_holepunch(next_hp);
                 return;
             }
         }
@@ -1212,6 +1209,21 @@ fn is_initial(datagram: &[u8]) -> bool {
 }
 
 impl State {
+    /// The scheduled holepunch round fires. The time is cleared, so that a later schedule does
+    /// not keep a time that is past.
+    fn holepunch_round_is_due(&mut self) {
+        self.scheduled_holepunch = None;
+        if std::mem::take(&mut self.rerun_holepunch) {
+            self.last_holepunch = None;
+        }
+    }
+
+    /// Sets the time of the next holepunch round. A round that is due earlier stays: a later
+    /// trigger must not delay it, for example the round after the eviction of a relay path.
+    fn schedule_holepunch(&mut self, at: Instant) {
+        self.scheduled_holepunch = Some(self.scheduled_holepunch.map_or(at, |due| due.min(at)));
+    }
+
     /// Returns `None` for an Initial that leaves for the first time. When noq got no answer and
     /// sends it again, returns which window of the addresses the copies go to.
     ///
@@ -1505,7 +1517,7 @@ impl State {
                         let now = Instant::now();
                         let next_hp = now + Duration::from_millis(100);
                         trace!(scheduled_in = ?(next_hp - now), "holepunching retry");
-                        self.scheduled_holepunch = Some(next_hp);
+                        self.schedule_holepunch(next_hp);
                     }
                 }
             }
@@ -2702,6 +2714,50 @@ mod tests {
             );
             assert_eq!(*before.get_or_insert_with(|| targets.clone()), targets);
         }
+    }
+
+    /// A trigger inside the delay of an eviction round must not move the round to a later time.
+    #[tokio::test(start_paused = true)]
+    async fn a_later_holepunch_trigger_does_not_delay_a_scheduled_round() {
+        let mut actor = RemoteStateActor::new(
+            iroh_base::SecretKey::from_bytes(&[1; 32]).public(),
+            n0_watcher::Watchable::new(BTreeSet::new()).watch(),
+            MappedAddrs::default(),
+            Arc::new(SocketMetrics::default()),
+            AddressLookupServices::default(),
+            Arc::new(crate::socket::biased_rtt_path_selector::BiasedRttPathSelector::default()),
+        );
+        let now = Instant::now();
+        actor.state.schedule_holepunch(now + EVICTION_ROUND_DELAY);
+        actor
+            .state
+            .schedule_holepunch(now + HOLEPUNCH_ATTEMPTS_INTERVAL);
+        assert_eq!(
+            actor.state.scheduled_holepunch,
+            Some(now + EVICTION_ROUND_DELAY)
+        );
+    }
+
+    /// A round that has fired leaves no time in the field: the next schedule is the time that
+    /// it gets, also when that time is later.
+    #[tokio::test(start_paused = true)]
+    async fn a_holepunch_round_that_fired_does_not_keep_its_time() {
+        let mut actor = RemoteStateActor::new(
+            iroh_base::SecretKey::from_bytes(&[1; 32]).public(),
+            n0_watcher::Watchable::new(BTreeSet::new()).watch(),
+            MappedAddrs::default(),
+            Arc::new(SocketMetrics::default()),
+            AddressLookupServices::default(),
+            Arc::new(crate::socket::biased_rtt_path_selector::BiasedRttPathSelector::default()),
+        );
+        actor
+            .state
+            .schedule_holepunch(Instant::now() + EVICTION_ROUND_DELAY);
+        tokio::time::advance(EVICTION_ROUND_DELAY * 2).await;
+        actor.state.holepunch_round_is_due();
+        let later = Instant::now() + HOLEPUNCH_ATTEMPTS_INTERVAL;
+        actor.state.schedule_holepunch(later);
+        assert_eq!(actor.state.scheduled_holepunch, Some(later));
     }
 
     #[tokio::test(start_paused = true)]
