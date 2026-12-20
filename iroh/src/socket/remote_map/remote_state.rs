@@ -478,8 +478,9 @@ impl RemoteStateActor {
                 self.handle_msg_add_connection(handle, tx);
             }
             RemoteStateMessage::ResolveRemote(addrs, tx) => {
-                // Open the address on the connections that exist. A failed open uses a path
-                // id of each connection for good, so only a full connection retries it.
+                // Open the address on the connections that exist. An open that nothing answers
+                // keeps its path id until its idle timer ends it, and a custom path has no timer.
+                // So a connection with no free id retries the address later.
                 for addr in self.state.handle_msg_resolve_remote(addrs, tx) {
                     self.open_path_on_all_conns(&addr);
                 }
@@ -868,7 +869,8 @@ impl RemoteStateActor {
         // Remove abandoned path from the conn state.
         let removed = conn_state.remove_path(&id, &conn);
         // A custom path that broke is opened again. noq replaces it after a network
-        // change, but with an idle timer, and the server can open no path.
+        // change, but with an idle timer, and the server can open no path. `broke` is also true
+        // for a timeout, but a relay or IP path that broke is not opened again here.
         if conn.side().is_client()
             && broke
             && let Some(addr) = removed.as_ref().or(pending.as_ref())
@@ -1687,10 +1689,12 @@ impl State {
                         .count();
                     trace!(custom_opens, "custom path opened");
                 }
-                // An open that times out uses its path id for good. A custom path has no timer, so
-                // it stays pending, and the next open of the address finds it. A relay or IP open
-                // keeps its timer: a connection that joins has many dead ones, and pending opens
-                // hold every path id, so that no address that comes later can be opened.
+                // An open that nothing answers keeps its path id until its idle timer ends it.
+                // A custom path has no timer, so it stays pending, and the next open of the
+                // address finds it. A relay or IP open keeps its timer: a connection that joins
+                // has many dead ones, and pending opens hold every path id, so that no address
+                // that comes later can be opened. Only a pending relay open is closed early, to
+                // free an id for a later address (`evict_pending_relay`).
                 if transport.is_some()
                     && let Some(path) = conn.path(path_id)
                     && let Ok(Some(configured)) = path.set_max_idle_timeout(None)
