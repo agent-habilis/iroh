@@ -331,6 +331,21 @@ pub enum ConnectionHandlerError {
     BufferNotEmpty { buf: Bytes },
 }
 
+/// Whether the io error of a TLS accept says that the client left: it ended or reset the
+/// connection in the middle of the handshake. The server can do nothing about it, so it is not
+/// a fault of the server.
+fn client_left(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+
+    matches!(
+        error.kind(),
+        ErrorKind::UnexpectedEof
+            | ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::BrokenPipe
+    )
+}
+
 /// Builder for the Relay HTTP Server.
 ///
 /// Defaults to handling relay requests on the "/relay" (and "/derp" for backwards compatibility) endpoint.
@@ -1445,7 +1460,7 @@ impl RelayService {
             match error {
                 ServeConnectionError::ManualAccept { source, .. }
                 | ServeConnectionError::LetsEncryptAccept { source, .. }
-                    if source.kind() == std::io::ErrorKind::UnexpectedEof =>
+                    if client_left(&source) =>
                 {
                     metrics.http_connections_dropped.inc();
                     debug!(reason=?source, "peer disconnected");
@@ -2484,6 +2499,48 @@ mod tests {
                 Err("the server logged an error for a client that dropped its request".to_string())
             } else {
                 Ok(())
+            }
+        });
+        assert_eq!(metrics.http_connections_dropped.get(), 1);
+        server.shutdown();
+        Ok(())
+    }
+
+    // A client that resets the TCP connection in the middle of the TLS handshake is not a fault
+    // of the server either. Over loopback, a client that drops a socket with data that it did
+    // not read ends it with a reset and not with an end of file.
+    #[tokio::test]
+    #[traced_test]
+    async fn a_client_that_resets_the_connection_in_the_tls_handshake_is_not_an_error() -> Result {
+        let metrics = Arc::new(Metrics::default());
+        let server = ServerBuilder::new(Bind::Addr("127.0.0.1:0".parse().unwrap()))
+            .metrics(metrics.clone())
+            .tls_config(Some(make_tls_config()))
+            .spawn()?;
+        let mut stream = tokio::net::TcpStream::connect(server.addr())
+            .await
+            .anyerr()?;
+        // The start of a TLS record: the server waits for the rest of the ClientHello.
+        stream
+            .write_all(&[0x16, 0x03, 0x01, 0x00, 0xf0, 0x01])
+            .await
+            .anyerr()?;
+        stream.set_zero_linger().anyerr()?;
+        drop(stream);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while metrics.http_connections_closed.get() == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .std_context("the server did not see the end of the connection")?;
+
+        logs_assert(|lines: &[&str]| {
+            match lines.iter().find(|line| {
+                line.contains(" ERROR ") && line.contains("failed to handle connection")
+            }) {
+                Some(line) => Err(format!("the server logged an error for a reset: {line}")),
+                None => Ok(()),
             }
         });
         assert_eq!(metrics.http_connections_dropped.get(), 1);
