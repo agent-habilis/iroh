@@ -1744,6 +1744,12 @@ impl Endpoint {
     /// knows of the remote. A relay url or a custom address also becomes a path of the live
     /// connections to the remote.
     ///
+    /// The endpoint keeps the address only while it has a connection to the remote, and for 60
+    /// seconds after the last one ends. A dial after that time does not use it.
+    ///
+    /// If the endpoint has no selected IP path to the remote, each call also starts an Address
+    /// Lookup for it.
+    ///
     /// If `addr` carries no address and the endpoint knows none, the call waits for Address
     /// Lookup, and fails with [`AddEndpointAddrError::NoAddress`] if it finds none.
     pub async fn add_endpoint_addr(
