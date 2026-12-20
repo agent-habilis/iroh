@@ -15,6 +15,9 @@ use tokio::sync::oneshot;
 const ALPN: &[u8] = b"iroh/test/redial";
 // Far less than the idle timeout of the dead connection.
 const BOUND: Duration = Duration::from_secs(5);
+// The dial names the new address, so the first Initial must reach it. The wait for a resend of
+// the Initial takes about 1 s.
+const FAST: Duration = Duration::from_millis(500);
 
 async fn bind(secret: SecretKey) -> Result<Endpoint> {
     Endpoint::builder(presets::Minimal)
@@ -109,12 +112,18 @@ async fn redial_after_death(dials_back: bool) -> Result<()> {
 
     let dials = dials_back.then(|| client.addr());
     let again = Mortal::start(secret, dials).await?;
+    let started = time::Instant::now();
     time::timeout(BOUND, async {
         let connection = client.connect(again.addr.clone(), ALPN).await.anyerr()?;
         ping(&connection).await
     })
     .await
     .std_context("the redial takes too long")??;
+    assert!(
+        started.elapsed() < FAST,
+        "the redial waited for a resend of the Initial: {:?}",
+        started.elapsed()
+    );
     again.kill();
     Ok(())
 }

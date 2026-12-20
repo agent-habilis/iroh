@@ -1267,10 +1267,12 @@ impl State {
             // know that it is the correct one.
             // See https://github.com/n0-computer/iroh/issues/4280.
             let targets = smallvec![transports::FourTuple::from_remote(addr.remote())];
-            // The remote can have come back on another address while the selected one is dead:
-            // then noq sends the Initial again. A relay link can be dead while it is still
-            // selected, so the custom address gets the first one too.
-            if sent_again || (initial && addr.remote().is_relay()) {
+            // The remote can have come back on another address while the selected path is dead.
+            // So the first Initial goes to the newest known IP addresses too, and a dial does not
+            // wait for the resend of noq. A custom address gets a copy only with a resend, or
+            // when the selected path is a relay, because a relay link can be dead while it is
+            // still selected. A relay address gets a copy only with a resend.
+            if initial {
                 if sent_again {
                     trace!("no answer to the Initial, copying it to other addresses");
                 } else {
@@ -1279,9 +1281,11 @@ impl State {
                 let selected = addr.remote();
                 let local = self.local_direct_addrs.peek();
                 let wanted = |addr: &transports::Addr| match addr {
-                    transports::Addr::Custom(_) => *addr != selected,
+                    transports::Addr::Custom(_) => {
+                        (sent_again || selected.is_relay()) && *addr != selected
+                    }
                     transports::Addr::Ip(ip) => {
-                        sent_again && *addr != selected && !local.iter().any(|a| a.addr == *ip)
+                        *addr != selected && !local.iter().any(|a| a.addr == *ip)
                     }
                     transports::Addr::Relay(..) => sent_again && *addr != selected,
                 };
