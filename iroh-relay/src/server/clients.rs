@@ -281,7 +281,21 @@ impl Clients {
     /// Records that `src` sent to `dst`, for the peer gone notice.
     fn remember_receiver(&self, src: EndpointId, dst: EndpointId) {
         let remembered: Vec<EndpointId> = {
-            let mut receivers = self.0.sent_to.entry(src).or_default();
+            let mut receivers = match self.0.sent_to.entry(src) {
+                dashmap::Entry::Occupied(entry) => entry.into_ref(),
+                dashmap::Entry::Vacant(entry) => {
+                    let mut receivers = entry.insert(Receivers::default());
+                    receivers.ids.insert(dst);
+                    drop(receivers);
+                    // The sender can leave between its packet and this note, and `unregister`
+                    // has removed its entry already. The check is after the insert and outside
+                    // the lock of `sent_to`: `unregister` takes the 2 locks in the other order.
+                    if !self.0.clients.contains_key(&src) {
+                        self.0.sent_to.remove(&src);
+                    }
+                    return;
+                }
+            };
             if receivers.ids.len() < MAX_RECEIVERS_PER_SENDER || receivers.ids.contains(&dst) {
                 receivers.ids.insert(dst);
                 return;
@@ -337,6 +351,23 @@ mod tests {
         protos::{common::FrameType, relay::RelayToClientMsg, streams::WsBytesFramed},
         server::streams::{MaybeTlsStream, RateLimited, ServerRelayedStream},
     };
+
+    // A sender that left between its packet and the note of its receiver must not leave an entry
+    // behind: `unregister` is the only place that removes it.
+    #[tokio::test]
+    #[traced_test]
+    async fn a_sender_that_left_leaves_no_note_of_its_receivers() {
+        let gone = SecretKey::from_bytes(&[1; 32]).public();
+        let receiver = SecretKey::from_bytes(&[2; 32]).public();
+        let clients = Clients::default();
+
+        clients.remember_receiver(gone, receiver);
+
+        assert!(
+            clients.0.sent_to.get(&gone).is_none(),
+            "an entry for a sender that is not registered stays for ever"
+        );
+    }
 
     #[tokio::test]
     #[traced_test]
