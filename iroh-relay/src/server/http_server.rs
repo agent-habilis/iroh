@@ -1530,16 +1530,39 @@ impl RelayServiceWithNotify {
 
     /// Wrapper for the actual http connection (with upgrades)
     async fn serve_connection(self, io: MaybeTlsStream) -> Result<(), ServeConnectionError> {
+        // A connection that stays open after its answer holds its place among the pending
+        // ones, so each answer but the 101 closes it. The builder has an option for this, but
+        // some versions of hyper then replace the `Connection` header of the 101 with `close`,
+        // and a browser refuses such an upgrade.
         hyper::server::conn::http1::Builder::new()
             // The request headers of a relay client are small: the default is 400 KiB.
             .max_buf_size(MAX_HEADER_BUFFER)
-            // A connection that stays open holds its place among the pending
-            // ones. An upgrade to WebSocket is not affected.
-            .keep_alive(false)
-            .serve_connection(hyper_util::rt::TokioIo::new(io), self)
+            .serve_connection(hyper_util::rt::TokioIo::new(io), CloseUnlessUpgrade(self))
             .with_upgrades()
             .await
             .map_err(|err| e!(ServeConnectionError::ServeConnection, err))
+    }
+}
+
+/// A [`RelayServiceWithNotify`] that asks hyper to close the connection after each answer but the
+/// 101 of an upgrade.
+struct CloseUnlessUpgrade(RelayServiceWithNotify);
+
+impl Service<Request<Incoming>> for CloseUnlessUpgrade {
+    type Response = Response<BytesBody>;
+    type Error = HyperError;
+    type Future = std::future::Ready<Result<Self::Response, Self::Error>>;
+
+    fn call(&self, req: Request<Incoming>) -> Self::Future {
+        let response = self.0.call(req).into_inner().map(|mut response| {
+            if response.status() != StatusCode::SWITCHING_PROTOCOLS {
+                response
+                    .headers_mut()
+                    .insert(CONNECTION, HeaderValue::from_static("close"));
+            }
+            response
+        });
+        std::future::ready(response)
     }
 }
 
@@ -2462,6 +2485,118 @@ mod tests {
         info!("established connection survived past the timeout");
 
         client.close().await?;
+        server.shutdown();
+        Ok(())
+    }
+
+    // The request of Chrome 159 for the relay of a page without an origin, as it sends it.
+    const UPGRADE_REQUEST: &[u8] = b"GET /relay HTTP/1.1\r\nHost: 127.0.0.1:61791\r\n\
+        Connection: Upgrade\r\nPragma: no-cache\r\nCache-Control: no-cache\r\n\
+        User-Agent: Mozilla/5.0 HeadlessChrome/159.0.0.0 Safari/537.36\r\n\
+        Upgrade: websocket\r\nOrigin: null\r\nSec-WebSocket-Version: 13\r\n\
+        Accept-Encoding: gzip, deflate, br, zstd\r\nAccept-Language: en-US,en;q=0.9\r\n\
+        Sec-WebSocket-Key: hpJgOR1HA1VIenD8ixC5gw==\r\n\
+        Sec-WebSocket-Extensions: permessage-deflate; client_max_window_bits\r\n\
+        Sec-WebSocket-Protocol: iroh-relay-v3, iroh-relay-v2, iroh-relay-v1\r\n\r\n";
+
+    /// Reads the head of an HTTP response, and no byte after it.
+    async fn read_head<S: tokio::io::AsyncRead + Unpin>(stream: &mut S) -> Result<String> {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                stream.read_exact(&mut byte).await.anyerr()?;
+                head.push(byte[0]);
+            }
+            Ok(String::from_utf8(head).anyerr()?)
+        })
+        .await
+        .std_context("the response has no end of head")?
+    }
+
+    /// The tokens of the header `name` in the head of a response, in lower case.
+    fn header_tokens(head: &str, name: &str) -> Vec<String> {
+        head.lines()
+            .skip(1)
+            .filter_map(|line| line.split_once(':'))
+            .filter(|(key, _)| key.trim().eq_ignore_ascii_case(name))
+            .flat_map(|(_, value)| value.split(','))
+            .map(|token| token.trim().to_ascii_lowercase())
+            .collect()
+    }
+
+    /// A browser checks the `Connection` header of the 101 answer, and refuses the upgrade if it
+    /// has no `upgrade` token. After the answer, the relay sends its first frame.
+    async fn assert_upgrade_answer<S>(mut stream: S) -> Result
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    {
+        stream.write_all(UPGRADE_REQUEST).await.anyerr()?;
+        let head = read_head(&mut stream).await?;
+        assert!(head.starts_with("HTTP/1.1 101"), "not a 101 answer: {head}");
+        let connection = header_tokens(&head, "connection");
+        assert!(
+            connection.contains(&"upgrade".to_string())
+                && !connection.contains(&"close".to_string()),
+            "the Connection header of the 101 answer is {connection:?}: {head}"
+        );
+        assert!(
+            header_tokens(&head, "upgrade").contains(&"websocket".to_string()),
+            "the Upgrade header of the 101 answer is not websocket: {head}"
+        );
+        let mut frame = [0u8; 2];
+        tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut frame))
+            .await
+            .std_context("the relay sent no frame after the 101 answer")?
+            .anyerr()?;
+        assert_eq!(frame[0] & 0x0f, 2, "the first frame is not a binary frame");
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn the_upgrade_answer_of_a_plain_http_relay_has_the_upgrade_token() -> Result {
+        let server = ServerBuilder::new(Bind::Addr("127.0.0.1:0".parse().unwrap())).spawn()?;
+        let stream = TcpStream::connect(server.addr()).await?;
+        assert_upgrade_answer(stream).await?;
+        server.shutdown();
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn the_upgrade_answer_of_a_tls_relay_has_the_upgrade_token() -> Result {
+        let server = ServerBuilder::new(Bind::Addr("127.0.0.1:0".parse().unwrap()))
+            .tls_config(Some(make_tls_config()))
+            .spawn()?;
+        let config = CaTlsConfig::insecure_skip_verify()
+            .client_config(default_provider())
+            .expect("infallible");
+        let stream = TcpStream::connect(server.addr()).await?;
+        let stream = tokio_rustls::TlsConnector::from(Arc::new(config))
+            .connect("localhost".try_into().anyerr()?, stream)
+            .await
+            .anyerr()?;
+        assert_upgrade_answer(stream).await?;
+        server.shutdown();
+        Ok(())
+    }
+
+    // A connection that is not an upgrade ends after its answer. If it stayed open, it would hold
+    // its place among the pending connections until the deadline of the handshake.
+    #[tokio::test]
+    #[traced_test]
+    async fn a_connection_that_is_not_an_upgrade_ends_after_its_answer() -> Result {
+        let server = ServerBuilder::new(Bind::Addr("127.0.0.1:0".parse().unwrap())).spawn()?;
+        let mut stream = TcpStream::connect(server.addr()).await?;
+        stream
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await?;
+        let mut answer = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut answer))
+            .await
+            .std_context("the connection stayed open after its answer")??;
+        assert!(answer.starts_with(b"HTTP/1.1 "));
         server.shutdown();
         Ok(())
     }
