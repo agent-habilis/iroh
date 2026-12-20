@@ -179,3 +179,29 @@ jobs:
         run: |
           rm -f Cargo.lock
           cargo +nightly check -Z minimal-versions --workspace --all-features --lib --bins
+
+  # hyper 1.9.0 replaces the `Connection` header of a response with `close` when keep-alive is off.
+  # A browser refuses an upgrade whose 101 answer has no `upgrade` token, so the relay must not
+  # depend on the version of hyper that a consumer has in its lock file.
+  relay-upgrade-old-hyper:
+    timeout-minutes: 30
+    name: "Relay upgrade on hyper 1.9.0"
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.git-ref }}
+
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
+
+      - name: pin hyper
+        run: cargo update -p hyper --precise 1.9.0
+
+      - name: test the upgrade answer
+        run: |
+          cargo test --locked -p iroh-relay --all-features --lib -- \
+            the_upgrade_answer a_connection_that_is_not_an_upgrade
