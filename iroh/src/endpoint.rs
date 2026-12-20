@@ -1208,7 +1208,8 @@ impl Endpoint {
         ensure!(endpoint_id != self.id(), ConnectWithOptsError::SelfConnect);
         ensure!(!alpn.is_empty(), ConnectWithOptsError::InvalidAlpn);
 
-        // What the dialer knows of the remote at dial time.
+        // What the dialer knows of the remote at dial time. The event holds the first relay url
+        // and the IP addresses only, not the other relay urls and not the custom addresses.
         let relay_url = endpoint_addr.relay_urls().next().cloned();
         let ip_addresses = endpoint_addr.ip_addrs().cloned().collect::<Vec<_>>();
 
@@ -1756,7 +1757,7 @@ impl Endpoint {
         &self,
         addr: impl Into<EndpointAddr>,
     ) -> Result<(), AddEndpointAddrError> {
-        if self.is_closed() {
+        if self.close_has_started() {
             return Err(e!(AddEndpointAddrError::EndpointClosed));
         }
         let addr: EndpointAddr = addr.into();
@@ -1778,7 +1779,7 @@ impl Endpoint {
     /// Address Lookup that runs during this call does not bring the address back. An address
     /// that is not known, and a remote that the endpoint knows nothing about, are not an error.
     pub async fn remove_endpoint_addr(&self, addr: impl Into<EndpointAddr>) {
-        if self.is_closed() {
+        if self.close_has_started() {
             return;
         }
         self.inner.remove_remote_addrs(addr.into()).await;
@@ -1867,6 +1868,11 @@ impl Endpoint {
     /// Check if this endpoint is still alive, or already closed.
     pub fn is_closed(&self) -> bool {
         self.inner.is_closed()
+    }
+
+    /// Whether [`Self::close`] was called. [`Self::is_closed`] is true only at the end of it.
+    pub(crate) fn close_has_started(&self) -> bool {
+        n0_future::future::now_or_never(self.closed()).is_some()
     }
 
     /// Returns a future that resolves once the endpoint closes.
@@ -4747,6 +4753,50 @@ mod tests {
         client.close().await;
         server.close().await;
         Ok(idled_out)
+    }
+
+    // `is_closed` is true only at the end of `close`. After `close` has started, `add_endpoint_addr`
+    // must fail as an endpoint that is closed, and not as an internal fault.
+    #[tokio::test]
+    async fn add_endpoint_addr_after_the_close_started_fails_as_closed() -> Result {
+        let server = Endpoint::builder(presets::Minimal)
+            .alpns(vec![TEST_ALPN.to_vec()])
+            .bind()
+            .await?;
+        let client = Endpoint::builder(presets::Minimal).bind().await?;
+        let kept = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let accepting = tokio::spawn({
+            let (server, kept) = (server.clone(), kept.clone());
+            async move {
+                while let Some(incoming) = server.accept().await {
+                    if let Ok(conn) = incoming.await {
+                        kept.lock().expect("lock").push(conn);
+                    }
+                }
+            }
+        });
+        let _conn = client.connect(server.addr(), TEST_ALPN).await?;
+
+        let mut close = Box::pin(client.close());
+        assert!(
+            n0_future::future::now_or_never(&mut close).is_none(),
+            "the close has started and has not ended"
+        );
+        assert!(!client.is_closed());
+
+        let err = client
+            .add_endpoint_addr(server.addr())
+            .await
+            .expect_err("the endpoint is closing");
+        assert!(
+            matches!(err, super::AddEndpointAddrError::EndpointClosed { .. }),
+            "{err:?}"
+        );
+
+        close.await;
+        accepting.abort();
+        server.close().await;
+        Ok(())
     }
 
     // A pair that was dialed before the dialer knew the relay of the remote has no relay path on

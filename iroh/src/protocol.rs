@@ -615,6 +615,9 @@ impl RouterBuilder {
                 }
             }
 
+            // A panic of a handler ends the loop without a cancel. The shutdown hooks must see a
+            // router that is shut down.
+            cancel_token.cancel();
             // We first shutdown the protocol handlers to give them a chance to close connections gracefully.
             protocols.shutdown().await;
             // We now cancel the remaining `ProtocolHandler::accept` futures.
@@ -727,14 +730,14 @@ fn is_endpoint_closed_end(err: &AcceptError, endpoint: &Endpoint) -> bool {
         AcceptError::Connecting {
             source: ConnectingError::InternalConsistencyError { .. },
             ..
-        } => close_has_started(endpoint),
+        } => endpoint.close_has_started(),
         _ => false,
     }
 }
 
 /// Whether `err` is the close of `endpoint`, which has started.
 fn is_own_close(err: &ConnectionError, endpoint: &Endpoint) -> bool {
-    matches!(err, ConnectionError::LocallyClosed) && close_has_started(endpoint)
+    matches!(err, ConnectionError::LocallyClosed) && endpoint.close_has_started()
 }
 
 /// Counts the error of `Incoming::accept`.
@@ -748,11 +751,6 @@ fn count_accept_end(err: &ConnectionError, endpoint: &Endpoint, in_a_row: &Atomi
     } else {
         count_orderly_end(err, endpoint, in_a_row);
     }
-}
-
-/// Whether `close` of the endpoint was called. `Endpoint::is_closed` is true only at its end.
-fn close_has_started(endpoint: &Endpoint) -> bool {
-    n0_future::future::now_or_never(endpoint.closed()).is_some()
 }
 
 /// The router warns after this many incoming handshakes in a row that the remote ended, and again
@@ -848,7 +846,7 @@ async fn handle_connection(
                 // so a handler can fail a connection that it took before, for example gossip with
                 // `ActorDropped`. The app asked for that end.
                 log_unless_orderly!(
-                    shutdown.is_cancelled() || close_has_started(&endpoint),
+                    shutdown.is_cancelled() || endpoint.close_has_started(),
                     "Handling incoming connection ended with error: {err}"
                 );
             }
@@ -1594,6 +1592,65 @@ mod tests {
             endpoint.socket_metrics().incoming_handshake_timed_out.get(),
             ORDERLY_ENDS_IN_A_ROW as u64
         );
+        Ok(())
+    }
+
+    // A handler that panics ends the accept loop. The handlers shutdown hooks run after that, and
+    // they must see a router that is shut down.
+    #[tokio::test]
+    async fn the_router_is_shut_down_when_the_shutdown_hooks_run_after_a_handler_panic() -> Result {
+        use std::sync::{
+            OnceLock,
+            atomic::{AtomicBool, Ordering::Relaxed},
+        };
+
+        use n0_future::time;
+
+        #[derive(Debug, Clone)]
+        struct PanicsAtAccept {
+            router: Arc<OnceLock<Router>>,
+            shut_down_at_hook: Arc<AtomicBool>,
+            hook_ran: Arc<AtomicBool>,
+        }
+
+        impl ProtocolHandler for PanicsAtAccept {
+            async fn accept(&self, _connection: Connection) -> Result<(), AcceptError> {
+                panic!("the handler panics on purpose");
+            }
+
+            async fn shutdown(&self) {
+                let router = self.router.get().expect("set before the first dial");
+                self.shut_down_at_hook.store(router.is_shutdown(), Relaxed);
+                self.hook_ran.store(true, Relaxed);
+            }
+        }
+
+        let handler = PanicsAtAccept {
+            router: Arc::default(),
+            shut_down_at_hook: Arc::default(),
+            hook_ran: Arc::default(),
+        };
+        let e1 = Endpoint::bind(presets::Minimal).await?;
+        let router = Router::builder(e1.clone())
+            .accept(ECHO_ALPN, handler.clone())
+            .spawn();
+        handler.router.set(router.clone()).ok();
+        let e2 = Endpoint::bind(presets::Minimal).await?;
+        let conn = e2
+            .connect(router.endpoint().addr(), ECHO_ALPN)
+            .await
+            .anyerr()?;
+        conn.closed().await;
+
+        time::timeout(Duration::from_secs(5), async {
+            while !handler.hook_ran.load(Relaxed) {
+                time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .anyerr()?;
+        assert!(handler.shut_down_at_hook.load(Relaxed));
+        e2.close().await;
         Ok(())
     }
 
