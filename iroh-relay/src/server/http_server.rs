@@ -2508,7 +2508,7 @@ mod tests {
                 stream.read_exact(&mut byte).await.anyerr()?;
                 head.push(byte[0]);
             }
-            Ok(String::from_utf8(head).anyerr()?)
+            String::from_utf8(head).anyerr()
         })
         .await
         .std_context("the response has no end of head")?
