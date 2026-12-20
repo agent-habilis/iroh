@@ -183,12 +183,11 @@ struct State {
     scheduled_holepunch: Option<Instant>,
     /// The scheduled holepunch round follows an eviction, and runs even if no address is new.
     rerun_holepunch: bool,
-    /// When to next attempt opening paths in [`Self::pending_open_paths`].
-    scheduled_open_path: Option<Instant>,
-    /// Paths which we still need to open.
+    /// Paths which we still need to open, each with the time before which it is not tried again.
     ///
-    /// They failed to open because we did not have enough CIDs issued by the remote.
-    pending_open_paths: VecDeque<transports::FourTuple>,
+    /// They failed to open because we did not have enough CIDs issued by the remote, or an
+    /// eviction freed their id. The times differ by the cause, so each entry has its own.
+    pending_open_paths: VecDeque<(transports::FourTuple, Instant)>,
     /// The idle timeout of each path that is not established yet, taken off it at its open.
     unarmed_paths: std::collections::HashMap<(ConnId, PathId), Duration>,
     /// The paths that were opened and are not established yet. The entry goes at the Established
@@ -259,7 +258,6 @@ impl RemoteStateActor {
                 selected_path: Default::default(),
                 scheduled_holepunch: None,
                 rerun_holepunch: false,
-                scheduled_open_path: None,
                 pending_open_paths: VecDeque::new(),
                 unarmed_paths: Default::default(),
                 pending_opens: Default::default(),
@@ -321,7 +319,7 @@ impl RemoteStateActor {
         n0_future::pin!(check_connections);
 
         loop {
-            let scheduled_path_open = match self.state.scheduled_open_path {
+            let scheduled_path_open = match self.state.next_open_due() {
                 Some(when) => MaybeFuture::Some(time::sleep_until(when)),
                 None => MaybeFuture::None,
             };
@@ -380,6 +378,9 @@ impl RemoteStateActor {
                 }
                 Some((id, evt)) = self.state.addr_events.next() => {
                     trace!(?id, ?evt, "remote addrs updated, triggering holepunching");
+                    // Each client connection has its own address events, so each one evicts its
+                    // own pending relay. The round that follows runs on the client connection
+                    // with the lowest id, and opens its new addresses on the others.
                     if let Ok(n0_nat_traversal::Event::AddressAdded(_)) = &evt
                         && let Some(cs) = self.connections.get_mut(&id)
                         && let Some(c) = cs.handle.upgrade()
@@ -407,9 +408,7 @@ impl RemoteStateActor {
                 }
                 _ = &mut scheduled_path_open => {
                     trace!("triggering scheduled path_open");
-                    self.state.scheduled_open_path = None;
-                    let mut addrs = std::mem::take(&mut self.state.pending_open_paths);
-                    while let Some(addr) = addrs.pop_front() {
+                    for addr in self.state.take_due_open_paths(Instant::now()) {
                         self.open_path_on_all_conns(&addr);
                     }
                 }
@@ -617,7 +616,9 @@ impl RemoteStateActor {
         if self.state.address_lookup_stream.is_some() {
             self.state.removed_in_lookup.extend(addrs.iter().cloned());
         }
-        self.state.pending_open_paths.retain(|addr| !removed(addr));
+        self.state
+            .pending_open_paths
+            .retain(|(addr, _)| !removed(addr));
         if self.state.selected_path.as_ref().is_some_and(removed) {
             self.state.selected_path = None;
         }
@@ -1708,13 +1709,19 @@ impl State {
                 match ret {
                     Some(Err(PathError::RemoteCidsExhausted))
                     | Some(Err(PathError::MaxPathIdReached)) => {
-                        self.scheduled_open_path =
-                            Some(Instant::now() + Duration::from_millis(333));
                         // The number of distinct candidate 4-tuples for a remote is
-                        // small (single digits), so `contains` is a short linear scan
-                        // and bounds the queue to that set.
-                        if !self.pending_open_paths.contains(open_4tuple) {
-                            self.pending_open_paths.push_back(open_4tuple.clone());
+                        // small (single digits), so the scan is short and bounds the
+                        // queue to that set. A queued address keeps its time: an
+                        // evicted relay waits longer than 333 ms.
+                        if !self
+                            .pending_open_paths
+                            .iter()
+                            .any(|(addr, _)| addr == open_4tuple)
+                        {
+                            self.pending_open_paths.push_back((
+                                open_4tuple.clone(),
+                                Instant::now() + Duration::from_millis(333),
+                            ));
                         }
                         trace!(?open_4tuple, ?ret, "scheduling open_path");
                     }
@@ -1722,6 +1729,20 @@ impl State {
                 }
             }
         }
+    }
+
+    /// When the first queued address is due.
+    fn next_open_due(&self) -> Option<Instant> {
+        self.pending_open_paths.iter().map(|(_, due)| *due).min()
+    }
+
+    /// Takes the queued addresses whose open is due at `now`. The others stay queued.
+    fn take_due_open_paths(&mut self, now: Instant) -> Vec<transports::FourTuple> {
+        let (due, later) = std::mem::take(&mut self.pending_open_paths)
+            .into_iter()
+            .partition::<VecDeque<_>, _>(|(_, due)| *due <= now);
+        self.pending_open_paths = later;
+        due.into_iter().map(|(addr, _)| addr).collect()
     }
 
     /// A direct address comes when every path id of the connection is in use. A relay open that
@@ -1763,12 +1784,14 @@ impl State {
         if !self.close_pending_path(conn_id, conn_state, conn, path_id) {
             return false;
         }
-        if !self.pending_open_paths.contains(&addr) {
-            self.pending_open_paths.push_back(addr);
-        }
         let retry = Instant::now() + EVICTED_RELAY_RETRY;
-        if self.scheduled_open_path.is_none_or(|due| due < retry) {
-            self.scheduled_open_path = Some(retry);
+        match self
+            .pending_open_paths
+            .iter_mut()
+            .find(|(queued, _)| *queued == addr)
+        {
+            Some((_, due)) => *due = retry,
+            None => self.pending_open_paths.push_back((addr, retry)),
         }
         debug!(%conn_id, %path_id, "evicted a pending relay path");
         true
@@ -1786,7 +1809,7 @@ impl State {
         next: &transports::FourTuple,
     ) {
         self.pending_open_paths
-            .retain(|addr| addr == next || custom_transport(addr) != Some(transport));
+            .retain(|(addr, _)| addr == next || custom_transport(addr) != Some(transport));
         let older = self
             .pending_opens
             .iter()
@@ -3010,12 +3033,10 @@ mod tests {
         );
     }
 
-    /// The id of an abandoned path is free in the count of the actor, but noq refuses to open a
-    /// path until the peer raises the limit of path ids. A late direct address must evict a
-    /// pending relay then, and not wait for the peer.
+    /// A connection with every path id in use, 1 relay open that nothing answers, and a path that
+    /// the client closed and noq abandoned before the peer raised the limit of path ids.
     #[cfg(with_crypto_provider)]
-    #[tokio::test]
-    async fn an_abandoned_path_does_not_free_an_id_before_the_peer_raises_the_limit() {
+    async fn ids_full_with_a_pending_relay() -> (ThreePaths, ConnId) {
         let mut t = three_paths().await;
         let conn_id = ConnId(t.conn.stable_id());
         let server_addr = t._endpoints.0.local_addr().unwrap();
@@ -3076,12 +3097,85 @@ mod tests {
             "the peer raised the limit before the check: the test proves nothing"
         );
 
+        (t, conn_id)
+    }
+
+    /// The id of an abandoned path is free in the count of the actor, but noq refuses to open a
+    /// path until the peer raises the limit of path ids. A late direct address must evict a
+    /// pending relay then, and not wait for the peer.
+    #[cfg(with_crypto_provider)]
+    #[tokio::test]
+    async fn an_abandoned_path_does_not_free_an_id_before_the_peer_raises_the_limit() {
+        let (mut t, conn_id) = ids_full_with_a_pending_relay().await;
         let state = t.actor.connections.get_mut(&conn_id).unwrap();
         let evicted = t.actor.state.evict_pending_relay(conn_id, state, &t.conn);
 
         assert!(
             evicted,
             "the actor counts a free id, but noq refuses to open a path"
+        );
+    }
+
+    /// An eviction queues the relay for a retry in 2 s. A retry of other addresses that is due
+    /// sooner must stay due then.
+    #[cfg(with_crypto_provider)]
+    #[tokio::test]
+    async fn an_eviction_does_not_delay_the_retry_of_other_addresses() {
+        let (mut t, conn_id) = ids_full_with_a_pending_relay().await;
+        let other = transports::FourTuple::from_remote(transports::Addr::Ip(
+            std::net::SocketAddr::from(([127, 0, 0, 1], 5000)),
+        ));
+        let queued = Instant::now();
+        t.actor
+            .state
+            .pending_open_paths
+            .push_back((other, queued + Duration::from_millis(333)));
+
+        let state = t.actor.connections.get_mut(&conn_id).unwrap();
+        assert!(t.actor.state.evict_pending_relay(conn_id, state, &t.conn));
+
+        let due = t.actor.state.next_open_due().expect("a retry is due");
+        assert!(
+            due <= queued + Duration::from_millis(400),
+            "the retry of the other address moved to {:?} after the queue",
+            due - queued
+        );
+    }
+
+    /// An address that no path id is free for makes the next try in 333 ms. The relay that an
+    /// eviction queued waits 2 s, and that try must not open it.
+    #[cfg(with_crypto_provider)]
+    #[tokio::test]
+    async fn a_retry_of_another_address_does_not_open_an_evicted_relay_early() {
+        let (mut t, conn_id) = ids_full_with_a_pending_relay().await;
+        let state = t.actor.connections.get_mut(&conn_id).unwrap();
+        assert!(t.actor.state.evict_pending_relay(conn_id, state, &t.conn));
+        let relay = t.relay.1.clone();
+        let other = transports::FourTuple::from_remote(transports::Addr::Ip(
+            std::net::SocketAddr::from(([127, 0, 0, 1], 5000)),
+        ));
+        let state = t.actor.connections.get_mut(&conn_id).unwrap();
+        t.actor
+            .state
+            .open_path_on_conn(conn_id, state, &t.conn, &other);
+        assert!(
+            t.actor
+                .state
+                .pending_open_paths
+                .iter()
+                .any(|(addr, _)| *addr == other),
+            "no path id is free, so the address is queued"
+        );
+        let queued = Instant::now();
+
+        let due = t
+            .actor
+            .state
+            .take_due_open_paths(queued + Duration::from_millis(400));
+
+        assert!(
+            !due.contains(&relay),
+            "the relay opens 400 ms after its eviction, and not after 2 s"
         );
     }
 
@@ -3216,7 +3310,13 @@ mod tests {
                 .actor
                 .state
                 .open_path_on_conn(id, conn_state, &conn, addr);
-            paths.actor.state.pending_open_paths.clone()
+            paths
+                .actor
+                .state
+                .pending_open_paths
+                .iter()
+                .map(|(addr, _)| addr.clone())
+                .collect::<Vec<_>>()
         };
         let full = (5000..5032)
             .map(ip)
