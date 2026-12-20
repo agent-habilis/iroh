@@ -1390,6 +1390,13 @@ mod tests {
         };
     }
 
+    /// Waits for `fut` with a limit, so that a test that never gets its event fails.
+    async fn within<F: Future>(fut: F) -> Result<F::Output> {
+        n0_future::time::timeout(Duration::from_secs(10), fut)
+            .await
+            .anyerr()
+    }
+
     fn ipv4_addr(endpoint: &Endpoint) -> std::net::SocketAddr {
         let port = endpoint
             .bound_sockets()
@@ -1779,7 +1786,7 @@ mod tests {
             async move { client.connect(addr, ECHO_ALPN).await }
         });
         // the server has the Initial and waits for the rest of the handshake
-        replied.notified().await;
+        within(replied.notified()).await?;
 
         server.close().await;
         router.shutdown().await.anyerr()?;
@@ -1885,7 +1892,7 @@ mod tests {
             .spawn();
         let client = Endpoint::bind(presets::Minimal).await?;
         let _conn = client.connect(server.addr(), ECHO_ALPN).await?;
-        handler.entered.notified().await;
+        within(handler.entered.notified()).await?;
 
         router.shutdown().await.anyerr()?;
 
@@ -1913,7 +1920,7 @@ mod tests {
             .spawn();
         let client = Endpoint::bind(presets::Minimal).await?;
         let _conn = client.connect(server.addr(), ECHO_ALPN).await?;
-        handler.entered.notified().await;
+        within(handler.entered.notified()).await?;
 
         server.close().await;
         router.shutdown().await.anyerr()?;
@@ -2160,7 +2167,7 @@ mod tests {
             let client = client.clone();
             async move { client.connect(addr, ECHO_ALPN).await }
         });
-        reached.notified().await;
+        within(reached.notified()).await?;
         // the router has no event for the end of the ALPN read
         n0_future::time::sleep(Duration::from_millis(200)).await;
 
@@ -2196,9 +2203,8 @@ mod tests {
             let client = client.clone();
             async move { client.connect(addr, ECHO_ALPN).await }
         });
-        let incoming = server
-            .accept()
-            .await
+        let incoming = within(server.accept())
+            .await?
             .std_context("no incoming connection")?;
         n0_future::time::sleep(Duration::from_millis(600)).await;
         handle_connection(
@@ -2306,9 +2312,9 @@ mod tests {
             let client = client.clone();
             async move { client.connect(addr, ECHO_ALPN).await }
         });
-        handler.entered.notified().await;
+        within(handler.entered.notified()).await?;
         handler.release.notify_one();
-        n0_future::time::sleep(Duration::from_millis(300)).await;
+        wait_for_ends!(1);
 
         logs_assert(|lines: &[&str]| {
             let warned = lines.iter().any(|line| {
@@ -2347,14 +2353,14 @@ mod tests {
             let client = client.clone();
             async move { client.connect(addr, ECHO_ALPN).await }
         });
-        handler.entered.notified().await;
+        within(handler.entered.notified()).await?;
         let closing = tokio::spawn({
             let server = server.clone();
             async move { server.close().await }
         });
         server.closed().await;
         handler.release.notify_one();
-        n0_future::time::sleep(Duration::from_millis(200)).await;
+        wait_for_ends!(1);
 
         assert_no_warning!(
             "Accepting incoming connection ended with error",
@@ -2405,7 +2411,7 @@ mod tests {
         let router = Router::builder(server.clone())
             .accept(ECHO_ALPN, SlowToShutDown)
             .spawn();
-        let (proxy_addr, proxy, _replied) = proxy_to_first_packet_only(ipv4_addr(&server)).await?;
+        let (proxy_addr, proxy, replied) = proxy_to_first_packet_only(ipv4_addr(&server)).await?;
         let addr = iroh_base::EndpointAddr::new(server.id())
             .with_addrs([iroh_base::TransportAddr::Ip(proxy_addr)]);
 
@@ -2413,7 +2419,8 @@ mod tests {
             let client = client.clone();
             async move { client.connect(addr, ECHO_ALPN).await }
         });
-        n0_future::time::sleep(Duration::from_millis(500)).await;
+        // the server has the first packet and waits for the rest of the handshake
+        within(replied.notified()).await?;
 
         server.close().await;
         n0_future::time::sleep(Duration::from_millis(200)).await;
@@ -2440,7 +2447,7 @@ mod tests {
 
         let res = client.connect(server.addr(), b"/iroh/other/1").await;
         assert!(res.is_err(), "the router serves no such ALPN");
-        n0_future::time::sleep(Duration::from_millis(300)).await;
+        wait_for_ends!(1);
 
         logs_assert(|lines: &[&str]| {
             let warned = lines.iter().any(|line| {
@@ -2488,7 +2495,7 @@ mod tests {
             let client = client.clone();
             async move { client.connect(addr, ECHO_ALPN).await }
         });
-        n0_future::time::sleep(Duration::from_secs(4)).await;
+        wait_for_ends!(1);
 
         assert_no_warning!(
             "Ignoring connection",

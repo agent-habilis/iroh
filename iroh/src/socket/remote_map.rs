@@ -650,10 +650,8 @@ mod tests {
         remote_map
             .remove_remote_addrs(EndpointAddr::from_parts(eid, [old.clone()]), tx)
             .await;
-        // Restarts the ended actor, if the remove did not do it.
-        tokio::time::timeout(Duration::from_millis(100), remote_map.cleanup())
-            .await
-            .ok();
+        // The send to the ended actor failed, so `send_to_actor` ran the cleanup. It restarted
+        // the actor with the queued message, and the remove came after it.
         assert!(resolve_rx.await.expect("resolve response").is_ok());
         rx.await.ok();
 

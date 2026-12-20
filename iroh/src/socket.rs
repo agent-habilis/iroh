@@ -3019,8 +3019,13 @@ mod tests {
         })
         .await
         .anyerr()?;
+        let sent_before = sender.socket_metrics().send_relay.get();
         time::sleep(Duration::from_millis(200)).await;
 
+        assert!(
+            sender.socket_metrics().send_relay.get() > sent_before,
+            "the sender sent no datagram in the window, so the test proves nothing"
+        );
         assert!(
             !logs_contain("relay_recv_channel closed"),
             "the relay transport was polled after its queue closed"

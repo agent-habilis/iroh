@@ -4888,7 +4888,30 @@ mod tests {
             client.online().await;
             client.close().await;
         }
-        time::sleep(Duration::from_millis(500)).await;
+        // The relay server logs the end of each client at debug. Wait for the 5 of them: without
+        // them the test would pass when the server never saw the end.
+        time::timeout(Duration::from_secs(10), async {
+            loop {
+                let ended = std::sync::atomic::AtomicUsize::new(0);
+                logs_assert(|lines: &[&str]| {
+                    let count = lines
+                        .iter()
+                        .filter(|line| {
+                            line.contains("actor finished, exiting")
+                                || line.contains("client went away")
+                        })
+                        .count();
+                    ended.store(count, std::sync::atomic::Ordering::SeqCst);
+                    Ok(())
+                });
+                if ended.into_inner() >= 5 {
+                    break;
+                }
+                time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .std_context("the relay server did not log the end of the 5 clients")?;
         assert!(
             !logs_contain("actor errored"),
             "the relay server warned about a clean close of a client"
