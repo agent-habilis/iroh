@@ -4,7 +4,7 @@
 
 use std::{
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
         mpsc,
     },
@@ -16,7 +16,10 @@ use iroh::{
     endpoint::{Connection, presets},
 };
 use n0_error::{Result, StdResultExt};
-use n0_future::time::{self, Duration};
+use n0_future::{
+    StreamExt,
+    time::{self, Duration},
+};
 use tokio::sync::oneshot;
 
 const ALPN: &[u8] = b"iroh/test/redial";
@@ -207,14 +210,53 @@ async fn a_connection_to_a_dead_remote_closes_when_its_idle_time_ends() -> Resul
     ping(&connection).await?;
     server.kill();
 
+    // The timeline that a miss of the bound needs, with the time after the death of each line:
+    // the path events, each change of the paths or of the count of datagrams that the connection
+    // received, and the count of datagrams that it sent in each second.
     let started = time::Instant::now();
-    time::timeout(IDLE + Duration::from_secs(60), connection.closed())
-        .await
-        .std_context("the connection to the dead remote stays open")?;
+    let timeline = Arc::new(Mutex::new(Vec::<String>::new()));
+    let events = {
+        let (connection, timeline) = (connection.clone(), timeline.clone());
+        tokio::spawn(async move {
+            let mut paths = connection.path_events();
+            while let Some(event) = paths.next().await {
+                let line = format!("{:?} path event {event:?}", started.elapsed());
+                timeline.lock().expect("lock").push(line);
+            }
+        })
+    };
+    let sampler = {
+        let (connection, timeline) = (connection.clone(), timeline.clone());
+        tokio::spawn(async move {
+            let (mut received, mut paths, mut second) = (0, String::new(), 0);
+            loop {
+                let stats = connection.stats();
+                let now_paths = format!("{:?}", connection.paths());
+                let elapsed = started.elapsed();
+                if stats.udp_rx.datagrams != received || now_paths != paths {
+                    received = stats.udp_rx.datagrams;
+                    paths = now_paths;
+                    let line = format!("{elapsed:?} received {received} datagrams, paths {paths}");
+                    timeline.lock().expect("lock").push(line);
+                }
+                if elapsed.as_secs() >= second {
+                    let line = format!("{elapsed:?} sent {} datagrams", stats.udp_tx.datagrams);
+                    timeline.lock().expect("lock").push(line);
+                    second = elapsed.as_secs() + 1;
+                }
+                time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+    };
+    let closed = time::timeout(IDLE + Duration::from_secs(60), connection.closed()).await;
     let closed_after = started.elapsed();
+    events.abort();
+    sampler.abort();
+    let timeline = timeline.lock().expect("lock").join("\n");
+    closed.std_context("the connection to the dead remote stays open")?;
     assert!(
         closed_after < IDLE + Duration::from_secs(5),
-        "the connection closed {closed_after:?} after the death of the remote"
+        "the connection closed {closed_after:?} after the death of the remote:\n{timeline}"
     );
     Ok(())
 }
