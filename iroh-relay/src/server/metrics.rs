@@ -23,6 +23,9 @@ pub struct Metrics {
     #[metrics(help = "Number of bytes received.")]
     pub bytes_recv: Counter,
 
+    /// HTTP connections that the client ended before the server was done with them.
+    pub http_connections_dropped: Counter,
+
     /// [`RelayToClientDatagram`] or [`RelayToClientDatagramBatch`] frames sent to a client.
     ///
     /// [`RelayToClientDatagram`]: crate::protos::common::FrameType::RelayToClientDatagram
@@ -38,13 +41,16 @@ pub struct Metrics {
     /// [`RelayToClientDatagram`] or [`RelayToClientDatagramBatch`] frames dropped instead of being
     /// delivered to a client, because the recipient is not connected or writing to its stream failed.
     ///
-    /// Note that frames dropped because the recipient's send queue is full or closed are not counted
-    /// here.
+    /// Note that frames dropped because the recipient's send queue is full or closed are tracked in
+    /// [`Self::send_packets_dropped_recipient_queue`].
     ///
     /// [`RelayToClientDatagram`]: crate::protos::common::FrameType::RelayToClientDatagram
     /// [`RelayToClientDatagramBatch`]: crate::protos::common::FrameType::RelayToClientDatagramBatch
     #[metrics(help = "Number of 'send' packets dropped.")]
     pub send_packets_dropped: Counter,
+    /// Frames dropped because the recipient's send queue is full or closed.
+    #[metrics(help = "Number of 'send' packets dropped on a full or closed queue.")]
+    pub send_packets_dropped_recipient_queue: Counter,
 
     /// Intended to count sent frames other than datagrams, but currently unused (never incremented).
     #[metrics(help = "Number of packets sent that were not 'send' packets")]
@@ -77,6 +83,8 @@ pub struct Metrics {
      */
     /// Number of times this server has accepted a connection.
     pub accepts: Counter,
+    /// Connections closed at once because too many were pending.
+    pub conns_closed_pending_limit: Counter,
     /// Number of times a client connection was disconnected.
     ///
     /// Incremented once per connection, paired with [`Self::accepts`].
@@ -107,6 +115,9 @@ pub struct Metrics {
     // TODO: only important stat that we cannot track right now
     // pub average_queue_duration:
     //
+    /// Retry packets sent. 1 connection can cause more than 1.
+    pub qad_retries: Counter,
+
     /// Number of incoming QAD connections.
     ///
     /// After completion, each is counted in either `qad_incoming_error` or `qad_connections`.

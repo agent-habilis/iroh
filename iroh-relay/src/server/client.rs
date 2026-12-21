@@ -1,6 +1,13 @@
 //! The server-side representation of an ongoing client relaying connection.
 
-use std::{collections::HashSet, sync::Arc, time::Duration};
+use std::{
+    collections::HashSet,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
 use iroh_base::EndpointId;
 use n0_error::{e, stack_error};
@@ -8,7 +15,10 @@ use n0_future::{SinkExt, StreamExt};
 use rand::RngExt;
 use time::{Date, OffsetDateTime};
 use tokio::{
-    sync::mpsc::{self, error::TrySendError},
+    sync::{
+        mpsc::{self, error::TrySendError},
+        watch,
+    },
     time::MissedTickBehavior,
 };
 use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
@@ -26,12 +36,27 @@ use crate::{
         streams::BytesStreamSink,
     },
     server::{
-        ConnectionId, OnDisconnectGuard,
+        ConnectionId, MAX_QUEUED_BYTES_PER_CLIENT, OnDisconnectGuard,
         clients::Clients,
         metrics::Metrics,
         streams::{RecvError as RelayRecvError, RelayedStream, SendError as RelaySendError},
     },
 };
+
+/// Bytes counted in the queue of 1 client and in the total, until dropped.
+#[derive(Debug)]
+struct Reservation {
+    client: Arc<AtomicUsize>,
+    total: Arc<AtomicUsize>,
+    len: usize,
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        self.client.fetch_sub(self.len, Ordering::Relaxed);
+        self.total.fetch_sub(self.len, Ordering::Relaxed);
+    }
+}
 
 /// A request to write a dataframe to a Client
 #[derive(Debug, Clone)]
@@ -40,6 +65,8 @@ pub(super) struct Packet {
     src: EndpointId,
     /// The data packet bytes.
     data: Datagrams,
+    /// `None` only in tests that fill the queue by hand.
+    _reserved: Option<Arc<Reservation>>,
 }
 
 /// Configuration for a client connection.
@@ -60,6 +87,12 @@ pub struct Config<S> {
     pub channel_capacity: usize,
     /// Protocol version negotiated for this client
     pub protocol_version: ProtocolVersion,
+    /// Optional signal to inform the client when it is being rate-limited.
+    ///
+    /// When set, the connection actor notifies the client once with a
+    /// [`Status::RateLimited`] message when the rate-limited counter first
+    /// becomes non-zero.
+    pub(crate) rate_limited: Option<watch::Receiver<u64>>,
 }
 
 impl<S> Config<S> {
@@ -77,6 +110,7 @@ impl<S> Config<S> {
             protocol_version,
             write_timeout: SERVER_WRITE_TIMEOUT,
             channel_capacity: PER_CLIENT_SEND_QUEUE_DEPTH,
+            rate_limited: None,
         }
     }
 }
@@ -97,6 +131,12 @@ pub(super) struct Client {
     handle: AbortOnDropHandle<()>,
     /// Channel to send packets intended for the client.
     packet_queue: mpsc::Sender<Packet>,
+    /// Datagram bytes in `packet_queue`.
+    queued: Arc<AtomicUsize>,
+    /// Datagram bytes in the queues of all clients.
+    queued_total: Arc<AtomicUsize>,
+    /// The most bytes in `queued_total`.
+    queued_limit: usize,
     /// Channel to send non-packet messages to the client.
     message_queue: mpsc::Sender<RelayToClientMsg>,
     /// Relay protocol version negotiated for this client.
@@ -121,6 +161,7 @@ impl Client {
             write_timeout,
             channel_capacity,
             protocol_version,
+            rate_limited,
         } = config;
         let endpoint_id = guard.endpoint_id;
         let connection_id = guard.connection_id;
@@ -138,6 +179,8 @@ impl Client {
             clients: clients.clone(),
             client_counter: ClientCounter::default(),
             ping_tracker: PingTracker::default(),
+            protocol_version,
+            rate_limited,
             metrics,
         };
 
@@ -155,6 +198,9 @@ impl Client {
             handle: AbortOnDropHandle::new(handle),
             done,
             packet_queue: packet_send_queue_s,
+            queued: Arc::default(),
+            queued_total: clients.queued_total(),
+            queued_limit: clients.send_queue_bytes(),
             message_queue: message_send_queue_s,
             protocol_version,
         }
@@ -187,7 +233,35 @@ impl Client {
         src: EndpointId,
         data: Datagrams,
     ) -> Result<(), TrySendError<Packet>> {
-        self.packet_queue.try_send(Packet { src, data })
+        let len = data.contents.len();
+        let before = self.queued.fetch_add(len, Ordering::Relaxed);
+        let total_before = self.queued_total.fetch_add(len, Ordering::Relaxed);
+        let mut packet = Packet {
+            src,
+            data,
+            _reserved: Some(Arc::new(Reservation {
+                client: self.queued.clone(),
+                total: self.queued_total.clone(),
+                len,
+            })),
+        };
+        // An empty queue takes 1 packet whatever the total, so that slow
+        // receivers cannot stop the traffic of the others.
+        let over =
+            before + len > MAX_QUEUED_BYTES_PER_CLIENT || total_before + len > self.queued_limit;
+        if before > 0 && over {
+            return Err(TrySendError::Full(packet));
+        }
+        // The queued datagram holds a buffer of its own, so that the counted bytes equal the
+        // memory that the queue holds.
+        packet.data.contents = bytes::Bytes::copy_from_slice(&packet.data.contents);
+        self.packet_queue.try_send(packet)
+    }
+
+    /// Packets that the connection did not take from the queue.
+    #[cfg(test)]
+    pub(super) fn packets_waiting(&self) -> usize {
+        self.packet_queue.max_capacity() - self.packet_queue.capacity()
     }
 
     pub(super) fn try_send_peer_gone(
@@ -203,12 +277,27 @@ impl Client {
         status: Status,
     ) -> Result<(), TrySendError<RelayToClientMsg>> {
         let message = match self.protocol_version {
-            ProtocolVersion::V2 => RelayToClientMsg::Status(status),
+            ProtocolVersion::V2 | ProtocolVersion::V3 => RelayToClientMsg::Status(status),
             ProtocolVersion::V1 => RelayToClientMsg::Health {
                 problem: status.to_string(),
             },
         };
         self.message_queue.try_send(message)
+    }
+}
+
+/// Completes when `rx` observes the connection being rate-limited.
+///
+/// Pends forever when `rx` is `None`, i.e. when no rate-limit signal is configured.
+async fn rate_limited_signal(rx: &mut Option<watch::Receiver<u64>>) -> bool {
+    match rx {
+        Some(rx) => match rx.changed().await {
+            Ok(()) => *rx.borrow_and_update() > 0,
+            // The sender lives inside this actor's stream, so it cannot drop while
+            // the actor runs. Report not limited to be safe.
+            Err(_) => false,
+        },
+        None => std::future::pending().await,
     }
 }
 
@@ -252,7 +341,7 @@ pub enum RunError {
         source: ForwardPacketError,
     },
     #[error("Flush")]
-    Flush {},
+    Flush { source: WriteFrameError },
     #[error(transparent)]
     HandleFrame {
         #[error(from)]
@@ -265,7 +354,7 @@ pub enum RunError {
     #[error("Writing a frame failed")]
     WriteFrame { source: WriteFrameError },
     #[error("Tick flush")]
-    TickFlush {},
+    TickFlush { source: WriteFrameError },
 }
 
 /// Whether the error says that the client went away: its connection reset, broke, or ended in the
@@ -334,6 +423,10 @@ struct Actor<S> {
     /// Statistics about the connected clients
     client_counter: ClientCounter,
     ping_tracker: PingTracker,
+    /// Relay protocol version negotiated for this client.
+    protocol_version: ProtocolVersion,
+    /// Optional signal counting how often the connection has been rate-limited.
+    rate_limited: Option<watch::Receiver<u64>>,
     metrics: Arc<Metrics>,
 }
 
@@ -377,6 +470,8 @@ where
         ping_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
         ping_interval.tick().await;
 
+        let mut rate_limit_notified = false;
+
         loop {
             tokio::select! {
                 biased;
@@ -384,8 +479,21 @@ where
                 _ = done.cancelled() => {
                     trace!("actor loop cancelled, exiting");
                     // final flush
-                    self.stream.flush().await.map_err(|_| e!(RunError::Flush))?;
+                    self.flush()
+                        .await
+                        .map_err(|err| e!(RunError::Flush, err))?;
                     break;
+                }
+                limited = rate_limited_signal(&mut self.rate_limited), if !rate_limit_notified => {
+                    // Notify the client once per connection.
+                    // V1 clients are not notified.
+                    rate_limit_notified = true;
+                    if limited && self.protocol_version >= ProtocolVersion::V2 {
+                        debug!("connection is rate-limited, notifying client");
+                        self.write_frame(RelayToClientMsg::Status(Status::RateLimited))
+                            .await
+                            .map_err(|err| e!(RunError::WriteFrame, err))?;
+                    }
                 }
                 maybe_frame = self.stream.next() => {
                     let Some(frame) = maybe_frame else {
@@ -428,10 +536,9 @@ where
                 }
             }
 
-            self.stream
-                .flush()
+            self.flush()
                 .await
-                .map_err(|_| e!(RunError::TickFlush))?;
+                .map_err(|err| e!(RunError::TickFlush, err))?;
         }
         Ok(())
     }
@@ -441,6 +548,14 @@ where
     /// Errors if the send does not happen within the `timeout` duration
     async fn write_frame(&mut self, frame: RelayToClientMsg) -> Result<(), WriteFrameError> {
         tokio::time::timeout(self.timeout, self.stream.send(frame)).await??;
+        Ok(())
+    }
+
+    /// Flushes the connection.
+    ///
+    /// Errors if the flush does not happen within the `timeout` duration
+    async fn flush(&mut self) -> Result<(), WriteFrameError> {
+        tokio::time::timeout(self.timeout, self.stream.flush()).await??;
         Ok(())
     }
 
@@ -469,6 +584,17 @@ where
                 self.metrics.send_packets_sent.inc();
                 Ok(())
             }
+            // If a packet exceeds the max packet size, that is an issue
+            // with the sender, not the receiver. Don't drop the connection
+            // to the receiver, just drop the packet.
+            Err(WriteFrameError::Stream {
+                source: RelaySendError::ExceedsMaxPacketSize { size, .. },
+                ..
+            }) => {
+                debug!(size, "dropping packet: exceeds max packet size");
+                self.metrics.send_packets_dropped.inc();
+                Ok(())
+            }
             Err(err) => {
                 self.metrics.send_packets_dropped.inc();
                 Err(err)
@@ -493,7 +619,7 @@ where
                 if let Err(err @ ForwardPacketError { .. }) =
                     self.handle_frame_send_packet(dst_key, datagrams)
                 {
-                    warn!("failed to handle send packet frame: {err:#}");
+                    debug!("failed to handle send packet frame: {err:#}");
                 }
                 self.metrics.bytes_recv.inc_by(packet_len as u64);
             }
@@ -537,7 +663,7 @@ pub(crate) enum SendError {
 #[stack_error(derive, add_meta)]
 #[error("failed to forward packet: {reason:?}")]
 pub struct ForwardPacketError {
-    reason: SendError,
+    pub(crate) reason: SendError,
 }
 
 /// Tracks how many unique endpoints have been seen during the last day.
@@ -585,7 +711,11 @@ mod tests {
     use crate::{
         client::conn::Conn,
         http::ProtocolVersion,
-        protos::{common::FrameType, relay::Status, streams::WsBytesFramed},
+        protos::{
+            common::FrameType,
+            relay::{MAX_PACKET_SIZE, Status},
+            streams::WsBytesFramed,
+        },
         server::streams::{MaybeTlsStream, RateLimited, ServerRelayedStream},
     };
 
@@ -636,6 +766,8 @@ mod tests {
             clients: clients.clone(),
             client_counter: ClientCounter::default(),
             ping_tracker: PingTracker::default(),
+            protocol_version: ProtocolVersion::V2,
+            rate_limited: None,
             metrics,
         };
 
@@ -652,6 +784,7 @@ mod tests {
         let packet = Packet {
             src: endpoint_id,
             data: Datagrams::from(&data[..]),
+            _reserved: None,
         };
         send_queue_s
             .send(packet.clone())
@@ -721,6 +854,72 @@ mod tests {
         (config, Conn::test(client, protocol_version))
     }
 
+    #[tokio::test(start_paused = true)]
+    #[traced_test]
+    async fn actor_exits_when_client_leaves_pongs_unread() -> Result {
+        let key = SecretKey::from_bytes(&[1u8; 32]).public();
+        let (server, client) = tokio::io::duplex(1024);
+        let mut config = Config::new(
+            OnDisconnectGuard::empty(key),
+            ServerRelayedStream::test(server),
+            ProtocolVersion::V2,
+        );
+        config.write_timeout = Duration::from_secs(1);
+        let clients = Clients::default();
+        let metrics = Arc::new(Metrics::default());
+        clients.register(config, metrics.clone());
+
+        let mut ws = tokio_websockets::ClientBuilder::new().take_over(client);
+        for _ in 0..64 {
+            ws.send(tokio_websockets::Message::ping(vec![0u8; 125]))
+                .await
+                .ok();
+        }
+        let pong = ClientToRelayMsg::Pong([0u8; 8]).to_bytes().freeze();
+        ws.send(tokio_websockets::Message::binary(pong)).await.ok();
+
+        tokio::time::timeout(PING_INTERVAL - Duration::from_secs(1), async {
+            while metrics.disconnects.get() == 0 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .std_context("actor still running")?;
+
+        clients.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[traced_test]
+    async fn shutdown_completes_while_client_leaves_pongs_unread() -> Result {
+        let key = SecretKey::from_bytes(&[2u8; 32]).public();
+        let (server, client) = tokio::io::duplex(1024);
+        let mut config = Config::new(
+            OnDisconnectGuard::empty(key),
+            ServerRelayedStream::test(server),
+            ProtocolVersion::V2,
+        );
+        config.write_timeout = Duration::from_secs(1);
+        let clients = Clients::default();
+        let metrics = Arc::new(Metrics::default());
+        clients.register(config, metrics.clone());
+
+        let mut ws = tokio_websockets::ClientBuilder::new().take_over(client);
+        for _ in 0..12 {
+            ws.send(tokio_websockets::Message::ping(vec![0u8; 125]))
+                .await
+                .ok();
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(metrics.disconnects.get(), 0);
+
+        tokio::time::timeout(Duration::from_secs(10), clients.shutdown())
+            .await
+            .std_context("shutdown waits on the client")?;
+        Ok(())
+    }
+
     #[tokio::test]
     #[traced_test]
     async fn test_client_v1_protocol() -> Result {
@@ -774,6 +973,41 @@ mod tests {
                 datagrams: data.to_vec().into(),
             }
         );
+
+        clients.shutdown().await;
+        Ok(())
+    }
+
+    /// A packet that cannot be encoded is dropped and the connection stays usable.
+    #[tokio::test]
+    #[traced_test]
+    async fn test_unsendable_packet_is_dropped() -> Result {
+        let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(42u64);
+        let a_key = SecretKey::from_bytes(&rng.random()).public();
+        let b_key = SecretKey::from_bytes(&rng.random()).public();
+
+        let (builder_a, mut a_rw) = test_client_builder(a_key, ProtocolVersion::V2);
+
+        let clients = Clients::default();
+        let metrics = Arc::new(Metrics::default());
+        clients.register(builder_a, metrics.clone());
+
+        // Does not fit into a frame once the frame header is added.
+        let too_large = vec![0u8; MAX_PACKET_SIZE];
+        clients.send_packet(a_key, Datagrams::from(&too_large[..]), b_key, &metrics)?;
+
+        // The next packet still arrives.
+        let data = b"still here";
+        clients.send_packet(a_key, Datagrams::from(&data[..]), b_key, &metrics)?;
+        let frame = recv_frame(FrameType::RelayToClientDatagram, &mut a_rw).await?;
+        assert_eq!(
+            frame,
+            RelayToClientMsg::Datagrams {
+                remote_endpoint_id: b_key,
+                datagrams: data.to_vec().into(),
+            }
+        );
+        assert_eq!(metrics.send_packets_dropped.get(), 1);
 
         clients.shutdown().await;
         Ok(())
@@ -847,7 +1081,7 @@ mod tests {
         let (io_read, io_write) = tokio::io::duplex((LIMIT * MAX_FRAMES) as _);
         let mut frame_writer = Conn::test(io_write, Default::default());
         // Rate limiter allowing LIMIT bytes/s
-        let mut stream = RelayedStream::test_limited(io_read, LIMIT / 10, LIMIT)?;
+        let (mut stream, _limited) = RelayedStream::test_limited(io_read, LIMIT / 10, LIMIT)?;
 
         // Prepare a frame to send, assert its size.
         let data = Datagrams::from(b"hello world!!!!!");
@@ -890,6 +1124,42 @@ mod tests {
             .expect("ok");
         assert_eq!(recv_frame, frame);
 
+        Ok(())
+    }
+
+    /// A client whose connection is rate-limited receives a [`Status::RateLimited`] notice.
+    #[tokio::test(start_paused = true)]
+    #[traced_test]
+    async fn test_rate_limit_notice() -> Result {
+        const LIMIT: u32 = 50;
+
+        let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(0u64);
+        let key = SecretKey::from_bytes(&rng.random()).public();
+        let target = SecretKey::from_bytes(&rng.random()).public();
+
+        let (server_io, client_io) = tokio::io::duplex(4096);
+        // Rate limiter allowing LIMIT bytes/s with a burst size below a single frame.
+        let (stream, limited) = ServerRelayedStream::test_limited(server_io, LIMIT / 10, LIMIT)?;
+        let mut config = Config::new(OnDisconnectGuard::empty(key), stream, ProtocolVersion::V2);
+        config.write_timeout = Duration::from_secs(1);
+        config.channel_capacity = 10;
+        config.rate_limited = Some(limited);
+        let mut conn = Conn::test(client_io, ProtocolVersion::V2);
+
+        let clients = Clients::default();
+        clients.register(config, Arc::new(Metrics::default()));
+
+        // A single frame larger than the burst size trips the rate limiter.
+        conn.send(ClientToRelayMsg::Datagrams {
+            dst_endpoint_id: target,
+            datagrams: Datagrams::from(b"hello world!!!!!"),
+        })
+        .await?;
+
+        let frame = recv_frame(FrameType::Status, &mut conn).await?;
+        assert_eq!(frame, RelayToClientMsg::Status(Status::RateLimited));
+
+        clients.shutdown().await;
         Ok(())
     }
 
@@ -950,14 +1220,79 @@ mod tests {
         }
     }
 
-    /// Runs the actor of a client whose stream fails its first read with `error`, until it exits.
-    async fn run_client_whose_read_fails(error: std::io::Error) {
+    /// A stream that never has a frame to read, and fails each flush with `kind`, as the socket
+    /// of a client that is gone does.
+    struct FailsOnFlush(std::io::ErrorKind);
+
+    impl Stream for FailsOnFlush {
+        type Item = Result<bytes::Bytes, crate::protos::streams::StreamError>;
+
+        fn poll_next(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Self::Item>> {
+            std::task::Poll::Pending
+        }
+    }
+
+    impl n0_future::Sink<bytes::Bytes> for FailsOnFlush {
+        type Error = crate::protos::streams::StreamError;
+
+        fn poll_ready(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn start_send(
+            self: std::pin::Pin<&mut Self>,
+            _item: bytes::Bytes,
+        ) -> Result<(), Self::Error> {
+            Ok(())
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Err(n0_error::AnyError::from_std(
+                tokio_websockets::Error::Io(std::io::Error::from(self.0)),
+            )))
+        }
+
+        fn poll_close(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// Runs the actor of a client on `stream` until it exits.
+    async fn run_client_with_stream(stream: FailsOnRead) {
+        run_client(stream, CancellationToken::new(), None).await;
+    }
+
+    /// Runs the actor of a client on `stream` until it exits. The actor has `message` to send
+    /// when it starts.
+    async fn run_client<S>(stream: S, done: CancellationToken, message: Option<RelayToClientMsg>)
+    where
+        S: Stream<Item = Result<bytes::Bytes, crate::protos::streams::StreamError>>
+            + n0_future::Sink<bytes::Bytes, Error = crate::protos::streams::StreamError>
+            + Unpin
+            + Send
+            + 'static,
+    {
         let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(0u64);
         let (_send_queue_s, send_queue_r) = mpsc::channel(10);
-        let (_message_s, message_r) = mpsc::channel(10);
+        let (message_s, message_r) = mpsc::channel(10);
+        if let Some(message) = message {
+            message_s.send(message).await.expect("the queue has room");
+        }
         let endpoint_id = SecretKey::from_bytes(&rng.random()).public();
         let actor = Actor {
-            stream: RelayedStream::new(FailsOnRead(Some(error)), crate::KeyCache::test()),
+            stream: RelayedStream::new(stream, crate::KeyCache::test()),
             timeout: Duration::from_secs(1),
             packet_send_queue: send_queue_r,
             message_send_queue: message_r,
@@ -965,9 +1300,16 @@ mod tests {
             clients: Clients::default(),
             client_counter: ClientCounter::default(),
             ping_tracker: PingTracker::default(),
+            protocol_version: ProtocolVersion::V2,
+            rate_limited: None,
             metrics: Arc::new(Metrics::default()),
         };
-        actor.run(CancellationToken::new()).await;
+        actor.run(done).await;
+    }
+
+    /// Runs the actor of a client whose stream fails its first read with `error`.
+    async fn run_client_whose_read_fails(error: std::io::Error) {
+        run_client_with_stream(FailsOnRead(Some(error))).await;
     }
 
     /// A client that resets, breaks or cuts its connection went away. It chose to, or it died, and
@@ -993,6 +1335,60 @@ mod tests {
         });
     }
 
+    /// A client that is gone can also show it first in a flush: the final flush of the actor,
+    /// or the flush after a frame. Neither is a warning.
+    #[tokio::test]
+    #[traced_test]
+    async fn a_client_that_is_gone_at_a_flush_is_not_a_warning() {
+        for kind in [
+            std::io::ErrorKind::ConnectionReset,
+            std::io::ErrorKind::BrokenPipe,
+        ] {
+            let done = CancellationToken::new();
+            done.cancel();
+            run_client(FailsOnFlush(kind), done, None).await;
+            run_client(
+                FailsOnFlush(kind),
+                CancellationToken::new(),
+                Some(RelayToClientMsg::Status(Status::RateLimited)),
+            )
+            .await;
+        }
+        logs_assert(|lines: &[&str]| {
+            match lines
+                .iter()
+                .find(|line| line.contains(" WARN ") && line.contains("actor errored"))
+            {
+                Some(line) => Err(format!("a client that went away is a warning: {line}")),
+                None => Ok(()),
+            }
+        });
+    }
+
+    /// Any other error at a flush is a fault that the relay must say.
+    #[tokio::test]
+    #[traced_test]
+    async fn another_error_at_a_flush_stays_a_warning() {
+        let done = CancellationToken::new();
+        done.cancel();
+        run_client(
+            FailsOnFlush(std::io::ErrorKind::PermissionDenied),
+            done,
+            None,
+        )
+        .await;
+        logs_assert(|lines: &[&str]| {
+            if lines
+                .iter()
+                .any(|line| line.contains(" WARN ") && line.contains("actor errored"))
+            {
+                Ok(())
+            } else {
+                Err("an error of a flush was not logged as a warning".to_owned())
+            }
+        });
+    }
+
     /// Any other error of the stream is a fault that the relay must say.
     #[tokio::test]
     #[traced_test]
@@ -1008,5 +1404,18 @@ mod tests {
                 Err("an error of the stream was not logged as a warning".to_owned())
             }
         });
+    }
+
+    /// A client that closes its stream left in order.
+    #[tokio::test]
+    #[traced_test]
+    async fn a_client_that_closes_its_stream_is_not_a_warning() {
+        run_client_with_stream(FailsOnRead(None)).await;
+        logs_assert(
+            |lines: &[&str]| match lines.iter().find(|line| line.contains(" WARN ")) {
+                Some(line) => Err(format!("a closed stream is a warning: {line}")),
+                None => Ok(()),
+            },
+        );
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "iroh"
-version = "1.0.3"
+version = "1.7.0"
 edition = "2024"
 readme = "README.md"
 description = "p2p quic connections dialed by public key"
@@ -31,55 +31,25 @@ derive_more = { version = "2.0.1", features = ["debug", "display", "from", "try_
 ed25519-dalek = { version = ">=3.0.0-rc.0,<4.0.0", features = ["serde", "rand_core", "zeroize", "pkcs8", "pem"] }
 http = "1"
 ipnet = "2"
-iroh-base = { version = "1.0.3", default-features = false, features = ["key", "relay"], path = "../iroh-base" }
-iroh-dns = { version = "1.0.3", path = "../iroh-dns" }
-iroh-relay = { version = "1.0.3", path = "../iroh-relay", default-features = false }
+iroh-base = { version = "1.7.0", default-features = false, features = ["key", "relay"], path = "../iroh-base" }
+iroh-dns = { version = "1.7.0", path = "../iroh-dns" }
+iroh-relay = { version = "1.7.0", path = "../iroh-relay", default-features = false }
 n0-future = "0.3"
 n0-error = "1.0.0"
-n0-watcher = "1.0.0"
-# FORK: the agent-habilis/net-tools fork, branch fix/rtm-miss-storm-0.19.1.
-#
-# netwatch treated RTM_MISS — "a route lookup failed" — as a topology change and
-# rebuilt the whole interface state for each one: `getifaddrs` per address (on
-# Darwin `if_nametoindex` calls it again, so it is quadratic) plus a synchronous
-# CoreWLAN XPC round-trip. But RTM_MISS reports the fate of a *packet*, not a
-# change to the routing table, so every rebuild concluded "no changes detected"
-# — measured, all 276 of them. The kernel broadcasts each one to every AF_ROUTE
-# listener, so an idle iroh endpoint pays for other processes' failed IPv6
-# connects: 2.01% -> 0.06% of a core, measured A/B under one route stream.
-#
-# Pinned here rather than left to each consumer's `[patch.crates-io]` because
-# `[patch]` is not inherited across workspaces — every consumer of this fork
-# would have to restate it, and one that forgot would silently get the storm
-# back. Upstream PR: n0-computer/net-tools#203; drop this hunk once it merges.
-#
-# `portmapper` below must move in lockstep — see the note there.
-netwatch = { version = "0.19.1", git = "https://github.com/agent-habilis/net-tools", rev = "e02960255ef2f5b2ba4aa3d4cf195e0b8673f370" }
+n0-watcher = "1.0.1"
+netwatch = "0.20.3"
 papaya = { version = "0.2.3", default-features = false }
 pin-project = "1"
 portable-atomic = "1"
-# FORK: the agent-habilis/noq fork, branch chore-clean-test-output (PR agent-habilis/noq#1).
-#
-# noq-proto sets the close timer of a connection to 3x the largest PTO of all paths,
-# abandoned ones included. A path that was abandoned and has a slow estimate holds the
-# close of the whole connection for seconds. The fork takes the PTO of the open paths only.
-#
-# A backup path carries no data, so its RTT is sampled rarely and its PTO is large. The fork
-# also leaves a backup path out of that maximum while another path is open.
-#
-# `noq` and `noq-proto` come from one git source and rev, here and in `iroh-relay`, because a
-# crate from crates.io next to the fork puts two copies of the types in one graph. `noq-udp`
-# stays on crates.io: the fork takes it from there too, so `noq` and `netwatch` share one copy.
-# Pinned here, not in a `[patch]`, because `[patch]` is not inherited across workspaces. Drop
-# this hunk when upstream takes the change.
-noq = { version = "1.1.0", git = "https://github.com/agent-habilis/noq", rev = "2b2252ce483cd9a5f88296fa7989bc54324a0bdf", default-features = false, features = ["rustls"] }
-noq-proto = { version = "1.1.0", git = "https://github.com/agent-habilis/noq", rev = "2b2252ce483cd9a5f88296fa7989bc54324a0bdf", default-features = false }
-noq-udp = { version = "1.1.0", default-features = false }
+noq = { version = "1.7.0", git = "https://github.com/agent-habilis/noq", rev = "8ea7f215ad4a662fbb2239238cc8d49033624534", default-features = false, features = ["rustls"] }
+noq-proto = { version = "1.7.0", git = "https://github.com/agent-habilis/noq", rev = "8ea7f215ad4a662fbb2239238cc8d49033624534", default-features = false }
+noq-udp = { version = "1.7.0", default-features = false }
 rand = "0.10"
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "stream"] }
 rustc-hash = "2"
-rustls = { version = "0.23.33", default-features = false }
+rustls = { version = "0.23.46", default-features = false }
 serde = { version = "1.0.219", features = ["derive", "rc"] }
+simple-dns = { version = "0.13", optional = true }
 smallvec = "1.11.1"
 strum = { version = "0.28", features = ["derive"] }
 tokio = { version = "1.44.1", features = [
@@ -95,7 +65,7 @@ url = { version = "2.5", features = ["serde"] }
 webpki_types = { package = "rustls-pki-types", version = "1.12" }
 
 # metrics
-iroh-metrics = { version = "1.0.1", default-features = false }
+iroh-metrics = { version = "1.0.2", default-features = false }
 
 futures-util = "0.3"
 
@@ -104,16 +74,8 @@ axum = { version = "0.8", optional = true }
 
 # non-wasm-in-browser dependencies
 [target.'cfg(not(all(target_family = "wasm", target_os = "unknown")))'.dependencies]
-
-hickory-resolver = { version = "0.26.0", default-features = false }
-# FORK: same net-tools fork and rev as `netwatch` above, and that pairing is
-# load-bearing rather than tidy. `portmapper` depends on `netwatch` by **path**
-# within its own workspace, so taking portmapper from crates.io while netwatch
-# comes from the fork puts *two* netwatch crates in one graph — and their types
-# cross the portmapper/iroh boundary, so it fails to compile rather than merely
-# duplicating. Either both move or neither does.
-portmapper = { version = "0.19.1", git = "https://github.com/agent-habilis/net-tools", rev = "e02960255ef2f5b2ba4aa3d4cf195e0b8673f370", optional = true, default-features = false }
-noq = { version = "1.1.0", git = "https://github.com/agent-habilis/noq", rev = "2b2252ce483cd9a5f88296fa7989bc54324a0bdf", default-features = false, features = ["runtime-tokio", "rustls"] }
+portmapper = { version = "0.20.2", optional = true, default-features = false }
+noq = { version = "1.7.0", git = "https://github.com/agent-habilis/noq", rev = "8ea7f215ad4a662fbb2239238cc8d49033624534", default-features = false, features = ["runtime-tokio", "rustls"] }
 tokio = { version = "1", features = [
     "io-util",
     "macros",
@@ -135,10 +97,11 @@ getrandom = { version = "0.4", features = ["wasm_js"] }
 [dev-dependencies]
 console_error_panic_hook = "0.1"
 n0-error = { version = "1.0.0", features = ["anyhow"] }
-postcard = { version = "1.1.1", default-features = false, features = ["use-std"] }
+postcard = { version = "1.1.1", features = ["use-std"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 rand_chacha = "0.10"
 chrono = "0.4.43"
+simple-dns = "0.13"
 
 # *non*-wasm-in-browser test/dev dependencies
 [target.'cfg(not(all(target_family = "wasm", target_os = "unknown")))'.dev-dependencies]
@@ -150,6 +113,7 @@ tokio = { version = "1", features = [
     "io-util",
     "sync",
     "rt",
+    "rt-multi-thread",
     "net",
     "fs",
     "macros",
@@ -157,7 +121,7 @@ tokio = { version = "1", features = [
     "test-util",
 ] }
 serde_json = "1"
-iroh-relay = { version = "1.0.3", path = "../iroh-relay", default-features = false, features = ["test-utils", "server"] }
+iroh-relay = { version = "1.7.0", path = "../iroh-relay", default-features = false, features = ["test-utils", "server"] }
 n0-tracing-test = "0.3"
 clap = { version = "4", features = ["derive"] }
 tracing-subscriber = { version = "0.3", features = [
@@ -165,7 +129,7 @@ tracing-subscriber = { version = "0.3", features = [
 ] }
 indicatif = { version = "0.18", features = ["tokio"] }
 parse-size = { version = "1.1.0", features = ['std'] }
-iroh-base = { version = "1.0.3", default-features = false, features = ["key", "relay"], path = "../iroh-base" }
+iroh-base = { version = "1.7.0", default-features = false, features = ["key", "relay"], path = "../iroh-base" }
 console = { version = "0.16" }
 
 # wasm-in-browser test/dev dependencies
@@ -176,17 +140,17 @@ wasm-bindgen-test = "0.3.62"
 # patchbay netsim test dependencies (linux only)
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 ctor = "1.0"
-patchbay = { version = "0.7", features = ["iroh-metrics"] }
+patchbay = { version = "0.8", features = ["iroh-metrics"] }
 testdir = "0.10"
 
 [build-dependencies]
 cfg_aliases = { version = "0.2.2" }
 
 [features]
-default = ["metrics", "fast-apple-datapath", "portmapper", "tls-ring"]
+default = ["metrics", "fast-apple-datapath", "portmapper", "tls-ring-ml-kem"]
 portmapper = ["dep:portmapper"]
 metrics = ["iroh-metrics/metrics", "iroh-relay/metrics"]
-test-utils = ["iroh-relay/test-utils", "iroh-relay/server", "dep:axum"]
+test-utils = ["iroh-relay/test-utils", "iroh-relay/server", "dep:axum", "dep:simple-dns"]
 # Enables fetching TLS trust anchors from the operating system
 platform-verifier = ["iroh-relay/platform-verifier"]
 qlog = ["noq/qlog"]
@@ -194,8 +158,11 @@ qlog = ["noq/qlog"]
 fast-apple-datapath = ["noq/fast-apple-datapath"]
 # Use ring as the crypto backend.
 tls-ring = ["noq/ring", "iroh-relay/tls-ring", "iroh-dns/tls-ring"]
-# Use aws-lc-rs as the crypto backend, unless `ring` is also enabled.
-tls-aws-lc-rs = ["noq/aws-lc-rs", "iroh-relay/tls-aws-lc-rs", "iroh-dns/tls-aws-lc-rs"]
+# prefer the post-quantum hybrid key exchange X25519MLKEM768, with ML-KEM implemented in
+# pure Rust. Implies `tls-ring`.
+tls-ring-ml-kem = ["tls-ring", "noq/ring-ml-kem", "iroh-relay/tls-ring-ml-kem"]
+# Use aws-lc-rs as the crypto backend, even if `ring` is also enabled.
+tls-aws-lc-rs = ["noq/aws-lc-rs", "iroh-relay/tls-aws-lc-rs", "iroh-dns/tls-aws-lc-rs", "rustls/prefer-post-quantum"]
 # Unstable: Custom transport API (may change without notice)
 unstable-custom-transports = []
 # Public `PathSelectionContext::for_test` and `PathSelectionData::for_test`, so that a crate that
@@ -238,6 +205,11 @@ allowed_external_types = [
 name = "integration"
 path = "tests/integration.rs"
 
+[[test]]
+name = "selector_test_utils"
+path = "tests/selector_test_utils.rs"
+required-features = ["selector-test-utils"]
+
 [[example]]
 name = "listen"
 required-features = []
@@ -245,11 +217,6 @@ required-features = []
 [[example]]
 name = "connect"
 required-features = []
-
-[[test]]
-name = "selector_test_utils"
-path = "tests/selector_test_utils.rs"
-required-features = ["selector-test-utils"]
 
 [[example]]
 name = "custom-transport"
@@ -294,3 +261,11 @@ required-features = ["tls-aws-lc-rs"]
 [[example]]
 name = "prefer-pq-key-exchange"
 required-features = ["tls-aws-lc-rs"]
+
+[[example]]
+name = "home-relay-status"
+required-features = []
+
+[[example]]
+name = "stream_affinity_direct"
+required-features = []

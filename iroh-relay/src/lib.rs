@@ -31,6 +31,7 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
 pub mod client;
+mod client_identity;
 pub mod defaults;
 pub mod http;
 mod key_cache;
@@ -45,6 +46,7 @@ pub(crate) mod test_utils;
 pub mod tls;
 
 pub use crate::{
+    client_identity::{ClientIdentity, InvalidClientIdentity},
     key_cache::KeyCache,
     ping_tracker::PingTracker,
     protos::relay::MAX_PACKET_SIZE,

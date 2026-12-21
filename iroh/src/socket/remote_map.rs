@@ -2,8 +2,10 @@ use std::{
     collections::BTreeSet,
     future::poll_fn,
     hash::Hash,
+    net::SocketAddr,
     sync::Arc,
     task::{Context, Poll, Waker, ready},
+    time::Duration,
 };
 
 use iroh_base::{CustomAddr, EndpointAddr, EndpointId, RelayUrl};
@@ -31,12 +33,14 @@ pub(crate) use self::remote_state::{
 use super::{
     DirectAddr, Metrics as SocketMetrics,
     mapped_addrs::{
-        AddrMap, CustomMappedAddr, EndpointIdMappedAddr, MultipathMappedAddr, RelayMappedAddr,
+        AddrMap, CustomMappedAddr, EndpointIdMappedAddr, MappedAddr, MultipathMappedAddr,
+        RelayMappedAddr,
     },
     transports,
 };
 use crate::{
     address_lookup::{self, AddressLookupFailed},
+    endpoint::LocalTransportAddr,
     socket::concurrent_read_map::{ConcurrentReadMap, ReadOnlyMap},
 };
 
@@ -78,6 +82,51 @@ pub(crate) struct MappedAddrs {
     pub(super) custom_addrs: AddrMap<CustomAddr, CustomMappedAddr>,
 }
 
+impl MappedAddrs {
+    /// Converts a possibly mapped-IP address into a [`transports::Addr`].
+    pub(crate) fn to_transport_addr(&self, addr: SocketAddr) -> Option<transports::Addr> {
+        to_transport_addr(addr, &self.relay_addrs, &self.custom_addrs)
+    }
+
+    /// Converts a possibly mapped-IP 4-tuple into a [`transports::FourTuple`].
+    pub(crate) fn to_transport_tuple(
+        &self,
+        four_tuple: &noq::FourTuple,
+    ) -> Option<transports::FourTuple> {
+        let remote = to_transport_addr(four_tuple.remote(), &self.relay_addrs, &self.custom_addrs)?;
+        let local = LocalTransportAddr::from_noq_local_ip(
+            four_tuple.local_ip(),
+            &remote,
+            &self.custom_addrs,
+        );
+        Some(transports::FourTuple::new(remote, local))
+    }
+
+    /// Converts a [`transports::FourTuple`] to a mapped-IP 4-tuple.
+    pub(crate) fn to_mapped_tuple(&self, four_tuple: &transports::FourTuple) -> noq::FourTuple {
+        let (remote, local) = match four_tuple {
+            transports::FourTuple::Ip { remote, local } => (*remote, *local),
+            transports::FourTuple::Relay { url, endpoint_id } => (
+                self.relay_addrs
+                    .get(&(url.clone(), *endpoint_id))
+                    .private_socket_addr(),
+                None,
+            ),
+            transports::FourTuple::Custom { remote, local } => {
+                let remote = self.custom_addrs.get(remote).private_socket_addr();
+                let local = local.as_ref().map(|custom_addr| {
+                    self.custom_addrs
+                        .get(custom_addr)
+                        .private_socket_addr()
+                        .ip()
+                });
+                (remote, local)
+            }
+        };
+        noq::FourTuple::new(remote, local)
+    }
+}
+
 /// Converts a mapped socket address to a transport address.
 ///
 /// This takes a socket address, converts it into a [`MultipathMappedAddr`] and then tries
@@ -87,7 +136,7 @@ pub(crate) struct MappedAddrs {
 /// if an entry exists in the corresponding map.
 ///
 /// Returns `None` for [`MultipathMappedAddr::Mixed`] addresses or unknown mapped addresses.
-pub(super) fn to_transport_addr(
+fn to_transport_addr(
     addr: impl Into<MultipathMappedAddr>,
     relay_addrs: &AddrMap<(RelayUrl, EndpointId), RelayMappedAddr>,
     custom_addrs: &AddrMap<CustomAddr, CustomMappedAddr>,
@@ -120,6 +169,10 @@ pub(super) fn to_transport_addr(
         MultipathMappedAddr::Ip(addr) => Some(transports::Addr::from(addr)),
     }
 }
+
+/// How long a relay mapped addr of a remote with no actor stays after its last use. It is
+/// longer than a handshake can take.
+const RETIRED_RELAY_ADDR_GRACE: Duration = Duration::from_secs(60);
 
 /// Stores the state required for starting and cleaning up the `RemoteStateActor`s.
 ///
@@ -234,14 +287,13 @@ impl RemoteMap {
         leftover_msgs: Vec<RemoteStateMessage>,
     ) -> bool {
         if leftover_msgs.is_empty() {
-            // the actor shut down cleanly — also evict the cached mapped addrs
-            // so they don't accumulate per remote ever seen
-            // (n0-computer/iroh#4294).
+            // The actor shut down cleanly: free its mapped addrs. A relay mapped addr is only
+            // retired: a handshake of this remote can hold it now.
             self.senders.remove(&remote_id);
             self.mapped_addrs.endpoint_addrs.remove(&remote_id);
             self.mapped_addrs
                 .relay_addrs
-                .retain(|key, _| key.1 != remote_id);
+                .retire(|key| key.1 == remote_id, RETIRED_RELAY_ADDR_GRACE);
             trace!(%remote_id, "cleaned up RemoteStateActor");
             true
         } else {
@@ -276,18 +328,29 @@ impl RemoteMap {
             .await
     }
 
+    pub(super) async fn remove_remote_addrs(
+        &mut self,
+        addr: EndpointAddr,
+        tx: oneshot::Sender<()>,
+    ) {
+        let EndpointAddr { id, addrs } = addr;
+        // A remote without an actor has no address to remove, and needs no actor for that.
+        if self.senders.read_only().get(&id).is_none() {
+            tx.send(()).ok();
+            return;
+        }
+        self.send_to_actor(id, RemoteStateMessage::RemoveAddrs(addrs, tx))
+            .await
+    }
+
     pub(super) async fn add_connection(
         &mut self,
         remote: EndpointId,
         conn: noq::Connection,
-        path_idle_timeout: std::time::Duration,
         tx: oneshot::Sender<PathStateReceiver>,
     ) {
-        self.send_to_actor(
-            remote,
-            RemoteStateMessage::AddConnection(conn, path_idle_timeout, tx),
-        )
-        .await
+        self.send_to_actor(remote, RemoteStateMessage::AddConnection(conn, tx))
+            .await
     }
 
     /// Sends a message to a `RemoteStateActor`, starting it if not running already.
@@ -335,13 +398,13 @@ impl Tasks {
         initial_msgs: Vec<RemoteStateMessage>,
         mapped_addrs: &MappedAddrs,
     ) -> mpsc::Sender<RemoteStateMessage> {
+        mapped_addrs.relay_addrs.revive(|key| key.1 == eid);
         // Ensure there is a RemoteMappedAddr for this EndpointId.
         mapped_addrs.endpoint_addrs.get(&eid);
         let sender = RemoteStateActor::new(
             eid,
             self.local_direct_addrs.clone(),
-            mapped_addrs.relay_addrs.clone(),
-            mapped_addrs.custom_addrs.clone(),
+            mapped_addrs.clone(),
             self.metrics.clone(),
             self.address_lookup.clone(),
             self.path_selector.clone(),
@@ -388,8 +451,10 @@ pub(crate) enum Source {
 
 #[cfg(test)]
 mod tests {
-    use std::{net::SocketAddr, time::Duration};
+    use std::{net::SocketAddr, pin::Pin, time::Duration};
 
+    use bytes::Bytes;
+    use futures_util::StreamExt;
     use iroh_base::{SecretKey, TransportAddr};
     use n0_future::future::now_or_never;
     use n0_tracing_test::traced_test;
@@ -398,7 +463,151 @@ mod tests {
     use tracing::Span;
 
     use super::*;
-    use crate::socket::biased_rtt_path_selector::BiasedRttPathSelector;
+    use crate::socket::{
+        biased_rtt_path_selector::BiasedRttPathSelector,
+        transports::{OwnedTransmit, Transmit},
+    };
+
+    #[tokio::test(start_paused = true)]
+    async fn pending_initial_send_does_not_block_remote_actor_inbox() {
+        check_initial_send_inbox(256).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn uncongested_initial_send_keeps_remote_actor_responsive() {
+        check_initial_send_inbox(0).await;
+    }
+
+    async fn check_initial_send_inbox(queued: usize) {
+        let (mut remote_map, _shutdown_token, _guards) = make_remote_map();
+        let (endpoint_id, mut receiver) = enqueue_initials(&mut remote_map, queued, 1).await;
+        let (info_tx, info_rx) = oneshot::channel();
+        remote_map
+            .send_to_actor(endpoint_id, RemoteStateMessage::RemoteInfo(info_tx))
+            .await;
+        // The inbox must respond before the blocked send's three-second deadline.
+        tokio::time::timeout(Duration::from_secs(1), info_rx)
+            .await
+            .expect("pending Initial send blocked the RemoteStateActor inbox")
+            .expect("remote actor dropped the response");
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), receiver.next())
+                .await
+                .expect("Initial was not sent on an uncongested queue")
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn pending_initial_sends_are_cancelled_on_shutdown() {
+        let (mut remote_map, shutdown_token, _guards) = make_remote_map();
+        let (endpoint_id, receiver) = enqueue_initials(&mut remote_map, 256, 1).await;
+        wait_for_inbox(&mut remote_map, endpoint_id).await;
+        shutdown_token.cancel();
+        tokio::time::timeout(Duration::from_secs(1), remote_map.cleanup())
+            .await
+            .expect("actor shutdown blocked by Initial send");
+        let remaining = tokio::time::timeout(Duration::from_secs(1), receiver.count())
+            .await
+            .expect("send task retained the RelaySender after shutdown");
+        assert_eq!(remaining, 256);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pending_initial_sends_expire_without_sending_late_packets() {
+        let (mut remote_map, _shutdown_token, _guards) = make_remote_map();
+        let (endpoint_id, receiver) = enqueue_initials(&mut remote_map, 256, 1).await;
+        wait_for_inbox(&mut remote_map, endpoint_id).await;
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        let remaining = tokio::time::timeout(Duration::from_secs(1), receiver.count())
+            .await
+            .expect("expired Initial still holds the sender");
+        assert_eq!(remaining, 256);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn congested_initial_sends_have_bounded_pending_work() {
+        let (mut remote_map, _shutdown_token, _guards) = make_remote_map();
+        let (endpoint_id, receiver) = enqueue_initials(&mut remote_map, 256, 32).await;
+        wait_for_inbox(&mut remote_map, endpoint_id).await;
+        let remaining = tokio::time::timeout(Duration::from_secs(1), receiver.count())
+            .await
+            .expect("Initial sends did not finish after draining the queue");
+        assert_eq!(remaining, 256 + 16);
+    }
+
+    async fn enqueue_initials(
+        remote_map: &mut RemoteMap,
+        queued: usize,
+        count: usize,
+    ) -> (
+        EndpointId,
+        impl futures_util::Stream<Item = ()> + Unpin + use<>,
+    ) {
+        let endpoint_id = SecretKey::from_bytes(&[1u8; 32]).public();
+        let relay_url: RelayUrl = "https://relay.example.invalid".parse().unwrap();
+        let (resolve_tx, resolve_rx) = oneshot::channel();
+        remote_map
+            .resolve_remote(
+                EndpointAddr::from_parts(endpoint_id, [TransportAddr::Relay(relay_url.clone())]),
+                resolve_tx,
+            )
+            .await;
+        assert!(resolve_rx.await.expect("resolve response").is_ok());
+
+        // Hold the receiver to apply backpressure without changing poll_send.
+        let (mut sender, receiver) = transports::TransportsSender::with_bounded_relay(
+            256,
+            #[cfg(not(wasm_browser))]
+            std::iter::empty(),
+        );
+        let transmit = Transmit {
+            ecn: None,
+            contents: b"queued",
+            segment_size: None,
+        };
+        let path = transports::FourTuple::Relay {
+            url: relay_url,
+            endpoint_id,
+        };
+        for _ in 0..queued {
+            poll_fn(|cx| Pin::new(&mut sender).poll_send(cx, &path, &transmit))
+                .await
+                .expect("fill relay queue");
+        }
+        for _ in 0..count {
+            remote_map
+                .send_to_actor(
+                    endpoint_id,
+                    RemoteStateMessage::SendDatagram(
+                        Box::new(sender.clone()),
+                        OwnedTransmit {
+                            ecn: None,
+                            contents: Bytes::from_static(b"initial"),
+                            segment_size: None,
+                        },
+                    ),
+                )
+                .await;
+        }
+        (endpoint_id, receiver)
+    }
+
+    async fn wait_for_inbox(remote_map: &mut RemoteMap, endpoint_id: EndpointId) {
+        // Resolve is queued after the sends, so its reply marks them as handled.
+        let (ack_tx, ack_rx) = oneshot::channel();
+        remote_map
+            .send_to_actor(
+                endpoint_id,
+                RemoteStateMessage::ResolveRemote(BTreeSet::new(), ack_tx),
+            )
+            .await;
+        tokio::time::timeout(Duration::from_secs(1), ack_rx)
+            .await
+            .expect("inbox stalled")
+            .expect("actor dropped acknowledgement")
+            .expect("resolve acknowledgement");
+    }
 
     fn make_remote_map() -> (RemoteMap, CancellationToken, impl Sized) {
         let metrics = Arc::new(SocketMetrics::default());
@@ -415,6 +624,58 @@ mod tests {
         );
         let guards = (watchable, shutdown_token.clone().drop_guard());
         (remote_map, shutdown_token, guards)
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn a_remove_while_the_actor_ends_comes_after_its_queued_messages() {
+        let (mut remote_map, _shutdown_token, _guards) = make_remote_map();
+        let eid = SecretKey::from_bytes(&[2u8; 32]).public();
+        let old = TransportAddr::Ip(SocketAddr::from(([127, 0, 0, 1], 1234)));
+
+        // An actor that ends with a queued message, as after its idle time.
+        let (old_sender, mut old_inbox) = mpsc::channel(16);
+        let (resolve_tx, resolve_rx) = oneshot::channel();
+        let queued = RemoteStateMessage::ResolveRemote(BTreeSet::from([old.clone()]), resolve_tx);
+        assert!(old_sender.try_send(queued).is_ok());
+        old_inbox.close();
+        remote_map.senders.insert(eid, old_sender);
+        remote_map.tasks.tasks.spawn(async move {
+            let mut leftover = Vec::new();
+            old_inbox.recv_many(&mut leftover, 16).await;
+            (eid, leftover)
+        });
+
+        let (tx, rx) = oneshot::channel();
+        remote_map
+            .remove_remote_addrs(EndpointAddr::from_parts(eid, [old.clone()]), tx)
+            .await;
+        // The send to the ended actor failed, so `send_to_actor` ran the cleanup. It restarted
+        // the actor with the queued message, and the remove came after it.
+        assert!(resolve_rx.await.expect("resolve response").is_ok());
+        rx.await.ok();
+
+        let (info_tx, info_rx) = oneshot::channel();
+        remote_map
+            .send_to_actor(eid, RemoteStateMessage::RemoteInfo(info_tx))
+            .await;
+        let info = info_rx.await.expect("remote info");
+        assert!(
+            info.addrs().all(|known| *known.addr() != old),
+            "the removed address is known again: {info:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_remove_for_an_unknown_remote_starts_no_actor() {
+        let (mut remote_map, _shutdown_token, _guards) = make_remote_map();
+        let eid = SecretKey::from_bytes(&[3u8; 32]).public();
+        let (tx, rx) = oneshot::channel();
+        remote_map
+            .remove_remote_addrs(EndpointAddr::new(eid), tx)
+            .await;
+        rx.await.expect("an answer");
+        assert!(remote_map.senders.read_only().get(&eid).is_none());
     }
 
     /// Regression test: No new RemoteStateActors may be started before
@@ -474,5 +735,71 @@ mod tests {
         let outcome3 = rx3.await.expect("the resolve tx must be sent");
         assert!(outcome2.is_ok(), "expected Ok, but got {outcome2:?}");
         assert!(outcome3.is_ok(), "expected Ok, but got {outcome3:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_mapped_addr_of_a_remote_is_freed_after_its_actor_ends() {
+        let (mut remote_map, _shutdown_token, _guards) = make_remote_map();
+        let (endpoint_id, _receiver) = enqueue_initials(&mut remote_map, 0, 0).await;
+        let addr = remote_map.mapped_addrs.endpoint_addrs.get(&endpoint_id);
+
+        tokio::time::sleep(Duration::from_secs(61)).await;
+        tokio::time::timeout(Duration::from_secs(10), remote_map.cleanup())
+            .await
+            .expect("the idle actor did not end");
+
+        assert_eq!(remote_map.mapped_addrs.endpoint_addrs.lookup(&addr), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_relay_mapped_addr_of_an_ended_actor_is_freed_after_the_grace() {
+        let (mut remote_map, _shutdown_token, _guards) = make_remote_map();
+        let (endpoint_id, _receiver) = enqueue_initials(&mut remote_map, 0, 0).await;
+        let relay_url: RelayUrl = "https://relay.example.invalid".parse().unwrap();
+        let addr = remote_map
+            .mapped_addrs
+            .relay_addrs
+            .get(&(relay_url, endpoint_id));
+        tokio::time::sleep(Duration::from_secs(61)).await;
+        tokio::time::timeout(Duration::from_secs(10), remote_map.cleanup())
+            .await
+            .expect("the idle actor did not end");
+
+        // The end of a later actor drops the entries whose grace is over.
+        tokio::time::sleep(Duration::from_secs(61)).await;
+        let other = SecretKey::from_bytes(&[4u8; 32]).public();
+        let (tx, rx) = oneshot::channel();
+        let ip = TransportAddr::Ip(SocketAddr::from(([127, 0, 0, 1], 1234)));
+        remote_map
+            .resolve_remote(EndpointAddr::from_parts(other, [ip]), tx)
+            .await;
+        rx.await.expect("resolve response").expect("resolve");
+        tokio::time::sleep(Duration::from_secs(61)).await;
+        tokio::time::timeout(Duration::from_secs(10), remote_map.cleanup())
+            .await
+            .expect("the second idle actor did not end");
+
+        assert_eq!(remote_map.mapped_addrs.relay_addrs.lookup(&addr), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_relay_mapped_addr_of_a_late_handshake_outlives_the_actor() {
+        let (mut remote_map, _shutdown_token, _guards) = make_remote_map();
+        let (endpoint_id, _receiver) = enqueue_initials(&mut remote_map, 0, 0).await;
+        let relay_url: RelayUrl = "https://relay.example.invalid".parse().unwrap();
+        let key = (relay_url, endpoint_id);
+
+        tokio::time::sleep(Duration::from_secs(59)).await;
+        let addr = remote_map.mapped_addrs.relay_addrs.get(&key);
+        tokio::time::timeout(Duration::from_secs(10), remote_map.cleanup())
+            .await
+            .expect("the idle actor did not end");
+
+        assert_eq!(
+            remote_map.mapped_addrs.relay_addrs.lookup(&addr),
+            Some(key.clone()),
+            "the reply to the handshake has no destination"
+        );
+        assert_eq!(remote_map.mapped_addrs.relay_addrs.get(&key), addr);
     }
 }

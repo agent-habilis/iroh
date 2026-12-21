@@ -56,11 +56,11 @@ impl ServerRelayedStream {
         let stream = MaybeTlsStream::Test(stream);
         let stream = RateLimited::unlimited(stream, Arc::new(Metrics::default()));
         Self {
-            inner: WsBytesFramed {
-                io: tokio_websockets::ServerBuilder::new()
+            inner: WsBytesFramed::new(
+                tokio_websockets::ServerBuilder::new()
                     .limits(Self::limits())
                     .serve(stream),
-            },
+            ),
             key_cache: KeyCache::test(),
         }
     }
@@ -69,7 +69,7 @@ impl ServerRelayedStream {
         stream: tokio::io::DuplexStream,
         max_burst_bytes: u32,
         bytes_per_second: u32,
-    ) -> Result<Self, InvalidBucketConfig> {
+    ) -> Result<(Self, watch::Receiver<u64>), InvalidBucketConfig> {
         let stream = MaybeTlsStream::Test(stream);
         let stream = RateLimited::new(
             stream,
@@ -77,14 +77,16 @@ impl ServerRelayedStream {
             bytes_per_second,
             Arc::new(Metrics::default()),
         )?;
-        Ok(Self {
-            inner: WsBytesFramed {
-                io: tokio_websockets::ServerBuilder::new()
+        let limited_watcher = stream.limited_watcher();
+        let stream = Self {
+            inner: WsBytesFramed::new(
+                tokio_websockets::ServerBuilder::new()
                     .limits(Self::limits())
                     .serve(stream),
-            },
+            ),
             key_cache: KeyCache::test(),
-        })
+        };
+        Ok((stream, limited_watcher))
     }
 
     fn limits() -> tokio_websockets::Limits {
@@ -110,7 +112,9 @@ pub enum SendError {
         /// The size of the packet that was too large
         size: usize,
     },
-    /// Attempted to send an empty packet
+    /// Attempt to send an empty packet
+    ///
+    /// Deprecated: no longer returned. Will be marked `#[deprecated]` in the next minor release.
     #[error("Attempted to send empty packet")]
     EmptyPacket {},
 }
@@ -131,9 +135,6 @@ where
             size <= MAX_PACKET_SIZE,
             SendError::ExceedsMaxPacketSize { size }
         );
-        if let RelayToClientMsg::Datagrams { datagrams, .. } = &item {
-            ensure!(!datagrams.contents.is_empty(), SendError::EmptyPacket);
-        }
 
         Pin::new(&mut self.inner)
             .start_send(item.to_bytes().freeze())
@@ -334,8 +335,11 @@ pub(crate) struct RateLimited<S> {
     inner: S,
     bucket: Option<Bucket>,
     bucket_refilled: Option<Pin<Box<time::Sleep>>>,
-    /// Keeps track if this stream was ever rate-limited.
-    limited_once: bool,
+    /// Counts how often reads from this stream have been rate-limited.
+    ///
+    /// Subscribe via [`RateLimited::limited_watcher`] to be notified about it, e.g. to
+    /// inform the client that it is being throttled.
+    limited_tx: watch::Sender<u64>,
     /// Watcher for the per-client rate limit, if set.
     ///
     /// If set by constructing via [`RateLimited::from_watcher`], we check for
@@ -489,7 +493,7 @@ impl<S> RateLimited<S> {
             inner: io,
             bucket,
             bucket_refilled: None,
-            limited_once: false,
+            limited_tx: watch::Sender::new(0),
             rate_limit_watcher: Some(rate_limit_watcher),
             metrics,
         })
@@ -510,7 +514,7 @@ impl<S> RateLimited<S> {
                 time::Duration::from_millis(100),
             )?),
             bucket_refilled: None,
-            limited_once: false,
+            limited_tx: watch::Sender::new(0),
             rate_limit_watcher: None,
             metrics,
         })
@@ -522,20 +526,27 @@ impl<S> RateLimited<S> {
             inner,
             bucket: None,
             bucket_refilled: None,
-            limited_once: false,
+            limited_tx: watch::Sender::new(0),
             rate_limit_watcher: None,
             metrics,
         }
+    }
+
+    /// Returns a watcher that counts how often reads from this stream have been rate-limited.
+    pub(crate) fn limited_watcher(&self) -> watch::Receiver<u64> {
+        self.limited_tx.subscribe()
     }
 
     /// Records metrics about being rate-limited.
     fn record_rate_limited(&mut self, bytes: usize) {
         // TODO: add a label for the frame type.
         self.metrics.bytes_rx_ratelimited_total.inc_by(bytes as u64);
-        if !self.limited_once {
-            self.metrics.conns_rx_ratelimited_total.inc();
-            self.limited_once = true;
-        }
+        self.limited_tx.send_modify(|count| {
+            if *count == 0 {
+                self.metrics.conns_rx_ratelimited_total.inc();
+            }
+            *count += 1;
+        });
     }
 }
 
@@ -634,11 +645,11 @@ mod tests {
     use std::sync::Arc;
 
     use n0_error::{Result, StdResultExt};
-    use n0_future::time;
+    use n0_future::{StreamExt, time};
     use n0_tracing_test::traced_test;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    use super::Bucket;
+    use super::{Bucket, ServerRelayedStream};
     use crate::server::{Metrics, streams::RateLimited};
 
     #[tokio::test(start_paused = true)]
@@ -794,6 +805,47 @@ mod tests {
             time::sleep_until(until).await;
         }
 
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unread_pongs_hold_back_further_pings() {
+        let (local, mut remote) = tokio::io::duplex(64);
+        let mut local = ServerRelayedStream::test(local);
+
+        let pings = [0x89, 0x80, 0, 0, 0, 0].repeat(10_000);
+        let timed_out = time::timeout(time::Duration::from_secs(60), async {
+            tokio::select! {
+                _ = local.next() => (),
+                _ = remote.write_all(&pings) => (),
+            }
+        })
+        .await
+        .is_err();
+        assert!(
+            timed_out,
+            "relay read or peer write completed before the timeout"
+        );
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn text_frames_log_one_warning_at_most() -> Result {
+        let (local, mut remote) = tokio::io::duplex(1024);
+        let mut local = ServerRelayedStream::test(local);
+
+        let mut frames = [0x81, 0x80, 0, 0, 0, 0].repeat(10);
+        frames.extend_from_slice(&[0x82, 0x81, 0, 0, 0, 0, 0x09]);
+        remote.write_all(&frames).await?;
+        assert!(matches!(local.next().await, Some(Err(_))));
+
+        logs_assert(|lines| {
+            let warnings = lines.iter().filter(|line| line.contains("WARN")).count();
+            match warnings {
+                0 | 1 => Ok(()),
+                n => Err(format!("{n} warnings for 10 text frames")),
+            }
+        });
         Ok(())
     }
 }

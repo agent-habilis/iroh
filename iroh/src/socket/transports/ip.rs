@@ -234,10 +234,6 @@ impl IpTransport {
         self.local_addr.watch()
     }
 
-    pub(super) fn max_transmit_segments(&self) -> NonZeroUsize {
-        self.socket.max_gso_segments()
-    }
-
     pub(super) fn max_receive_segments(&self) -> NonZeroUsize {
         self.socket.gro_segments()
     }
@@ -299,6 +295,10 @@ pub(super) struct IpSender {
 }
 
 impl IpSender {
+    pub(super) fn max_transmit_segments(&self) -> NonZeroUsize {
+        self.sender.max_transmit_segments()
+    }
+
     pub(super) fn is_valid_send_addr(&self, src: Option<IpAddr>, dst: &SocketAddr) -> bool {
         self.config.is_valid_send_addr(src, *dst)
     }
@@ -325,6 +325,10 @@ impl IpSender {
         transmit: &Transmit<'_>,
     ) -> Poll<io::Result<()>> {
         let total_bytes = transmit.contents.len() as u64;
+        #[cfg(all(test, feature = "unstable-custom-transports"))]
+        if CUT.get() {
+            return Poll::Ready(Ok(()));
+        }
         let res = Pin::new(&mut self.sender).poll_send(
             &noq_udp::Transmit {
                 destination: Self::canonical_addr(dst),
@@ -365,6 +369,14 @@ pub(super) struct IpTransportsSender {
 }
 
 impl IpTransportsSender {
+    pub(super) fn max_transmit_segments(&self) -> Option<NonZeroUsize> {
+        self.v4
+            .iter()
+            .chain(&self.v6)
+            .map(IpSender::max_transmit_segments)
+            .min()
+    }
+
     pub(super) fn v4_iter_mut(&mut self) -> impl Iterator<Item = &mut IpSender> {
         self.v4.iter_mut()
     }
@@ -475,6 +487,13 @@ impl IpTransports {
     pub(super) fn iter_mut(&mut self) -> impl Iterator<Item = &mut IpTransport> {
         self.v4.iter_mut().chain(self.v6.iter_mut())
     }
+}
+
+// Makes the IP transports of the current thread drop every datagram that they send. A test
+// that runs on one thread uses it to kill the IP path for real.
+#[cfg(all(test, feature = "unstable-custom-transports"))]
+std::thread_local! {
+    pub(crate) static CUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(test)]
