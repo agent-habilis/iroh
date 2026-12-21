@@ -4727,6 +4727,58 @@ mod tests {
         Ok(())
     }
 
+    /// The upgrade of a relay connection at protocol version 3 carries the identity
+    /// as its single `User-Agent`. The endpoint requires version 3, so it cannot
+    /// come online on an older version.
+    #[tokio::test]
+    #[traced_test]
+    async fn test_endpoint_relay_client_identity_on_v3() -> Result {
+        use std::sync::Mutex;
+
+        /// Records the `User-Agent` headers of each admitted connection.
+        #[derive(Debug, Default)]
+        struct RecordAccess(Arc<Mutex<Vec<Vec<String>>>>);
+
+        impl iroh_relay::server::AccessControl for RecordAccess {
+            async fn on_connect(&self, request: &iroh_relay::server::ClientRequest) -> Access {
+                let values = request
+                    .headers()
+                    .get_all(http::header::USER_AGENT)
+                    .iter()
+                    .map(|v| v.to_str().unwrap().to_owned())
+                    .collect();
+                self.0.lock().unwrap().push(values);
+                Access::Allow
+            }
+        }
+
+        let record = RecordAccess::default();
+        let seen = record.0.clone();
+        let (_relay_map, relay_url, _guard) =
+            run_relay_server_with_access(false, Arc::new(record)).await?;
+
+        let identity = iroh_relay::ClientIdentity::new("agent-gossip", "0.21.0")
+            .std_context("valid identity")?;
+        let map: RelayMap = RelayConfig::new(relay_url, None)
+            .with_client_identity(identity)
+            .into();
+        let ep = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Custom(map))
+            .min_relay_protocol_version(crate::RelayProtocolVersion::V3)
+            .ca_tls_config(CaTlsConfig::insecure_skip_verify())
+            .bind()
+            .await?;
+        tokio::time::timeout(Duration::from_secs(5), ep.online())
+            .await
+            .std_context("waiting for endpoint to come online on version 3")?;
+        ep.close().await;
+
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        assert_eq!(seen[0], vec!["agent-gossip/0.21.0".to_string()]);
+        Ok(())
+    }
+
     /// Verifies that [`RelayStatus::is_protocol_incompatible`] reports a home relay that
     /// does not support the endpoint's minimum relay protocol version.
     #[tokio::test]
