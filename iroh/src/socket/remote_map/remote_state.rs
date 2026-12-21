@@ -786,7 +786,10 @@ impl RemoteStateActor {
         let event = match event {
             Ok(event) => event,
             Err(noq::Lagged(skipped)) => {
-                warn!(skipped, "missed PathEvents, RemoteStateActor lagging");
+                debug!(
+                    skipped,
+                    "missed PathEvents, RemoteStateActor lagging; paths are resynced"
+                );
                 self.resync_paths(conn_id);
                 return;
             }
