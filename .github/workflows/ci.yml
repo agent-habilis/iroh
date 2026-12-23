@@ -363,7 +363,10 @@ jobs:
         # uses: obi1kenobi/cargo-semver-checks-action@v2
         uses: n0-computer/cargo-semver-checks-action@feat-baseline
         with:
-          package: iroh, iroh-base, iroh-dns, iroh-dns-server, iroh-relay
+          # iroh-dns-server is left out: its published 1.0.3, the baseline of this check, does
+          # not compile with hickory-server 0.26.4. Add it again when the fork moves to a
+          # release whose published crate builds.
+          package: iroh, iroh-base, iroh-dns, iroh-relay
 
   check_external_types:
     timeout-minutes: 30
