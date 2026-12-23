@@ -1,6 +1,7 @@
 //! The state kept for each network path to a remote endpoint.
 
 use std::{
+    cmp::Reverse,
     collections::{HashMap, HashSet, VecDeque},
     sync::Arc,
 };
@@ -21,6 +22,16 @@ pub(super) const MAX_NON_RELAY_PATHS: usize = 30;
 ///
 /// These are paths that at one point been opened and are now closed.
 pub(super) const MAX_INACTIVE_NON_RELAY_PATHS: usize = 10;
+
+/// Maximum number of IP paths that were never tried which we keep around for each [`Source`].
+///
+/// This is the number of addresses that a remote can offer for NAT traversal, so all of them fit.
+pub(super) const MAX_UNTRIED_IP_PATHS: usize = crate::socket::MAX_QNT_ADDRESSES as usize;
+
+/// Maximum number of custom paths that were never tried which we keep around for each [`Source`].
+///
+/// A remote has 1 address for each custom transport, and an endpoint has a few of these transports.
+pub(super) const MAX_UNTRIED_CUSTOM_PATHS: usize = 8;
 
 /// Map of all paths that we are aware of for a remote endpoint.
 ///
@@ -216,8 +227,21 @@ impl RemotePathState {
     /// Should be invoked any time we insert a new path.
     ///
     /// We currently only prune non-relay paths. For more information on the
-    /// criteria for when and which paths we prune, look at the [`prune_non_relay_paths`] function.
+    /// criteria for when and which paths we prune, look at the [`prune_beyond_max`] and
+    /// [`prune_non_relay_paths`] functions.
     pub(super) fn prune_paths(&mut self) {
+        prune_beyond_max(&mut self.paths, MAX_UNTRIED_IP_PATHS, |addr, status| {
+            matches!(
+                (addr, status),
+                (transports::Addr::Ip(_), PathStatus::Unknown)
+            )
+        });
+        prune_beyond_max(&mut self.paths, MAX_UNTRIED_CUSTOM_PATHS, |addr, status| {
+            matches!(
+                (addr, status),
+                (transports::Addr::Custom(_), PathStatus::Unknown)
+            )
+        });
         prune_non_relay_paths(&mut self.paths);
     }
 }
@@ -237,6 +261,42 @@ pub(super) struct PathState {
     pub(super) sources: HashMap<Source, Instant>,
     /// The usability status of this path.
     pub(super) status: PathStatus,
+}
+
+/// Prunes the paths that `counts` selects, so that each source that named them keeps `max` of them.
+///
+/// A source keeps the addresses that it named most recently, and the address decides between equal
+/// times. An address goes only when each source that named it has `max` newer ones. So the addresses
+/// of one source never take the place of an address that another source named, and the table does not
+/// need to know which source is right.
+fn prune_beyond_max(
+    paths: &mut FxHashMap<transports::Addr, PathState>,
+    max: usize,
+    counts: impl Fn(&transports::Addr, &PathStatus) -> bool,
+) {
+    let mut by_source: HashMap<&Source, Vec<(Reverse<Instant>, &transports::Addr)>> =
+        HashMap::new();
+    for (addr, state) in paths
+        .iter()
+        .filter(|(addr, state)| counts(addr, &state.status))
+    {
+        for (source, named) in &state.sources {
+            let named = (Reverse(*named), addr);
+            by_source.entry(source).or_default().push(named);
+        }
+    }
+    let mut kept = HashSet::new();
+    let mut beyond = HashSet::new();
+    for mut named in by_source.into_values() {
+        named.sort_unstable();
+        let old = named.split_off(named.len().min(max));
+        kept.extend(named.into_iter().map(|(_, addr)| addr));
+        beyond.extend(old.into_iter().map(|(_, addr)| addr));
+    }
+    let must_prune: Vec<_> = beyond.difference(&kept).copied().cloned().collect();
+    for addr in must_prune {
+        paths.remove(&addr);
+    }
 }
 
 /// Prunes the non-relay paths in the paths HashMap.
@@ -320,7 +380,7 @@ mod tests {
         time::Duration,
     };
 
-    use iroh_base::{RelayUrl, SecretKey};
+    use iroh_base::{CustomAddr, RelayUrl, SecretKey};
     use rand::{RngExt, SeedableRng};
 
     use super::*;
@@ -582,6 +642,165 @@ mod tests {
             paths.len(),
             "should keep MAX_NON_RELAY_PATHS when all paths failed"
         );
+    }
+
+    #[test]
+    fn test_untried_paths_are_bounded() {
+        let mut state = RemotePathState::new(Default::default());
+
+        for i in 0..100 {
+            state.insert_multiple([ip_addr(i)].into_iter(), Source::App);
+        }
+
+        assert_eq!(MAX_UNTRIED_IP_PATHS, state.paths.len());
+        assert!(
+            state.paths.contains_key(&ip_addr(99)),
+            "the address that came last should be kept"
+        );
+    }
+
+    #[test]
+    fn test_prune_untried_keeps_open_and_most_recently_named() {
+        let mut state = RemotePathState::new(Default::default());
+        let open = ip_addr(1000);
+        let named_again = ip_addr(1001);
+        state.insert_open_path(open.clone(), Source::Connection);
+        state.insert_multiple([named_again.clone()].into_iter(), Source::App);
+
+        for i in 0..100 {
+            state.insert_multiple([ip_addr(i), named_again.clone()].into_iter(), Source::App);
+        }
+
+        assert!(state.paths.contains_key(&open), "an open path is kept");
+        assert!(
+            state.paths.contains_key(&named_again),
+            "an address that is named again is not old"
+        );
+    }
+
+    fn lookup(name: &str) -> Source {
+        Source::AddressLookup {
+            name: name.to_string(),
+        }
+    }
+
+    fn custom_addr(i: u16) -> transports::Addr {
+        transports::Addr::Custom(CustomAddr::from_parts(7, &i.to_be_bytes()))
+    }
+
+    /// Whatever a second source names later, and how much of it, an address of the first one stays.
+    #[test]
+    fn test_prune_untried_keeps_the_address_of_another_source() {
+        let sources = [Source::App, lookup("book"), lookup("gossip")];
+        for first in &sources {
+            for second in sources.iter().filter(|second| *second != first) {
+                for addr in [ip_addr(9), custom_addr(9)] {
+                    let mut state = RemotePathState::new(Default::default());
+                    state.insert_multiple([addr.clone()].into_iter(), first.clone());
+
+                    state.insert_multiple((1000..1100).map(ip_addr), second.clone());
+                    state.insert_multiple((1000..1100).map(custom_addr), second.clone());
+
+                    assert!(
+                        state.paths.contains_key(&addr),
+                        "{second} pushed out {addr:?} of {first}"
+                    );
+                    assert_eq!(
+                        1 + MAX_UNTRIED_IP_PATHS + MAX_UNTRIED_CUSTOM_PATHS,
+                        state.paths.len()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_prune_untried_keeps_an_address_while_a_source_keeps_it() {
+        let mut state = RemotePathState::new(Default::default());
+        let named_by_both = ip_addr(9);
+        for source in [Source::App, lookup("book")] {
+            state.insert_multiple([named_by_both.clone()].into_iter(), source);
+        }
+
+        state.insert_multiple((1000..1100).map(ip_addr), Source::App);
+        assert!(
+            state.paths.contains_key(&named_by_both),
+            "the book keeps it"
+        );
+
+        state.insert_multiple((2000..2100).map(ip_addr), lookup("book"));
+        assert!(!state.paths.contains_key(&named_by_both), "nobody keeps it");
+    }
+
+    /// The max of a source holds in a table of any size.
+    #[test]
+    fn test_prune_untried_in_a_small_table() {
+        let mut state = RemotePathState::new(Default::default());
+
+        state.insert_multiple((0..9).map(custom_addr), Source::App);
+
+        assert_eq!(MAX_UNTRIED_CUSTOM_PATHS, state.paths.len());
+    }
+
+    /// The order of the addresses in one source is the order in which that source named them. A second
+    /// source that names one of them again does not change it.
+    #[test]
+    fn test_prune_untried_ranks_by_the_time_of_the_source() {
+        let max = MAX_UNTRIED_IP_PATHS as u16;
+        let mut state = RemotePathState::new(Default::default());
+        for i in 0..max {
+            state.insert_multiple([ip_addr(i)].into_iter(), lookup("book"));
+        }
+        state.insert_multiple([ip_addr(0)].into_iter(), lookup("gossip"));
+
+        state.insert_multiple([ip_addr(max)].into_iter(), lookup("book"));
+        for i in 0..=max {
+            assert!(state.paths.contains_key(&ip_addr(i)), "{i} has a source");
+        }
+
+        state.insert_multiple((1000..1100).map(ip_addr), lookup("gossip"));
+        assert!(!state.paths.contains_key(&ip_addr(0)), "nobody keeps it");
+        for i in 1..=max {
+            assert!(state.paths.contains_key(&ip_addr(i)), "the book keeps {i}");
+        }
+    }
+
+    /// One call gives all its addresses the same time, so the address decides which of them stay. An
+    /// address of one kind takes no place of the other kind.
+    #[test]
+    fn test_prune_untried_of_one_call_keeps_the_lowest_of_each_kind() {
+        let mut state = RemotePathState::new(Default::default());
+
+        let ips = (0..100).rev().map(ip_addr);
+        let customs = (0..100).rev().map(custom_addr);
+        state.insert_multiple(ips.chain(customs), Source::App);
+
+        let mut kept: Vec<_> = state.paths.keys().cloned().collect();
+        kept.sort();
+        let mut expected: Vec<_> = (0..MAX_UNTRIED_IP_PATHS as u16)
+            .map(ip_addr)
+            .chain((0..MAX_UNTRIED_CUSTOM_PATHS as u16).map(custom_addr))
+            .collect();
+        expected.sort();
+        assert_eq!(expected, kept);
+    }
+
+    /// A path that was open and is closed now has its own max. It takes no place of an untried one.
+    #[test]
+    fn test_prune_counts_a_closed_path_as_closed() {
+        let mut state = RemotePathState::new(Default::default());
+        for i in 0..20 {
+            state.insert_multiple([ip_addr(i)].into_iter(), Source::App);
+            state.insert_open_path(ip_addr(i), Source::Connection);
+            state.abandoned_path(&ip_addr(i));
+        }
+
+        state.insert_multiple((1000..1100).map(ip_addr), Source::App);
+
+        let closed = |state: &&PathState| matches!(state.status, PathStatus::Inactive(_));
+        let closed = state.paths.values().filter(closed).count();
+        assert_eq!(MAX_INACTIVE_NON_RELAY_PATHS, closed);
+        assert_eq!(MAX_UNTRIED_IP_PATHS, state.paths.len() - closed);
     }
 
     #[test]
