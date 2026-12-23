@@ -204,6 +204,11 @@ impl RemotePathState {
         self.paths.keys()
     }
 
+    /// Returns whether `addr` is a known address of the remote.
+    pub(super) fn contains(&self, addr: &transports::Addr) -> bool {
+        self.paths.contains_key(addr)
+    }
+
     /// Returns whether this stores any addresses.
     pub(super) fn is_empty(&self) -> bool {
         self.paths.is_empty()

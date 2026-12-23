@@ -318,6 +318,7 @@ impl RemoteStateActor {
                 _ = &mut scheduled_path_open => {
                     trace!("triggering scheduled path_open");
                     self.state.scheduled_open_path = None;
+                    retain_known(&mut self.state.pending_open_paths, &self.state.paths);
                     let mut addrs = std::mem::take(&mut self.state.pending_open_paths);
                     while let Some(addr) = addrs.pop_front() {
                         self.open_path_on_all_conns(&addr);
@@ -925,8 +926,9 @@ impl State {
     ) {
         let addrs: Vec<_> = to_transports_addr(self.endpoint_id, addrs).collect();
         // habilis-network patch (Initial fan-out, part 3): see `schedule_open_learned_paths`.
+        self.paths
+            .insert_multiple(addrs.iter().cloned(), Source::App);
         self.schedule_open_learned_paths(addrs.iter());
-        self.paths.insert_multiple(addrs.into_iter(), Source::App);
         self.paths.resolve_remote(tx);
         // Start Address Lookup if we have no selected path.
         self.trigger_address_lookup();
@@ -1004,8 +1006,8 @@ impl State {
                             .collect();
                     // habilis-network patch (Initial fan-out, part 3): see
                     // `schedule_open_learned_paths`.
+                    self.paths.insert_multiple(addrs.iter().cloned(), source);
                     self.schedule_open_learned_paths(addrs.iter());
-                    self.paths.insert_multiple(addrs.into_iter(), source);
                 }
             }
         }
@@ -1210,6 +1212,7 @@ impl State {
             self.pending_open_paths.push_back(four_tuple);
             queued = true;
         }
+        retain_known(&mut self.pending_open_paths, &self.paths);
         if queued && self.scheduled_open_path.is_none() {
             self.scheduled_open_path = Some(Instant::now());
         }
@@ -1738,6 +1741,15 @@ fn to_transports_addr(
     })
 }
 
+/// Drops the queued addresses that are not in the table of the remote any more.
+///
+/// An address can leave the table while it is in the queue: the caller took it out, or the remote
+/// has more addresses than the table keeps. No path is opened to it, and the queue is never longer
+/// than the table.
+fn retain_known(queue: &mut VecDeque<transports::FourTuple>, paths: &RemotePathState) {
+    queue.retain(|path| paths.contains(&path.remote()));
+}
+
 /// Queues `open_addr` to be opened again on the next scheduled attempt, unless it is queued.
 ///
 /// The attempt opens each queued address on every connection of the remote, and each
@@ -1871,6 +1883,20 @@ mod tests {
         assert!(!left_ip(None, &relay), "nothing before");
         assert!(!left_ip(Some(&relay), &ip), "relay to IP");
         assert!(!left_ip(Some(&relay), &relay), "no move");
+    }
+
+    #[test]
+    fn a_queued_address_that_left_the_table_is_dropped() {
+        let addr = |port| transports::Addr::Ip(SocketAddr::from((Ipv4Addr::LOCALHOST, port)));
+        let path = |port| transports::FourTuple::from_remote(addr(port));
+        let mut paths = RemotePathState::new(Default::default());
+        paths.insert_multiple([addr(1), addr(2), addr(3)].into_iter(), Source::App);
+        let mut queue = VecDeque::from([path(1), path(2), path(3)]);
+        paths.remove(&addr(2));
+
+        retain_known(&mut queue, &paths);
+
+        assert_eq!(queue, [path(1), path(3)]);
     }
 
     // A connection with no free path id queues the address for a later attempt. The
