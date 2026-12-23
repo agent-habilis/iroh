@@ -3109,6 +3109,7 @@ mod tests {
         let mut datagram = [0u8; 2048];
         silent.recv_from(&mut datagram).await.anyerr()?;
 
+        info!("the close starts");
         let started = time::Instant::now();
         ep.close().await;
         let took = started.elapsed();
@@ -3133,10 +3134,21 @@ mod tests {
                 .is_ok(),
             "the port {bound} is not free after the close"
         );
-        assert!(
-            !logs_contain("WARN") && !logs_contain("ERROR"),
-            "a close that stops to wait is a normal end"
-        );
+        // A platform can warn while the endpoint binds, so only the lines since the close count.
+        logs_assert(|lines: &[&str]| {
+            let start = lines
+                .iter()
+                .position(|line| line.contains("the close starts"))
+                .ok_or("the log has no line of the start of the close")?;
+            let warned = lines[start..]
+                .iter()
+                .find(|line| line.contains(" WARN ") || line.contains(" ERROR "));
+            warned.map_or(Ok(()), |line| {
+                Err(format!(
+                    "a close that stops to wait is a normal end, but it wrote: {line}"
+                ))
+            })
+        });
         Ok(())
     }
 
