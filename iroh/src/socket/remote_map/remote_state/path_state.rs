@@ -302,8 +302,7 @@ fn prune_non_relay_paths(paths: &mut FxHashMap<transports::Addr, PathState>) {
     inactive.sort_by_key(|b| std::cmp::Reverse(b.1));
 
     // Prune the "oldest" closed paths.
-    let old_inactive =
-        inactive.split_off(inactive.len().saturating_sub(MAX_INACTIVE_NON_RELAY_PATHS));
+    let old_inactive = inactive.split_off(inactive.len().min(MAX_INACTIVE_NON_RELAY_PATHS));
 
     // collect all the paths that should be pruned
     let must_prune: HashSet<_> = failed
@@ -445,6 +444,33 @@ mod tests {
     }
 
     #[test]
+    fn test_prune_keeps_each_inactive_path_up_to_the_max() {
+        let now = Instant::now();
+        for closed in [
+            1,
+            MAX_INACTIVE_NON_RELAY_PATHS,
+            MAX_INACTIVE_NON_RELAY_PATHS + 2,
+        ] {
+            let mut paths = FxHashMap::default();
+            for i in 0..MAX_NON_RELAY_PATHS {
+                paths.insert(ip_addr(i as u16), PathState::default());
+            }
+            for i in 0..closed {
+                let closed_at = now - Duration::from_secs(i as u64);
+                paths.insert(ip_addr(1000 + i as u16), path_state_inactive(closed_at));
+            }
+
+            prune_non_relay_paths(&mut paths);
+
+            let kept = (0..closed)
+                .filter(|i| paths.contains_key(&ip_addr(1000 + *i as u16)))
+                .collect::<Vec<_>>();
+            let newest = (0..closed.min(MAX_INACTIVE_NON_RELAY_PATHS)).collect::<Vec<_>>();
+            assert_eq!(newest, kept, "of {closed} closed paths");
+        }
+    }
+
+    #[test]
     fn test_prune_mixed_must_and_can_prune() {
         let mut paths = FxHashMap::default();
         let now = Instant::now();
@@ -469,8 +495,8 @@ mod tests {
         prune_non_relay_paths(&mut paths);
 
         // Remove all failed paths -> down to 30
-        // Keep MAX_INACTIVE_NON_RELAY_PATHS, eg remove 5 usable but abandoned paths -> down to 20
-        assert_eq!(20, paths.len());
+        // Keep MAX_INACTIVE_NON_RELAY_PATHS, eg remove 5 usable but abandoned paths -> down to 25
+        assert_eq!(25, paths.len());
 
         // Active paths should remain
         for i in 0..15 {
@@ -482,8 +508,8 @@ mod tests {
             assert!(!paths.contains_key(&ip_addr(i)));
         }
 
-        // Most recently abandoned (ports 30-34) should remain
-        for i in 30..35 {
+        // Most recently abandoned (ports 25-34) should remain
+        for i in 25..35 {
             assert!(paths.contains_key(&ip_addr(i)), "port {} should be kept", i);
         }
     }
