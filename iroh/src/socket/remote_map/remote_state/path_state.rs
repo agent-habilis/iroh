@@ -33,6 +33,11 @@ pub(super) const MAX_UNTRIED_IP_PATHS: usize = crate::socket::MAX_QNT_ADDRESSES 
 /// A remote has 1 address for each custom transport, and an endpoint has a few of these transports.
 pub(super) const MAX_UNTRIED_CUSTOM_PATHS: usize = 8;
 
+/// Maximum number of relay paths that are not open which we keep around for each [`Source`].
+///
+/// A remote has 1 home relay, and a second one while it moves to another relay.
+pub(super) const MAX_NOT_OPEN_RELAY_PATHS: usize = 8;
+
 /// Map of all paths that we are aware of for a remote endpoint.
 ///
 /// Also stores a list of resolve requests which are triggered once at least one path is known,
@@ -226,9 +231,8 @@ impl RemotePathState {
     ///
     /// Should be invoked any time we insert a new path.
     ///
-    /// We currently only prune non-relay paths. For more information on the
-    /// criteria for when and which paths we prune, look at the [`prune_beyond_max`] and
-    /// [`prune_non_relay_paths`] functions.
+    /// For more information on the criteria for when and which paths we prune, look at the
+    /// [`prune_beyond_max`] and [`prune_non_relay_paths`] functions.
     pub(super) fn prune_paths(&mut self) {
         prune_beyond_max(&mut self.paths, MAX_UNTRIED_IP_PATHS, |addr, status| {
             matches!(
@@ -241,6 +245,9 @@ impl RemotePathState {
                 (addr, status),
                 (transports::Addr::Custom(_), PathStatus::Unknown)
             )
+        });
+        prune_beyond_max(&mut self.paths, MAX_NOT_OPEN_RELAY_PATHS, |addr, status| {
+            addr.is_relay() && !matches!(status, PathStatus::Open)
         });
         prune_non_relay_paths(&mut self.paths);
     }
@@ -801,6 +808,67 @@ mod tests {
         let closed = state.paths.values().filter(closed).count();
         assert_eq!(MAX_INACTIVE_NON_RELAY_PATHS, closed);
         assert_eq!(MAX_UNTRIED_IP_PATHS, state.paths.len() - closed);
+    }
+
+    fn relay_addr(i: usize) -> transports::Addr {
+        let id = SecretKey::from_bytes(&[1; 32]).public();
+        let url: RelayUrl = format!("https://relay-{i}.example")
+            .parse()
+            .expect("valid url");
+        transports::Addr::Relay(url, id)
+    }
+
+    #[test]
+    fn test_relay_paths_that_are_not_open_are_bounded() {
+        let mut state = RemotePathState::new(Default::default());
+        let open = relay_addr(1000);
+        state.insert_open_path(open.clone(), Source::Connection);
+        let closed = relay_addr(1001);
+        state.insert_open_path(closed.clone(), Source::Connection);
+        state.abandoned_path(&closed);
+        let in_the_book = relay_addr(1002);
+        state.insert_multiple([in_the_book.clone()].into_iter(), lookup("book"));
+
+        for i in 0..100 {
+            state.insert_multiple([relay_addr(i)].into_iter(), Source::App);
+        }
+
+        assert_eq!(3 + MAX_NOT_OPEN_RELAY_PATHS, state.paths.len());
+        for (addr, what) in [
+            (open, "an open path"),
+            (closed, "the closed path of a connection"),
+            (in_the_book, "the relay that another source named"),
+        ] {
+            assert!(state.paths.contains_key(&addr), "{what} is kept");
+        }
+        for i in 100 - MAX_NOT_OPEN_RELAY_PATHS..100 {
+            assert!(
+                state.paths.contains_key(&relay_addr(i)),
+                "relay {i} is kept"
+            );
+        }
+    }
+
+    #[test]
+    fn test_closed_and_failed_relay_paths_are_bounded() {
+        let mut state = RemotePathState::new(Default::default());
+        for i in 0..20 {
+            state.insert_open_path(relay_addr(i), Source::Connection);
+            state.abandoned_path(&relay_addr(i));
+        }
+        for i in 100..120 {
+            state.insert_multiple([relay_addr(i)].into_iter(), Source::App);
+            state.abandoned_path(&relay_addr(i));
+        }
+
+        let max = MAX_NOT_OPEN_RELAY_PATHS;
+        let of_status = |wanted: fn(&PathStatus) -> bool| {
+            let states = state.paths.values();
+            states.filter(|state| wanted(&state.status)).count()
+        };
+        let closed = of_status(|status| matches!(status, PathStatus::Inactive(_)));
+        let failed = of_status(|status| matches!(status, PathStatus::Unusable));
+        assert_eq!((max, max), (closed, failed));
     }
 
     #[test]
