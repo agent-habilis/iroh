@@ -128,6 +128,14 @@ pub(crate) const PATH_MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 /// as long as the connection itself.
 pub(crate) const RELAY_PATH_MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How long the close of an endpoint waits for its peers to answer the close of their connections.
+///
+/// An answer takes one round trip, so each peer with a round trip below this value has the time to
+/// answer. No timer sends a close frame again: it goes out again only as the reply to a packet of
+/// the peer. The wait of QUIC itself is three probe timeouts of the slowest path, and that has no
+/// upper bound.
+const CLOSE_ANSWER_TIMEOUT: Duration = Duration::from_secs(1);
+
 /// Maximum number of concurrent QUIC multipath paths per connection.
 ///
 /// We expect 1 relay path, and then leave space for ~3 IP and custom transport paths.
@@ -1166,7 +1174,7 @@ impl EndpointInner {
         // So before removing this call, please consider carefully.
         // Among other things, this call tries its best to make sure that any queued close frames
         // (e.g. via the call to `endpoint.close(...)` above), are flushed out to the sockets
-        // *and acknowledged* (or time out with the "probe timeout" of usually 3 seconds).
+        // *and acknowledged* (or time out: see `CLOSE_ANSWER_TIMEOUT`).
         // This allows the other endpoints for these connections to be notified to release
         // their resources, or - depending on the protocol - that all data was received.
         // With the current noq API, this is the only way to ensure protocol code can use
@@ -1174,8 +1182,11 @@ impl EndpointInner {
         // If this call is skipped, then connections that protocols close just shortly before the
         // call to `Endpoint::close` will in most cases cause connection time-outs on remote ends.
         trace!("wait_all_draining start");
-        self.noq_endpoint().wait_all_draining().await;
-        trace!("wait_all_draining done");
+        let draining = self.noq_endpoint().wait_all_draining();
+        match time::timeout(CLOSE_ANSWER_TIMEOUT, draining).await {
+            Ok(()) => trace!("wait_all_draining done"),
+            Err(time::Elapsed { .. }) => debug!("a peer did not answer the close in time"),
+        }
 
         // Start cancellation of all actors.
         self.sock.shutdown.at_endpoint_closed.cancel();
@@ -3069,6 +3080,62 @@ mod tests {
         assert!(
             !logs_contain("tasks didn't finish in time"),
             "the close waited for an actor that was in the middle of a message"
+        );
+        Ok(())
+    }
+
+    // A peer that is gone does not answer the close, so the close must not take longer than the
+    // time that a peer gets for its answer. It still ends everything: no connection keeps the
+    // socket, and the port is free after it. netwatch closes a dropped socket on a blocking
+    // thread, so the port comes back a moment late: 235 ms at the most in 400 closes, and the
+    // limit here is about 4 times that.
+    #[tokio::test]
+    #[traced_test]
+    async fn a_peer_that_never_answers_does_not_hold_the_close_back() -> Result {
+        let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.anyerr()?;
+        let ep = Endpoint::builder(presets::Minimal)
+            .clear_ip_transports()
+            .bind_addr("127.0.0.1:0")
+            .anyerr()?
+            .bind()
+            .await?;
+        let bound = ep.bound_sockets()[0];
+        let remote = EndpointAddr::new(SecretKey::generate().public())
+            .with_ip_addr(silent.local_addr().anyerr()?);
+        let dial = tokio::spawn({
+            let ep = ep.clone();
+            async move { ep.connect(remote, b"test").await }
+        });
+        let mut datagram = [0u8; 2048];
+        silent.recv_from(&mut datagram).await.anyerr()?;
+
+        let started = time::Instant::now();
+        ep.close().await;
+        let took = started.elapsed();
+
+        assert!(
+            took < super::CLOSE_ANSWER_TIMEOUT + Duration::from_secs(1),
+            "the close took {took:?}"
+        );
+        assert!(
+            dial.await.anyerr()?.is_err(),
+            "nobody answered the dial, so it cannot connect"
+        );
+        drop(ep);
+        let port_is_free = async {
+            while tokio::net::UdpSocket::bind(bound).await.is_err() {
+                time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        assert!(
+            time::timeout(Duration::from_secs(1), port_is_free)
+                .await
+                .is_ok(),
+            "the port {bound} is not free after the close"
+        );
+        assert!(
+            !logs_contain("WARN") && !logs_contain("ERROR"),
+            "a close that stops to wait is a normal end"
         );
         Ok(())
     }
