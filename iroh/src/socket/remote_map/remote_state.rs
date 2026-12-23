@@ -28,7 +28,7 @@ pub use self::{
     path_watcher::{Path, PathEvent, PathEventStream, PathList, PathListIter, PathListStream},
     remote_info::{RemoteInfo, TransportAddrInfo, TransportAddrUsage},
 };
-use super::Source;
+use super::{RemoteRelays, Source};
 use crate::{
     address_lookup::{AddressLookupFailed, AddressLookupServices, Item as AddressLookupItem},
     endpoint::DirectAddr,
@@ -168,6 +168,8 @@ struct State {
 
     /// The path selector used to pick the preferred path among the candidates.
     path_selector: Arc<dyn PathSelector>,
+    /// The relays that an address of the remote can name.
+    remote_relays: RemoteRelays,
 }
 
 impl RemoteStateActor {
@@ -180,6 +182,7 @@ impl RemoteStateActor {
         metrics: Arc<SocketMetrics>,
         address_lookup: AddressLookupServices,
         path_selector: Arc<dyn PathSelector>,
+        remote_relays: RemoteRelays,
     ) -> Self {
         Self {
             connections: FxHashMap::default(),
@@ -201,6 +204,7 @@ impl RemoteStateActor {
                 pending_open_paths: VecDeque::new(),
                 address_lookup_stream: None,
                 path_selector,
+                remote_relays,
             },
         }
     }
@@ -483,6 +487,16 @@ impl RemoteStateActor {
 
     /// Handles [`RemoteStateMessage::RemoveAddrs`].
     fn handle_msg_remove_addrs(&mut self, addrs: BTreeSet<TransportAddr>, tx: oneshot::Sender<()>) {
+        // The table has a relay of the list by the URL of the list, and the relay of a connection by
+        // its own. The list is no filter here.
+        let as_in_table = |addr| match addr {
+            TransportAddr::Relay(named) => {
+                let listed = self.state.remote_relays.find(&named);
+                TransportAddr::Relay(listed.unwrap_or(named))
+            }
+            addr => addr,
+        };
+        let addrs = addrs.into_iter().map(as_in_table);
         let addrs: Vec<_> = to_transports_addr(self.state.endpoint_id, addrs).collect();
         for addr in &addrs {
             self.state.paths.remove(addr);
@@ -918,13 +932,32 @@ impl State {
         }
     }
 
+    /// The addresses that the caller or Address Lookup names for the remote, as the table has them.
+    ///
+    /// An address that names a relay which is not in [`Self::remote_relays`] is left out. The path
+    /// of a connection does not come through here: no address names it.
+    fn named_addrs(&self, addrs: impl IntoIterator<Item = TransportAddr>) -> Vec<transports::Addr> {
+        let known = |addr| match addr {
+            TransportAddr::Relay(named) => {
+                let relay = self.remote_relays.find(&named);
+                if relay.is_none() {
+                    self.metrics.remote_relays_refused.inc();
+                    debug!(remote = %self.endpoint_id.fmt_short(), relay = %named, "relay refused: not in the list of this endpoint");
+                }
+                relay.map(TransportAddr::Relay)
+            }
+            addr => Some(addr),
+        };
+        to_transports_addr(self.endpoint_id, addrs.into_iter().filter_map(known)).collect()
+    }
+
     /// Handles [`RemoteStateMessage::ResolveRemote`].
     fn handle_msg_resolve_remote(
         &mut self,
         addrs: BTreeSet<TransportAddr>,
         tx: oneshot::Sender<Result<(), AddressLookupFailed>>,
     ) {
-        let addrs: Vec<_> = to_transports_addr(self.endpoint_id, addrs).collect();
+        let addrs = self.named_addrs(addrs);
         // habilis-network patch (Initial fan-out, part 3): see `schedule_open_learned_paths`.
         self.paths
             .insert_multiple(addrs.iter().cloned(), Source::App);
@@ -1001,9 +1034,7 @@ impl State {
                     let source = Source::AddressLookup {
                         name: item.provenance().to_string(),
                     };
-                    let addrs: Vec<_> =
-                        to_transports_addr(self.endpoint_id, item.into_endpoint_addr().addrs)
-                            .collect();
+                    let addrs = self.named_addrs(item.into_endpoint_addr().addrs);
                     // habilis-network patch (Initial fan-out, part 3): see
                     // `schedule_open_learned_paths`.
                     self.paths.insert_multiple(addrs.iter().cloned(), source);
