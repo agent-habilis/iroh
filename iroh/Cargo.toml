@@ -105,7 +105,7 @@ axum = { version = "0.8", optional = true }
 # non-wasm-in-browser dependencies
 [target.'cfg(not(all(target_family = "wasm", target_os = "unknown")))'.dependencies]
 
-hickory-resolver = { version = "0.26.0", default-features = false }
+hickory-resolver = { version = "0.26.4", default-features = false }
 # FORK: same net-tools fork and rev as `netwatch` above, and that pairing is
 # load-bearing rather than tidy. `portmapper` depends on `netwatch` by **path**
 # within its own workspace, so taking portmapper from crates.io while netwatch

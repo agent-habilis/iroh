@@ -653,12 +653,16 @@ mod tests {
             Record::from_rdata(
                 name.clone(),
                 30,
-                RData::TXT(TXT::new(vec!["addr=192.168.96.145:60165".to_string()])),
+                RData::TXT(
+                    TXT::try_from("addr=192.168.96.145:60165".to_string()).expect("valid TXT"),
+                ),
             ),
             Record::from_rdata(
                 name.clone(),
                 30,
-                RData::TXT(TXT::new(vec!["addr=213.208.157.87:60165".to_string()])),
+                RData::TXT(
+                    TXT::try_from("addr=213.208.157.87:60165".to_string()).expect("valid TXT"),
+                ),
             ),
             // Test a record with mismatching record type (A instead of TXT). It should be filtered out.
             Record::from_rdata(name.clone(), 30, RData::A(A::new(127, 0, 0, 1))),
@@ -673,24 +677,27 @@ mod tests {
                 }
                 .std_context("name")?,
                 30,
-                RData::TXT(TXT::new(vec![
-                    "relay=https://euw1-1.relay.iroh.network./".to_string(),
-                ])),
+                RData::TXT(
+                    TXT::try_from("relay=https://euw1-1.relay.iroh.network./".to_string())
+                        .expect("valid TXT"),
+                ),
             ),
             // Test a record with a completely different name
             Record::from_rdata(
                 Name::from_utf8("dns.iroh.link.").std_context("name")?,
                 30,
-                RData::TXT(TXT::new(vec![
-                    "relay=https://euw1-1.relay.iroh.network./".to_string(),
-                ])),
+                RData::TXT(
+                    TXT::try_from("relay=https://euw1-1.relay.iroh.network./".to_string())
+                        .expect("valid TXT"),
+                ),
             ),
             Record::from_rdata(
                 name.clone(),
                 30,
-                RData::TXT(TXT::new(vec![
-                    "relay=https://euw1-1.relay.iroh.network./".to_string(),
-                ])),
+                RData::TXT(
+                    TXT::try_from("relay=https://euw1-1.relay.iroh.network./".to_string())
+                        .expect("valid TXT"),
+                ),
             ),
         ];
         let lookup = Lookup::new_with_max_ttl(query, records);

@@ -29,7 +29,7 @@ url = "2.5.3"
 
 # non-wasm-in-browser dependencies
 [target.'cfg(not(all(target_family = "wasm", target_os = "unknown")))'.dependencies]
-hickory-resolver = { version = "0.26.0", features = ["tokio", "system-config"] }
+hickory-resolver = { version = "0.26.4", features = ["tokio", "system-config"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 ndk-context = "0.1"

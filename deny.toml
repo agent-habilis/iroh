@@ -29,9 +29,6 @@ ignore = [
   # Unmaintained because it wraps chrono, with no fixed version and no known vulnerability.
   # Path: humantime-serde 1.1.1 and humantime 2.4.0, both in iroh-dns-server.
   { id = "RUSTSEC-2026-0542", reason = "humantime: unmaintained (wraps chrono), no fixed version, no known vulnerability; via humantime-serde 1.1.1 and humantime 2.4.0 (iroh-dns-server)" },
-  # Unmaintained and archived, with no fixed version and no known vulnerability.
-  # Path: netlink-packet-core 0.8.1, in netdev (netwatch) and in rtnetlink (patchbay, dev only).
-  { id = "RUSTSEC-2024-0436", reason = "paste: unmaintained, no fixed version, no known vulnerability; via netlink-packet-core 0.8.1 (netwatch, and patchbay in dev only)" },
 ]
 
 [sources]
