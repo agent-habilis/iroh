@@ -1750,12 +1750,10 @@ impl Endpoint {
     /// on the connection. Once all connections are closed or timed out, the future
     /// finishes.
     ///
-    /// The maximum time-out that this future will wait for depends on QUIC transport
-    /// configurations of non-drained connections at the time of calling, and their current
-    /// estimates of round trip time. With default parameters and a conservative estimate
-    /// of round trip time, this call's future should take 3 seconds to resolve in cases of
-    /// bad connectivity or failed connections. In the usual case, this call's future should
-    /// return much more quickly.
+    /// This wait takes 1 second at the most. A peer answers in one round trip, so in the usual
+    /// case this call's future returns much more quickly. A peer that is gone, or whose round trip
+    /// is longer, can miss the notification. It then finds the end of the connection by its own
+    /// timeout.
     ///
     /// It is highly recommended you *do* wait for this close call to finish, if possible.
     /// Not doing so will make connections that were still open while closing the endpoint
