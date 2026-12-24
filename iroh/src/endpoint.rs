@@ -74,8 +74,10 @@ use crate::{
     metrics::EndpointMetrics,
     socket::{
         self, EndpointInner, RemoteStateActorStoppedError, StaticConfig,
-        biased_rtt_path_selector::BiasedRttPathSelector, mapped_addrs::MappedAddr,
-        remote_map::PathSelector, transports::RelayConnectionState,
+        biased_rtt_path_selector::BiasedRttPathSelector,
+        mapped_addrs::MappedAddr,
+        remote_map::{PathSelector, RemoteRelays},
+        transports::RelayConnectionState,
     },
     tls::{self, DEFAULT_MAX_TLS_TICKETS, misc::RustlsTokenKey},
 };
@@ -144,6 +146,7 @@ pub struct Builder {
     max_tls_tickets: usize,
     hooks: EndpointHooksList,
     path_selector: Arc<dyn PathSelector>,
+    remote_relays: RemoteRelays,
     portmapper_config: PortmapperConfig,
     net_report_config: NetReportConfig,
     crypto_provider: Option<Arc<rustls::crypto::CryptoProvider>>,
@@ -212,6 +215,7 @@ impl Builder {
             transports,
             hooks: Default::default(),
             path_selector: Arc::new(BiasedRttPathSelector::default()),
+            remote_relays: Default::default(),
             portmapper_config: Default::default(),
             net_report_config: Default::default(),
             crypto_provider: None,
@@ -275,6 +279,7 @@ impl Builder {
             metrics,
             hooks: self.hooks,
             path_selector: self.path_selector,
+            remote_relays: self.remote_relays,
             portmapper_config: self.portmapper_config,
             net_report_config: self.net_report_config,
             static_config,
@@ -775,6 +780,23 @@ impl Builder {
     /// See [`EndpointHooks`] for details on the possible interception points in the connection lifecycle.
     pub fn hooks(mut self, hooks: impl EndpointHooks + 'static) -> Self {
         self.hooks.push(hooks);
+        self
+    }
+
+    /// Sets the relays that an address of a remote endpoint can name.
+    ///
+    /// By default an address can name each relay. With this option, an address of a remote that names
+    /// another relay is left out, whether the caller gave it, as in [`Endpoint::connect`], or an
+    /// Address Lookup service. The other addresses of that remote stay. An empty list leaves out each
+    /// relay that an address names. Set this when all endpoints use relays that are known before.
+    ///
+    /// The scheme, the host, the port and the path of the URL are compared. The case of the host, a dot
+    /// at its end, a default port and a slash at the end of the path make no difference.
+    ///
+    /// This does not change the relays that this endpoint uses itself, see [`Builder::relay_mode`]. A
+    /// remote that connects over one of them is not refused, whatever this option says.
+    pub fn remote_relays(mut self, relays: impl IntoIterator<Item = RelayUrl>) -> Self {
+        self.remote_relays = RemoteRelays::only(relays);
         self
     }
 
@@ -4902,6 +4924,161 @@ mod tests {
             ip_path_idles_out_with_a_short_timeout_on(ShortIdleOn::AcceptWith).await?,
             "the IP path did not idle out with a short timeout in the server config"
         );
+        Ok(())
+    }
+
+    /// Sends the bytes of 1 stream back.
+    #[derive(Debug, Clone)]
+    struct EchoOnce;
+
+    impl ProtocolHandler for EchoOnce {
+        async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
+            let (mut send, mut recv) = connection.accept_bi().await?;
+            tokio::io::copy(&mut recv, &mut send).await?;
+            send.finish()?;
+            connection.closed().await;
+            Ok(())
+        }
+    }
+
+    /// Who names a relay for the remote.
+    #[derive(Debug, Clone, Copy)]
+    enum Names {
+        Caller,
+        AddressLookup,
+    }
+
+    // A pair with no IP transports, each one on a relay of its own. The address of the server names
+    // the relay of the server and a second one, which is a plain listener. A client with a list
+    // connects over the relay of the list, and the listener gets no request. The client with no list
+    // shows that the listener does get one. The list of the server is empty, and a client that
+    // connects over the relay of the server is not refused.
+    #[tokio::test]
+    #[traced_test]
+    async fn an_address_names_only_the_relays_of_the_list() -> Result {
+        let (server_map, server_relay, _server_guard) = run_relay_server().await?;
+        let (client_map, _, _client_guard) = run_relay_server().await?;
+        let bind = |relays: RelayMap, list: Option<Vec<RelayUrl>>, lookup: MemoryLookup| async move {
+            let mut builder = Endpoint::builder(presets::Minimal)
+                .relay_mode(RelayMode::Custom(relays))
+                .ca_tls_config(CaTlsConfig::insecure_skip_verify())
+                .address_lookup(lookup)
+                .alpns(vec![TEST_ALPN.to_vec()])
+                .clear_ip_transports();
+            if let Some(list) = list {
+                builder = builder.remote_relays(list);
+            }
+            let endpoint = builder.bind().await?;
+            endpoint.online().await;
+            n0_error::Ok(endpoint)
+        };
+        let server = bind(server_map, Some(vec![]), MemoryLookup::new()).await?;
+        let router = Router::builder(server.clone())
+            .accept(TEST_ALPN, EchoOnce)
+            .spawn();
+
+        for names in [Names::Caller, Names::AddressLookup] {
+            let mut requests = Vec::new();
+            for list in [Some(vec![server_relay.clone()]), None] {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                    .await
+                    .anyerr()?;
+                let port = listener.local_addr().anyerr()?.port();
+                let second: RelayUrl = format!("http://127.0.0.1:{port}").parse()?;
+                let address = EndpointAddr::new(server.id())
+                    .with_relay_url(server_relay.clone())
+                    .with_relay_url(second);
+                let lookup = MemoryLookup::new();
+                let named = match names {
+                    Names::Caller => address,
+                    Names::AddressLookup => {
+                        lookup.add_endpoint_info(address);
+                        EndpointAddr::new(server.id())
+                    }
+                };
+                let client = bind(client_map.clone(), list, lookup).await?;
+                let conn = client.connect(named, TEST_ALPN).await?;
+                let (mut send, mut recv) = conn.open_bi().await.anyerr()?;
+                send.write_all(b"hello").await.anyerr()?;
+                send.finish().anyerr()?;
+                assert_eq!(recv.read_to_end(5).await.anyerr()?, b"hello");
+                let refused = client.metrics().socket.remote_relays_refused.get();
+                requests.push((listener, client, conn, refused));
+            }
+            let [(with_list, .., refused), (with_none, .., refused_by_none)] = &requests[..] else {
+                panic!("2 clients");
+            };
+            time::timeout(Duration::from_secs(10), with_none.accept())
+                .await
+                .expect("the client with no list made no request")
+                .anyerr()?;
+            let request = now_or_never(with_list.accept());
+            assert!(
+                request.is_none(),
+                "{names:?}: a relay that is not in the list got a request"
+            );
+            assert!(*refused > 0, "{names:?}: no relay is counted");
+            assert_eq!(*refused_by_none, 0, "{names:?}: there is no list");
+            for (_, client, conn, _) in requests {
+                conn.close(0u8.into(), b"");
+                client.close().await;
+            }
+        }
+        router.shutdown().await.anyerr()?;
+        Ok(())
+    }
+
+    // The list of the server is empty, and its table has the relay path of the connection. The client
+    // has a list, and it removes the relay of the list in another spelling.
+    #[tokio::test]
+    #[traced_test]
+    async fn the_list_is_no_filter_for_a_removal() -> Result {
+        let (relay_map, relay, _guard) = run_relay_server().await?;
+        let bind = |list: Vec<RelayUrl>| {
+            let builder = Endpoint::builder(presets::Minimal)
+                .relay_mode(RelayMode::Custom(relay_map.clone()))
+                .ca_tls_config(CaTlsConfig::insecure_skip_verify())
+                .alpns(vec![TEST_ALPN.to_vec()])
+                .clear_ip_transports()
+                .remote_relays(list);
+            async move {
+                let endpoint = builder.bind().await?;
+                endpoint.online().await;
+                n0_error::Ok(endpoint)
+            }
+        };
+        let server = bind(vec![]).await?;
+        let client = bind(vec![relay.clone()]).await?;
+        let router = Router::builder(server.clone())
+            .accept(TEST_ALPN, EchoOnce)
+            .spawn();
+        let address = EndpointAddr::new(server.id()).with_relay_url(relay.clone());
+        let conn = client.connect(address, TEST_ALPN).await?;
+        let (mut send, mut recv) = conn.open_bi().await.anyerr()?;
+        send.write_all(b"hello").await.anyerr()?;
+        send.finish().anyerr()?;
+        assert_eq!(recv.read_to_end(5).await.anyerr()?, b"hello");
+
+        let other_spelling: RelayUrl = format!("{relay}/").parse()?;
+        assert_ne!(other_spelling, relay);
+        for (endpoint, remote, named) in [
+            (&server, client.id(), relay),
+            (&client, server.id(), other_spelling),
+        ] {
+            let known = async || {
+                let info = endpoint.remote_info(remote).await;
+                info.map_or(0, |info| info.addrs().count())
+            };
+            assert_eq!(known().await, 1, "the relay path of the connection");
+            let address = EndpointAddr::new(remote).with_relay_url(named.clone());
+            endpoint.remove_endpoint_addr(address).await;
+            assert_eq!(known().await, 0, "{named} is not removed");
+            let refused = endpoint.metrics().socket.remote_relays_refused.get();
+            assert_eq!(refused, 0, "a removal names no path to open");
+        }
+        conn.close(0u8.into(), b"");
+        client.close().await;
+        router.shutdown().await.anyerr()?;
         Ok(())
     }
 }

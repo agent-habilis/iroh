@@ -14,7 +14,6 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use tracing::{Span, error, trace};
 
-pub(crate) use self::remote_state::PathStateReceiver;
 use self::remote_state::RemoteStateActor;
 pub(super) use self::remote_state::RemoteStateMessage;
 pub use self::remote_state::{
@@ -29,6 +28,7 @@ pub use self::remote_state::{
 pub(crate) use self::remote_state::{
     PathSelection, PathSelectionContext, PathSelectionData, PathSelector,
 };
+pub(crate) use self::{remote_relays::RemoteRelays, remote_state::PathStateReceiver};
 use super::{
     DirectAddr, Metrics as SocketMetrics,
     mapped_addrs::{
@@ -41,6 +41,7 @@ use crate::{
     socket::concurrent_read_map::{ConcurrentReadMap, ReadOnlyMap},
 };
 
+mod remote_relays;
 mod remote_state;
 
 // TODO: use this
@@ -152,6 +153,8 @@ struct Tasks {
     poll_cleanup_waker: Option<Waker>,
     /// The path selector used by all [`RemoteStateActor`]s spawned by this map.
     path_selector: Arc<dyn PathSelector>,
+    /// The relays that an address of a remote can name.
+    remote_relays: RemoteRelays,
     /// The tracing span for this endpoint, to be used as parent span for `RemoteStateActor` tasks.
     span: Span,
 }
@@ -164,6 +167,7 @@ impl RemoteMap {
         address_lookup: address_lookup::AddressLookupServices,
         shutdown_token: CancellationToken,
         path_selector: Arc<dyn PathSelector>,
+        remote_relays: RemoteRelays,
         span: Span,
     ) -> Self {
         Self {
@@ -177,6 +181,7 @@ impl RemoteMap {
                 tasks: Default::default(),
                 poll_cleanup_waker: None,
                 path_selector,
+                remote_relays,
                 span,
             },
         }
@@ -350,6 +355,7 @@ impl Tasks {
             self.metrics.clone(),
             self.address_lookup.clone(),
             self.path_selector.clone(),
+            self.remote_relays.clone(),
         )
         .start(
             initial_msgs,
@@ -416,6 +422,7 @@ mod tests {
             address_lookup::AddressLookupServices::default(),
             shutdown_token.clone(),
             Arc::new(BiasedRttPathSelector::default()),
+            RemoteRelays::default(),
             Span::none(),
         );
         let guards = (watchable, shutdown_token.clone().drop_guard());

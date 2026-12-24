@@ -58,7 +58,7 @@ use transports::{LocalAddrsWatch, Transport, TransportConfig};
 use url::Url;
 
 use self::{
-    remote_map::{RemoteMap, RemoteStateMessage},
+    remote_map::{RemoteMap, RemoteRelays, RemoteStateMessage},
     transports::{RelayActorConfig, Transports},
 };
 #[cfg(not(wasm_browser))]
@@ -196,6 +196,7 @@ pub(crate) struct Options {
     pub(crate) metrics: EndpointMetrics,
     pub(crate) hooks: EndpointHooksList,
     pub(crate) path_selector: Arc<dyn PathSelector>,
+    pub(crate) remote_relays: RemoteRelays,
     pub(crate) portmapper_config: portmapper::PortmapperConfig,
     pub(crate) net_report_config: crate::net_report::NetReportConfig,
 
@@ -910,6 +911,7 @@ impl EndpointInner {
             metrics,
             hooks,
             path_selector,
+            remote_relays,
             portmapper_config,
             net_report_config,
             static_config,
@@ -1002,6 +1004,7 @@ impl EndpointInner {
                 address_lookup.clone(),
                 shutdown_token.child_token(),
                 path_selector,
+                remote_relays,
                 span.clone(),
             )
         };
@@ -2246,6 +2249,7 @@ mod tests {
             metrics: Default::default(),
             hooks: Default::default(),
             path_selector: Arc::new(BiasedRttPathSelector::default()),
+            remote_relays: Default::default(),
             portmapper_config: Default::default(),
             net_report_config: Default::default(),
             static_config,
@@ -2662,6 +2666,7 @@ mod tests {
             metrics: Default::default(),
             hooks: Default::default(),
             path_selector: Arc::new(BiasedRttPathSelector::default()),
+            remote_relays: Default::default(),
             portmapper_config: Default::default(),
             net_report_config: Default::default(),
             static_config,
