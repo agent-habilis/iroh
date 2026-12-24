@@ -28,6 +28,7 @@
 use std::net::SocketAddr;
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fmt,
     future::Future,
     net::IpAddr,
     pin::{Pin, pin},
@@ -208,6 +209,7 @@ struct RelayConnectionOptions {
     prefer_ipv6: Arc<AtomicBool>,
     tls_config: rustls::ClientConfig,
     auth_token: Option<String>,
+    client_identity: Option<relay::ClientIdentity>,
 }
 
 /// Possible reasons for a failed relay connection.
@@ -297,6 +299,7 @@ impl ActiveRelayActor {
             prefer_ipv6,
             tls_config,
             auth_token,
+            client_identity,
         } = opts;
 
         let mut builder = relay::client::ClientBuilder::new(
@@ -313,6 +316,10 @@ impl ActiveRelayActor {
 
         if let Some(token) = auth_token {
             builder = builder.auth_token(token);
+        }
+
+        if let Some(identity) = client_identity {
+            builder = builder.client_identity(identity);
         }
         builder
     }
@@ -904,6 +911,33 @@ pub(super) struct RelayActor {
     cancel_token: CancellationToken,
 }
 
+type ClientIdentityResolver =
+    Arc<dyn Fn(&RelayUrl) -> Option<relay::ClientIdentity> + Send + Sync + 'static>;
+
+/// Chooses the [`relay::ClientIdentity`] to send to a relay, by the URL of the relay.
+///
+/// See [`crate::endpoint::Builder::relay_client_identity_fn`].
+#[derive(Clone)]
+pub(crate) struct ClientIdentityFn(ClientIdentityResolver);
+
+impl ClientIdentityFn {
+    pub(crate) fn new(
+        f: impl Fn(&RelayUrl) -> Option<relay::ClientIdentity> + Send + Sync + 'static,
+    ) -> Self {
+        Self(Arc::new(f))
+    }
+
+    fn call(&self, url: &RelayUrl) -> Option<relay::ClientIdentity> {
+        (self.0)(url)
+    }
+}
+
+impl fmt::Debug for ClientIdentityFn {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ClientIdentityFn")
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct Config {
     pub my_relay: HomeRelayWatch,
@@ -919,6 +953,9 @@ pub(crate) struct Config {
     /// Per-relay configuration. Consulted when starting a connection to
     /// look up the auth token and any future per-relay options.
     pub relay_map: RelayMap,
+    /// Chooses the client identity for a relay whose `RelayConfig` has none,
+    /// including relays that are not in `relay_map`.
+    pub client_identity_fn: Option<ClientIdentityFn>,
 }
 
 /// Connection state of the home relay.
@@ -1273,11 +1310,14 @@ impl RelayActor {
     fn start_active_relay(&mut self, url: RelayUrl) -> ActiveRelayHandle {
         debug!(?url, "Adding relay connection");
 
-        let auth_token = self
-            .config
-            .relay_map
-            .get(&url)
-            .and_then(|cfg| cfg.auth_token.clone());
+        let relay_config = self.config.relay_map.get(&url);
+        let auth_token = relay_config.as_ref().and_then(|cfg| cfg.auth_token.clone());
+        // The identity of the relay config wins over the resolver, which also
+        // covers relays that are not in the relay map.
+        let client_identity = relay_config
+            .as_ref()
+            .and_then(|cfg| cfg.client_identity.clone())
+            .or_else(|| self.config.client_identity_fn.as_ref()?.call(&url));
         let connection_opts = RelayConnectionOptions {
             secret_key: self.config.secret_key.clone(),
             #[cfg(not(wasm_browser))]
@@ -1286,6 +1326,7 @@ impl RelayActor {
             prefer_ipv6: self.config.ipv6_reported.clone(),
             tls_config: self.config.tls_config.clone(),
             auth_token,
+            client_identity,
         };
 
         // TODO: Replace 64 with PER_CLIENT_SEND_QUEUE_DEPTH once that's unused
@@ -1481,6 +1522,7 @@ mod tests {
                 .expect("infallible"),
             metrics: Default::default(),
             relay_map: RelayMap::empty(),
+            client_identity_fn: None,
         };
         let mut actor =
             RelayActor::new(config, relay_datagram_recv_queue, CancellationToken::new());
@@ -1525,6 +1567,7 @@ mod tests {
                     .client_config(default_provider())
                     .expect("infallible"),
                 auth_token: None,
+                client_identity: None,
             },
             stop_token,
             metrics: Default::default(),
@@ -1861,6 +1904,7 @@ mod tests {
                     .client_config(default_provider())
                     .expect("infallible"),
                 auth_token: None,
+                client_identity: None,
             },
             stop_token: CancellationToken::new(),
             metrics: Default::default(),

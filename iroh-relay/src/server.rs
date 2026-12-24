@@ -1599,6 +1599,68 @@ mod tests {
         Ok(())
     }
 
+    /// Verifies that [`ClientBuilder::client_identity`] sends exactly one
+    /// `User-Agent` header with the identity on the relay upgrade request, and
+    /// that no `User-Agent` is sent when no identity is set.
+    #[tokio::test]
+    #[traced_test]
+    async fn test_relay_client_identity_forwarded() -> Result<()> {
+        use std::sync::Mutex;
+
+        let seen: Arc<Mutex<Vec<Vec<String>>>> = Default::default();
+        let seen_in_access = seen.clone();
+
+        let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(0u64);
+        let client_config = CaTlsConfig::default()
+            .client_config(default_provider())
+            .unwrap();
+
+        let mut relay = RelayConfig::new((Ipv4Addr::LOCALHOST, 0));
+        relay.key_cache_capacity = Some(1024);
+        relay.access = Arc::new(TestAccess(Box::new(move |request| {
+            let values = request
+                .headers()
+                .get_all(http::header::USER_AGENT)
+                .iter()
+                .map(|v| v.to_str().unwrap().to_owned())
+                .collect();
+            seen_in_access.lock().unwrap().push(values);
+            Access::Allow
+        })));
+        let server = Server::spawn(ServerConfig {
+            relay: Some(relay),
+            quic: None,
+            metrics_addr: None,
+        })
+        .await?;
+
+        let relay_url = format!("http://{}", server.http_addr().unwrap());
+        let relay_url: RelayUrl = relay_url.parse()?;
+
+        // No identity: no User-Agent header.
+        let secret_key = SecretKey::from_bytes(&rng.random());
+        let _client = ClientBuilder::new(relay_url.clone(), secret_key, dns_resolver())
+            .tls_client_config(client_config.clone())
+            .connect()
+            .await?;
+
+        // With identity: exactly one User-Agent header with the identity.
+        let secret_key = SecretKey::from_bytes(&rng.random());
+        let identity = crate::ClientIdentity::new("agent-gossip", "0.21.0").unwrap();
+        let _client = ClientBuilder::new(relay_url, secret_key, dns_resolver())
+            .tls_client_config(client_config)
+            .client_identity(identity)
+            .connect()
+            .await?;
+
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert!(seen[0].is_empty(), "unexpected User-Agent: {:?}", seen[0]);
+        assert_eq!(seen[1], vec!["agent-gossip/0.21.0".to_string()]);
+
+        Ok(())
+    }
+
     #[tokio::test]
     #[traced_test]
     async fn test_relay_clients_full() -> Result<()> {
