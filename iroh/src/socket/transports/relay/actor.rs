@@ -52,6 +52,7 @@ use n0_future::{
 };
 use n0_watcher::Watchable;
 use netwatch::interfaces;
+use portable_atomic::AtomicU64;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, Level, debug, error, event, info, info_span, instrument, trace, warn};
@@ -743,10 +744,15 @@ impl ActiveRelayActor {
                 state.ping_tracker.pong_received(data);
                 state.established = true;
             }
-            RelayToClientMsg::Status(status) => match status {
-                Status::Healthy => info!("Relay server reports: {status}"),
-                _ => warn!("Relay server reports problem: {status}"),
-            },
+            RelayToClientMsg::Status(status) => {
+                if status == Status::SameEndpointIdConnected {
+                    self.my_relay.note_same_id_session(&self.url);
+                }
+                match status {
+                    Status::Healthy => info!("Relay server reports: {status}"),
+                    _ => warn!("Relay server reports problem: {status}"),
+                }
+            }
             RelayToClientMsg::Restarting { .. } => {
                 trace!("Ignoring {msg:?}")
             }
@@ -993,12 +999,20 @@ impl Eq for RelayConnectionState {}
 #[derive(Debug, Clone)]
 pub(crate) struct HomeRelayWatch {
     inner: Watchable<Option<RelayStatus>>,
+    /// See [`Endpoint::same_id_sessions`].
+    ///
+    /// This is no part of [`RelayStatus`]: a status is written as a whole by several actors and
+    /// is cleared when there is no home relay, and this number must only ever grow.
+    ///
+    /// [`Endpoint::same_id_sessions`]: crate::Endpoint::same_id_sessions
+    same_id_sessions: Arc<AtomicU64>,
 }
 
 impl Default for HomeRelayWatch {
     fn default() -> Self {
         Self {
             inner: Watchable::new(None),
+            same_id_sessions: Default::default(),
         }
     }
 }
@@ -1024,6 +1038,21 @@ impl HomeRelayWatch {
         if self.inner.get().as_ref().map(RelayStatus::url) == Some(url) {
             let _ = self.inner.set(Some(RelayStatus::new(url.clone(), state)));
         }
+    }
+
+    /// Counts a session of our endpoint id that `url` serves in place of ours, but only if `url`
+    /// is still the current home relay.
+    fn note_same_id_session(&self, url: &RelayUrl) {
+        if self.inner.get().as_ref().map(RelayStatus::url) == Some(url) {
+            self.same_id_sessions.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// The counter behind [`Endpoint::same_id_sessions`].
+    ///
+    /// [`Endpoint::same_id_sessions`]: crate::Endpoint::same_id_sessions
+    pub(crate) fn same_id_sessions(&self) -> Arc<AtomicU64> {
+        self.same_id_sessions.clone()
     }
 
     fn get(&self) -> Option<RelayStatus> {
@@ -1430,14 +1459,19 @@ pub(crate) struct RelayRecvDatagram {
 #[cfg(test)]
 mod tests {
     use std::{
-        sync::{Arc, atomic::AtomicBool},
+        collections::BTreeSet,
+        net::SocketAddr,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
         time::Duration,
     };
 
     use iroh_base::{EndpointId, RelayUrl, SecretKey};
     use iroh_relay::{
         PingTracker,
-        protos::relay::Datagrams,
+        protos::relay::{Datagrams, RelayToClientMsg, Status},
         tls::{CaTlsConfig, default_provider},
     };
     use n0_error::{AnyError as Error, Result, StackResultExt, StdResultExt};
@@ -1448,8 +1482,9 @@ mod tests {
 
     use super::{
         ActiveRelayActor, ActiveRelayActorOptions, ActiveRelayMessage, ActiveRelayPrioMessage,
-        Config, RELAY_INACTIVE_CLEANUP_TIME, RelayActor, RelayConnectionOptions, RelayMap,
-        RelayRecvDatagram, RelaySendItem, UNDELIVERABLE_DATAGRAM_TIMEOUT,
+        Config, ConnectedRelayState, HomeRelayWatch, RELAY_INACTIVE_CLEANUP_TIME, RelayActor,
+        RelayConnectionOptions, RelayConnectionState, RelayMap, RelayRecvDatagram, RelaySendItem,
+        UNDELIVERABLE_DATAGRAM_TIMEOUT,
     };
     use crate::{dns::DnsResolver, test_utils};
 
@@ -1508,6 +1543,7 @@ mod tests {
         inbox_rx: mpsc::Receiver<ActiveRelayMessage>,
         relay_datagrams_send: mpsc::Receiver<RelaySendItem>,
         relay_datagrams_recv: mpsc::Sender<RelayRecvDatagram>,
+        my_relay: HomeRelayWatch,
         span: tracing::Span,
     ) -> AbortOnDropHandle<()> {
         let opts = ActiveRelayActorOptions {
@@ -1528,7 +1564,7 @@ mod tests {
             },
             stop_token,
             metrics: Default::default(),
-            my_relay: Default::default(),
+            my_relay,
         };
         let task = tokio::spawn(ActiveRelayActor::new(opts).run().instrument(span));
         AbortOnDropHandle::new(task)
@@ -1554,6 +1590,7 @@ mod tests {
             inbox_rx,
             send_datagram_rx,
             recv_datagram_tx,
+            Default::default(),
             info_span!("echo-endpoint"),
         );
         let echo_task = tokio::spawn({
@@ -1650,6 +1687,7 @@ mod tests {
             inbox_rx,
             send_datagram_rx,
             datagram_recv_tx.clone(),
+            Default::default(),
             info_span!("actor-under-test"),
         );
 
@@ -1752,6 +1790,7 @@ mod tests {
             inbox_rx,
             send_datagram_rx,
             datagram_recv_tx,
+            Default::default(),
             info_span!("actor-under-test"),
         );
 
@@ -1893,9 +1932,167 @@ mod tests {
         assert!(keep_running, "backoff should complete normally");
     }
 
+    /// Only the status message of the home relay moves the count: not the text that a relay with
+    /// the first protocol version sends, not another status, and not another relay.
+    #[tokio::test]
+    #[traced_test]
+    async fn only_the_status_of_the_home_relay_counts_a_same_id_session() {
+        let url: RelayUrl = "https://relay.invalid".parse().unwrap();
+        let other: RelayUrl = "https://other.invalid".parse().unwrap();
+        let my_relay = HomeRelayWatch::default();
+        let count = my_relay.same_id_sessions();
+        let opts = ActiveRelayActorOptions {
+            url: url.clone(),
+            prio_inbox_: mpsc::channel(1).1,
+            inbox: mpsc::channel(1).1,
+            relay_datagrams_send: mpsc::channel(1).1,
+            relay_datagrams_recv: mpsc::channel(1).0,
+            connection_opts: RelayConnectionOptions {
+                secret_key: SecretKey::from_bytes(&[1u8; 32]),
+                dns_resolver: DnsResolver::new(),
+                proxy_url: None,
+                prefer_ipv6: Arc::new(AtomicBool::new(true)),
+                tls_config: CaTlsConfig::insecure_skip_verify()
+                    .client_config(default_provider())
+                    .expect("infallible"),
+                auth_token: None,
+            },
+            stop_token: CancellationToken::new(),
+            metrics: Default::default(),
+            my_relay: my_relay.clone(),
+        };
+        let mut actor = ActiveRelayActor::new(opts);
+        let mut state = ConnectedRelayState {
+            ping_tracker: PingTracker::default(),
+            endpoints_present: BTreeSet::new(),
+            last_packet_src: None,
+            pong_pending: None,
+            established: true,
+            test_pong: None,
+        };
+        let same_id = || RelayToClientMsg::Status(Status::SameEndpointIdConnected);
+
+        my_relay.set(url, RelayConnectionState::Connected);
+        let text = Status::SameEndpointIdConnected.to_string();
+        actor.handle_relay_msg(RelayToClientMsg::Health { problem: text }, &mut state);
+        actor.handle_relay_msg(RelayToClientMsg::Status(Status::Healthy), &mut state);
+        assert_eq!(count.load(Ordering::Relaxed), 0, "no such status came yet");
+
+        actor.handle_relay_msg(same_id(), &mut state);
+        assert_eq!(count.load(Ordering::Relaxed), 1, "the home relay told it");
+
+        my_relay.set(other, RelayConnectionState::Connected);
+        actor.handle_relay_msg(same_id(), &mut state);
+        assert_eq!(
+            count.load(Ordering::Relaxed),
+            1,
+            "this relay is not the home relay"
+        );
+    }
+
+    /// An endpoint that connects to its home relay again counts nothing: it reads no message on
+    /// the connection that it left. Another endpoint with the same id is counted.
+    #[tokio::test]
+    #[traced_test]
+    async fn a_reconnect_of_the_same_endpoint_is_not_counted() -> Result {
+        /// An [`ActiveRelayActor`] with the channels that keep it running.
+        struct Running {
+            inbox: mpsc::Sender<ActiveRelayMessage>,
+            _prio_inbox: mpsc::Sender<ActiveRelayPrioMessage>,
+            _send: mpsc::Sender<RelaySendItem>,
+            _recv: mpsc::Receiver<RelayRecvDatagram>,
+            _task: AbortOnDropHandle<()>,
+        }
+
+        impl Running {
+            fn start(url: &RelayUrl, my_relay: HomeRelayWatch) -> Self {
+                let (inbox, inbox_rx) = mpsc::channel(16);
+                let (_prio_inbox, prio_inbox_rx) = mpsc::channel(8);
+                let (_send, send_rx) = mpsc::channel(16);
+                let (recv_tx, _recv) = mpsc::channel(16);
+                let _task = start_active_relay_actor(
+                    SecretKey::from_bytes(&[1u8; 32]),
+                    CancellationToken::new(),
+                    url.clone(),
+                    prio_inbox_rx,
+                    inbox_rx,
+                    send_rx,
+                    recv_tx,
+                    my_relay,
+                    info_span!("actor-under-test"),
+                );
+                Self {
+                    inbox,
+                    _prio_inbox,
+                    _send,
+                    _recv,
+                    _task,
+                }
+            }
+
+            /// Waits for a connection from another address than `left`, and for an answer of the
+            /// relay on it. Returns the address.
+            async fn connected(&self, left: Option<SocketAddr>) -> Result<SocketAddr> {
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    loop {
+                        let (tx, rx) = oneshot::channel();
+                        self.inbox
+                            .send(ActiveRelayMessage::GetLocalAddr(tx))
+                            .await
+                            .std_context("ask for the local address")?;
+                        let addr = rx.await.std_context("the local address")?;
+                        if let Some(addr) = addr.filter(|addr| Some(*addr) != left) {
+                            let (tx, rx) = oneshot::channel();
+                            self.inbox
+                                .send(ActiveRelayMessage::PingServer(tx))
+                                .await
+                                .std_context("ping the relay")?;
+                            rx.await.std_context("the answer of the relay")?;
+                            return Ok::<_, Error>(addr);
+                        }
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .std_context("no new connection to the relay")?
+            }
+        }
+
+        let (_relay_map, url, _server) = test_utils::run_relay_server().await?;
+        let my_relay = HomeRelayWatch::default();
+        my_relay.set(url.clone(), RelayConnectionState::Connecting);
+        let count = my_relay.same_id_sessions();
+        let endpoint = Running::start(&url, my_relay);
+
+        let mut addr = endpoint.connected(None).await?;
+        for _ in 0..3 {
+            // No local address is valid, so the actor connects again.
+            endpoint
+                .inbox
+                .send(ActiveRelayMessage::CheckConnection {
+                    local_ips: Vec::new(),
+                })
+                .await
+                .std_context("send check connection msg")?;
+            addr = endpoint.connected(Some(addr)).await?;
+            assert_eq!(count.load(Ordering::Relaxed), 0, "it is the same endpoint");
+        }
+
+        let other = Running::start(&url, HomeRelayWatch::default());
+        other.connected(None).await?;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while count.load(Ordering::Relaxed) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .std_context("the relay did not tell of the other endpoint")?;
+        assert_eq!(count.load(Ordering::Relaxed), 1, "only the other endpoint");
+        Ok(())
+    }
+
     #[test]
     fn test_home_relay_watch_url_guard() {
-        use super::{HomeRelayWatch, RelayConnectionState};
         use crate::endpoint::RelayStatus;
 
         let watch = HomeRelayWatch::default();
@@ -1928,6 +2125,44 @@ mod tests {
         assert_eq!(
             watch.get(),
             Some(RelayStatus::new(b, RelayConnectionState::Connected)),
+        );
+    }
+
+    /// The number of sessions with our id only grows, and only the home relay moves it.
+    #[test]
+    fn the_count_of_same_id_sessions_survives_a_home_change() {
+        let watch = HomeRelayWatch::default();
+        let count = watch.same_id_sessions();
+        let a: RelayUrl = "https://a.example.com".parse().unwrap();
+        let b: RelayUrl = "https://b.example.com".parse().unwrap();
+
+        watch.note_same_id_session(&a);
+        assert_eq!(count.load(Ordering::Relaxed), 0, "there is no home relay");
+
+        watch.set(a.clone(), RelayConnectionState::Connected);
+        watch.note_same_id_session(&a);
+        watch.note_same_id_session(&b);
+        assert_eq!(
+            count.load(Ordering::Relaxed),
+            1,
+            "only the home relay counts"
+        );
+
+        watch.set_status(&a, RelayConnectionState::Disconnected { last_error: None });
+        watch.clear();
+        watch.set(b.clone(), RelayConnectionState::Connected);
+        assert_eq!(
+            count.load(Ordering::Relaxed),
+            1,
+            "a new home relay keeps the count"
+        );
+
+        watch.note_same_id_session(&a);
+        watch.note_same_id_session(&b);
+        assert_eq!(
+            count.load(Ordering::Relaxed),
+            2,
+            "the new home relay counts on"
         );
     }
 }
