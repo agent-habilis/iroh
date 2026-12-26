@@ -1449,6 +1449,9 @@ enum ActorMessage {
     #[cfg(all(test, with_crypto_provider))]
     #[debug("Block(..)")]
     Block(oneshot::Receiver<()>),
+    /// Keep the actor in one step without an await, as a busy host does.
+    #[cfg(all(test, with_crypto_provider))]
+    Stall(Duration),
 }
 
 /// State for polling until a default route is available after a network change.
@@ -1867,6 +1870,8 @@ impl Actor {
             ActorMessage::Block(release) => {
                 release.await.ok();
             }
+            #[cfg(all(test, with_crypto_provider))]
+            ActorMessage::Stall(step) => std::thread::sleep(step),
         }
     }
 
@@ -3085,6 +3090,30 @@ mod tests {
         assert!(
             !logs_contain("tasks didn't finish in time"),
             "the close waited for an actor that was in the middle of a message"
+        );
+        Ok(())
+    }
+
+    // The actor of the socket ends at its next await. On a busy host, that await can come much
+    // later than the close asks for it, and the close must wait for it. Two worker threads: the
+    // step of the actor holds one of them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[traced_test]
+    async fn an_actor_that_is_late_ends_before_the_close_does() -> Result {
+        let ep = Endpoint::builder(presets::Minimal).bind().await?;
+        ep.inner()
+            .anyerr()?
+            .actor_sender
+            .send(super::ActorMessage::Stall(Duration::from_millis(500)))
+            .await
+            .anyerr()?;
+        time::sleep(Duration::from_millis(50)).await;
+
+        ep.close().await;
+
+        assert!(
+            !logs_contain("tasks didn't finish in time"),
+            "the close did not wait for an actor that was late"
         );
         Ok(())
     }
