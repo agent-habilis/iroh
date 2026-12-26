@@ -1477,12 +1477,13 @@ impl Endpoint {
         self.inner.home_relay_status()
     }
 
-    /// Returns how often the home relay served another session with this endpoint id.
+    /// Returns how often the home relay told that another session with this endpoint id connected.
     ///
     /// A relay serves one session for each [`EndpointId`]: the newest one. It tells the session
-    /// that it served before, and each of these messages adds one to this number. An endpoint
-    /// that sees the number grow shares its secret key with another live endpoint on the same
-    /// relay.
+    /// that it served before, and each of these messages adds one to this number. The other
+    /// session can be another endpoint with the same secret key. It can also be a second
+    /// connection of this endpoint to the same server, under another URL. So a number that grows
+    /// is a reason to check, and no proof of another endpoint.
     ///
     /// The number starts at 0 and never gets smaller while the endpoint lives. It stays the same
     /// when the other session ends, and when the home relay changes. A relay that does not send
