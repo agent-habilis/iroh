@@ -1456,9 +1456,11 @@ enum ActorMessage {
     #[cfg(all(test, with_crypto_provider))]
     #[debug("Block(..)")]
     Block(oneshot::Receiver<()>),
-    /// Keep the actor in one step without an await, as a busy host does.
+    /// Keep the actor in one step without an await, as a busy host does. The sender tells that the
+    /// step started.
     #[cfg(all(test, with_crypto_provider))]
-    Stall(Duration),
+    #[debug("Stall(..)")]
+    Stall(oneshot::Sender<()>, Duration),
 }
 
 /// State for polling until a default route is available after a network change.
@@ -1878,7 +1880,10 @@ impl Actor {
                 release.await.ok();
             }
             #[cfg(all(test, with_crypto_provider))]
-            ActorMessage::Stall(step) => std::thread::sleep(step),
+            ActorMessage::Stall(started, step) => {
+                started.send(()).ok();
+                std::thread::sleep(step);
+            }
         }
     }
 
@@ -3101,6 +3106,18 @@ mod tests {
         Ok(())
     }
 
+    /// Puts the socket actor of `ep` in a step that takes `step`, and returns when the step runs.
+    async fn stall_the_actor(ep: &Endpoint, step: Duration) -> Result {
+        let (started, starts) = tokio::sync::oneshot::channel();
+        ep.inner()
+            .anyerr()?
+            .actor_sender
+            .send(super::ActorMessage::Stall(started, step))
+            .await
+            .anyerr()?;
+        starts.await.anyerr()
+    }
+
     // The actor of the socket ends at its next await. On a busy host, that await can come much
     // later than the close asks for it, and the close must wait for it. Two worker threads: the
     // step of the actor holds one of them.
@@ -3108,13 +3125,7 @@ mod tests {
     #[traced_test]
     async fn an_actor_that_is_late_ends_before_the_close_does() -> Result {
         let ep = Endpoint::builder(presets::Minimal).bind().await?;
-        ep.inner()
-            .anyerr()?
-            .actor_sender
-            .send(super::ActorMessage::Stall(Duration::from_millis(500)))
-            .await
-            .anyerr()?;
-        time::sleep(Duration::from_millis(50)).await;
+        stall_the_actor(&ep, Duration::from_millis(500)).await?;
 
         ep.close().await;
 
@@ -3131,14 +3142,7 @@ mod tests {
     #[traced_test]
     async fn an_actor_that_does_not_end_does_not_hold_the_close_back() -> Result {
         let ep = Endpoint::builder(presets::Minimal).bind().await?;
-        let step = super::ACTOR_END_TIMEOUT * 3;
-        ep.inner()
-            .anyerr()?
-            .actor_sender
-            .send(super::ActorMessage::Stall(step))
-            .await
-            .anyerr()?;
-        time::sleep(Duration::from_millis(50)).await;
+        stall_the_actor(&ep, super::ACTOR_END_TIMEOUT * 3).await?;
 
         let started = time::Instant::now();
         ep.close().await;
