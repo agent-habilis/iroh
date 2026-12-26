@@ -1477,6 +1477,24 @@ impl Endpoint {
         self.inner.home_relay_status()
     }
 
+    /// Returns how often the home relay served another session with this endpoint id.
+    ///
+    /// A relay serves one session for each [`EndpointId`]: the newest one. It tells the session
+    /// that it served before, and each of these messages adds one to this number. An endpoint
+    /// that sees the number grow shares its secret key with another live endpoint on the same
+    /// relay.
+    ///
+    /// The number starts at 0 and never gets smaller while the endpoint lives. It stays the same
+    /// when the other session ends, and when the home relay changes. A relay that does not send
+    /// this message leaves it as it is, and so does a relay that is not the home relay.
+    ///
+    /// The number is a hint, not a complete count. The relay can drop this message, and it tells
+    /// only the session that it serves at that moment. So a number that stays the same is no proof
+    /// that no other session exists.
+    pub fn same_id_sessions(&self) -> u64 {
+        self.inner.same_id_sessions()
+    }
+
     /// Returns a [`Watcher`] for any net report runs from this [`Endpoint`].
     ///
     /// <div class="warning">
@@ -2893,6 +2911,60 @@ mod tests {
         client.close().await;
         server.close().await;
         accepting.abort();
+        Ok(())
+    }
+
+    /// The endpoint tells when its relay serves another session of its id, and nothing else of the
+    /// endpoint changes with it.
+    #[tokio::test]
+    #[traced_test]
+    async fn a_same_id_session_is_counted_and_publishes_no_address() -> Result {
+        let (relay_map, _relay_url, _guard) = run_relay_server().await?;
+        let secret_key = SecretKey::from_bytes(&[42u8; 32]);
+        let bind = || async {
+            let endpoint = Endpoint::builder(presets::Minimal)
+                .secret_key(secret_key.clone())
+                .relay_mode(RelayMode::Custom(relay_map.clone()))
+                .ca_tls_config(CaTlsConfig::insecure_skip_verify())
+                .clear_ip_transports()
+                .bind()
+                .await?;
+            endpoint.online().await;
+            Ok::<Endpoint, Error>(endpoint)
+        };
+        let reaches = |endpoint: Endpoint, count: u64| async move {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while endpoint.same_id_sessions() < count {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .std_context("the relay did not tell of the other session")
+        };
+
+        let first = bind().await?;
+        assert_eq!(first.same_id_sessions(), 0, "no other session yet");
+        let mut addr = first.watch_addr();
+        let mut status = first.home_relay_status();
+        let (addr_before, status_before) = (addr.get(), status.get());
+
+        for round in 1..=3 {
+            let other = bind().await?;
+            reaches(first.clone(), round).await?;
+            assert_eq!(other.same_id_sessions(), 0, "the newest session is served");
+            other.close().await;
+            assert_eq!(first.same_id_sessions(), round, "one for each session");
+        }
+
+        assert!(
+            !addr.update(),
+            "the address was published again: {addr_before:?}"
+        );
+        assert!(
+            !status.update(),
+            "the status was published again: {status_before:?}"
+        );
+        first.close().await;
         Ok(())
     }
 
