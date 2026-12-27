@@ -45,6 +45,7 @@ use noq::{
     NetworkChangeHint, TokenStore,
     crypto::rustls::{QuicClientConfig, QuicServerConfig},
 };
+use portable_atomic::AtomicU64;
 use rand::RngExt;
 use rustc_hash::FxHashSet;
 use tokio::sync::{
@@ -383,6 +384,8 @@ pub(crate) struct Socket {
     /// Local addresses
     local_addrs_watch: LocalAddrsWatch,
     home_relay_watch: HomeRelayWatcher,
+    /// How often the home relay told that another session with our endpoint id connected.
+    same_id_sessions: Arc<AtomicU64>,
     /// Currently bound IP addresses of all sockets
     #[cfg(not(wasm_browser))]
     ip_bind_addrs: Vec<SocketAddr>,
@@ -531,6 +534,10 @@ impl Socket {
 
     pub(crate) fn home_relay_status(&self) -> impl Watcher<Value = Vec<RelayStatus>> + use<> {
         self.home_relay_watch.clone()
+    }
+
+    pub(crate) fn same_id_sessions(&self) -> u64 {
+        self.same_id_sessions.load(Ordering::Relaxed)
     }
 
     /// Stores a new set of direct addresses.
@@ -952,8 +959,10 @@ impl EndpointInner {
 
         let ipv6_reported = Arc::new(AtomicBool::new(false));
 
+        let my_relay = HomeRelayWatch::default();
+        let same_id_sessions = my_relay.same_id_sessions();
         let relay_actor_config = RelayActorConfig {
-            my_relay: HomeRelayWatch::default(),
+            my_relay,
             secret_key: secret_key.clone(),
             #[cfg(not(wasm_browser))]
             dns_resolver: dns_resolver.clone(),
@@ -1034,6 +1043,7 @@ impl EndpointInner {
             metrics: metrics.clone(),
             local_addrs_watch: transports.local_addrs_watch(),
             home_relay_watch,
+            same_id_sessions,
             #[cfg(not(wasm_browser))]
             ip_bind_addrs: transports.ip_bind_addrs(),
             tls_config: tls_config.clone(),
