@@ -54,7 +54,7 @@ n0-watcher = "1.0.0"
 # back. Upstream PR: n0-computer/net-tools#203; drop this hunk once it merges.
 #
 # `portmapper` below must move in lockstep — see the note there.
-netwatch = { version = "0.19.1", git = "https://github.com/agent-habilis/net-tools", rev = "4c204aaac9e560dd367950604dafeb8f542d25b6" }
+netwatch = { version = "0.19.1", git = "https://github.com/agent-habilis/net-tools", rev = "0704720ed5636bc5e71ffe1e592101852c16d274" }
 papaya = { version = "0.2.3", default-features = false }
 pin-project = "1"
 portable-atomic = "1"
@@ -72,8 +72,8 @@ portable-atomic = "1"
 # stays on crates.io: the fork takes it from there too, so `noq` and `netwatch` share one copy.
 # Pinned here, not in a `[patch]`, because `[patch]` is not inherited across workspaces. Drop
 # this hunk when upstream takes the change.
-noq = { version = "1.1.0", git = "https://github.com/agent-habilis/noq", rev = "495d6a9de1aca2960a20d775d62f037e697d9f85", default-features = false, features = ["rustls"] }
-noq-proto = { version = "1.1.0", git = "https://github.com/agent-habilis/noq", rev = "495d6a9de1aca2960a20d775d62f037e697d9f85", default-features = false }
+noq = { version = "1.1.0", git = "https://github.com/agent-habilis/noq", rev = "5ae15e836a5078c5cb7b54c2d8a70b70f032fb37", default-features = false, features = ["rustls"] }
+noq-proto = { version = "1.1.0", git = "https://github.com/agent-habilis/noq", rev = "5ae15e836a5078c5cb7b54c2d8a70b70f032fb37", default-features = false }
 noq-udp = { version = "1.1.0", default-features = false }
 rand = "0.10"
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "stream"] }
@@ -112,8 +112,8 @@ hickory-resolver = { version = "0.26.4", default-features = false }
 # comes from the fork puts *two* netwatch crates in one graph — and their types
 # cross the portmapper/iroh boundary, so it fails to compile rather than merely
 # duplicating. Either both move or neither does.
-portmapper = { version = "0.19.1", git = "https://github.com/agent-habilis/net-tools", rev = "4c204aaac9e560dd367950604dafeb8f542d25b6", optional = true, default-features = false }
-noq = { version = "1.1.0", git = "https://github.com/agent-habilis/noq", rev = "495d6a9de1aca2960a20d775d62f037e697d9f85", default-features = false, features = ["runtime-tokio", "rustls"] }
+portmapper = { version = "0.19.1", git = "https://github.com/agent-habilis/net-tools", rev = "0704720ed5636bc5e71ffe1e592101852c16d274", optional = true, default-features = false }
+noq = { version = "1.1.0", git = "https://github.com/agent-habilis/noq", rev = "5ae15e836a5078c5cb7b54c2d8a70b70f032fb37", default-features = false, features = ["runtime-tokio", "rustls"] }
 tokio = { version = "1", features = [
     "io-util",
     "macros",
