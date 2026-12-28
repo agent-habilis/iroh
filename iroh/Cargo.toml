@@ -54,7 +54,7 @@ n0-watcher = "1.0.0"
 # back. Upstream PR: n0-computer/net-tools#203; drop this hunk once it merges.
 #
 # `portmapper` below must move in lockstep — see the note there.
-netwatch = { version = "0.19.1", git = "https://github.com/agent-habilis/net-tools", rev = "3ff0ae09450c950623a220ca5724d685788eba2e" }
+netwatch = { version = "0.19.1", git = "https://github.com/agent-habilis/net-tools", rev = "4a96626b40d6f63f2dbe1418586f285adfa749a7" }
 papaya = { version = "0.2.3", default-features = false }
 pin-project = "1"
 portable-atomic = "1"
@@ -112,7 +112,7 @@ hickory-resolver = { version = "0.26.4", default-features = false }
 # comes from the fork puts *two* netwatch crates in one graph — and their types
 # cross the portmapper/iroh boundary, so it fails to compile rather than merely
 # duplicating. Either both move or neither does.
-portmapper = { version = "0.19.1", git = "https://github.com/agent-habilis/net-tools", rev = "3ff0ae09450c950623a220ca5724d685788eba2e", optional = true, default-features = false }
+portmapper = { version = "0.19.1", git = "https://github.com/agent-habilis/net-tools", rev = "4a96626b40d6f63f2dbe1418586f285adfa749a7", optional = true, default-features = false }
 noq = { version = "1.1.0", git = "https://github.com/agent-habilis/noq", rev = "5ae15e836a5078c5cb7b54c2d8a70b70f032fb37", default-features = false, features = ["runtime-tokio", "rustls"] }
 tokio = { version = "1", features = [
     "io-util",
