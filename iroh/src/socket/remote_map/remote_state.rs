@@ -699,6 +699,10 @@ impl RemoteStateActor {
             NoqPathEvent::Discarded { id, path_stats, .. } => {
                 debug!(%conn_id, path_id = %id, ?path_stats, "path discarded");
             }
+            NoqPathEvent::Idle { id, .. } => {
+                debug!(%conn_id, path_id = %id, "the only path is idle");
+                self.state.open_relay_paths(conn_id, conn_state, &conn);
+            }
             NoqPathEvent::RemoteStatus { .. } | NoqPathEvent::ObservedAddr { .. } => {
                 // Nothing to do for these events.
             }
@@ -1249,6 +1253,28 @@ impl State {
         }
     }
 
+    /// Opens a path to each known relay address of the remote that `conn` has no path to.
+    ///
+    /// The fallback for a connection whose only path is idle. A relay that did not answer when
+    /// its path was opened first can answer now.
+    fn open_relay_paths(
+        &mut self,
+        conn_id: ConnId,
+        conn_state: &ConnectionState,
+        conn: &noq::Connection,
+    ) {
+        let relays: Vec<_> = self
+            .paths
+            .addrs()
+            .filter(|addr| addr.is_relay())
+            .cloned()
+            .collect();
+        for relay in relays {
+            let relay = transports::FourTuple::from_remote(relay);
+            self.open_path_on_conn(conn_id, conn_state, conn, &relay);
+        }
+    }
+
     /// Returns the [`PathStatus`] for `addr`.
     ///
     /// Returns [`PathStatus::Available`] if `addr` is the currently-selected path,
@@ -1459,10 +1485,8 @@ impl ConnectionState {
 
     /// Sets the idle timeout of the open paths of the connection.
     ///
-    /// A path that idles is closed by noq. That is useful only when another path can carry
-    /// the connection. With one open path, noq refuses to close it and logs a warning, and the
-    /// connection idle timeout ends the connection anyway. So the paths have no idle timeout
-    /// while only one is open, and get it back when a second one opens.
+    /// A path that idles is closed by noq if another path can carry the connection. The only
+    /// path stays, and noq tells that it is idle, see [`State::open_relay_paths`].
     fn update_path_idle_timeouts(&mut self, conn: &noq::Connection) {
         let open: Vec<_> = self
             .paths
@@ -1479,14 +1503,12 @@ impl ConnectionState {
             let Some(path) = conn.path(*path_id) else {
                 continue;
             };
-            let timeout = if open.len() <= 1 {
-                None
-            } else if *is_relay {
-                Some(RELAY_PATH_MAX_IDLE_TIMEOUT)
+            let timeout = if *is_relay {
+                RELAY_PATH_MAX_IDLE_TIMEOUT
             } else {
-                Some(self.path_idle_timeout)
+                self.path_idle_timeout
             };
-            let result = path.set_max_idle_timeout(timeout);
+            let result = path.set_max_idle_timeout(Some(timeout));
             debug!(
                 conn_id = %ConnId(conn.stable_id()),
                 %path_id,

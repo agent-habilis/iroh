@@ -348,7 +348,7 @@ mod tests {
     use std::{
         sync::{
             Arc,
-            atomic::{AtomicBool, Ordering},
+            atomic::{AtomicIsize, Ordering},
         },
         time::Duration,
     };
@@ -1080,12 +1080,13 @@ mod tests {
         Ok(())
     }
 
-    /// A transport that sends 1 datagram, then none, and receives nothing.
+    /// A transport that sends `left` more datagrams to `peer`, then none, and then it receives nothing.
     #[derive(Debug, Clone)]
     struct FallsSilent {
         inner: Arc<TestTransport>,
+        peer: CustomAddr,
         // Each sender of the transport counts.
-        sent: Arc<AtomicBool>,
+        left: Arc<AtomicIsize>,
     }
 
     impl CustomSender for FallsSilent {
@@ -1100,7 +1101,7 @@ mod tests {
             src: Option<&CustomAddr>,
             transmit: &Transmit<'_>,
         ) -> Poll<io::Result<()>> {
-            if self.sent.swap(true, Ordering::Relaxed) {
+            if *dst == self.peer && self.left.fetch_sub(1, Ordering::Relaxed) <= 0 {
                 return Poll::Ready(Ok(()));
             }
             self.inner.create_sender().poll_send(cx, dst, src, transmit)
@@ -1124,12 +1125,18 @@ mod tests {
 
         fn poll_recv(
             &mut self,
-            _cx: &mut std::task::Context,
-            _bufs: &mut [io::IoSliceMut<'_>],
-            _metas: &mut [noq_udp::RecvMeta],
-            _recv_infos: &mut [RecvInfo],
+            cx: &mut std::task::Context,
+            bufs: &mut [io::IoSliceMut<'_>],
+            metas: &mut [noq_udp::RecvMeta],
+            recv_infos: &mut [RecvInfo],
         ) -> Poll<io::Result<usize>> {
-            Poll::Pending
+            let mut inner = (*self.inner).clone();
+            loop {
+                let received = std::task::ready!(inner.poll_recv(cx, bufs, metas, recv_infos));
+                if received.is_err() || self.left.load(Ordering::Relaxed) > 0 {
+                    return Poll::Ready(received);
+                }
+            }
         }
     }
 
@@ -1144,7 +1151,8 @@ mod tests {
         let (s1, s2) = (SecretKey::generate(), SecretKey::generate());
         let silent = FallsSilent {
             inner: network.create_transport(s1.public())?,
-            sent: Arc::default(),
+            peer: to_custom_addr(s2.public()),
+            left: Arc::new(AtomicIsize::new(1)),
         };
         let t2 = network.create_transport(s2.public())?;
         let config = |side| {
@@ -1284,6 +1292,74 @@ mod tests {
             conn.paths()
         );
         verify_echo(&conn, b"after the silent ones").await?;
+        conn.close(0u32.into(), b"done");
+        router.shutdown().await.anyerr()?;
+        Ok(())
+    }
+
+    /// A connection whose only path is idle opens a path to its relay, and to no other address.
+    #[tokio::test]
+    #[traced_test]
+    async fn test_an_idle_only_path_opens_the_relay_path() -> Result<()> {
+        let (relay_map, _relay_url, _guard) = run_relay_server().await?;
+        let network = TestNetwork::new();
+        let (s1, s2) = (SecretKey::generate(), SecretKey::generate());
+        let t2 = network.create_transport(s2.public())?;
+        let nobody = SecretKey::generate().public();
+        network.create_transport(nobody)?;
+        let sent_to_nobody = || {
+            let network = network.inner.lock().expect("poisoned");
+            network.channels[&nobody].1.len()
+        };
+        let left = Arc::new(AtomicIsize::new(isize::MAX));
+        let silent = FallsSilent {
+            inner: network.create_transport(s1.public())?,
+            peer: to_custom_addr(s2.public()),
+            left: left.clone(),
+        };
+        let quick = QuicTransportConfig::builder()
+            .default_path_max_idle_timeout(Duration::from_secs(1))
+            .default_path_keep_alive_interval(Duration::from_millis(200))
+            .build();
+        let config = EndpointConfig::default().with_relay(relay_map.clone());
+        let ep1 = Endpoint::builder(presets::Minimal)
+            .secret_key(s1)
+            .relay_mode(RelayMode::Custom(relay_map))
+            .ca_tls_config(crate::tls::CaTlsConfig::insecure_skip_verify())
+            .clear_ip_transports()
+            .add_custom_transport(Arc::new(silent))
+            .transport_config(quick)
+            .bind()
+            .await?;
+        let ep2 = endpoint_builder(s2.clone(), t2, config).bind().await?;
+        ep1.online().await;
+        ep2.online().await;
+        let router = Router::builder(ep2.clone()).accept(ECHO_ALPN, Echo).spawn();
+        let mut addr = mixed_addr(&ep2, s2.public());
+        addr.addrs
+            .insert(TransportAddr::Custom(to_custom_addr(nobody)));
+        let conn = ep1.connect(addr, ECHO_ALPN).await?;
+
+        let relay_path = || conn.paths().iter().find(|p| p.is_relay()).map(|p| p.id());
+        let opened = tokio::time::timeout(Duration::from_secs(5), async {
+            while relay_path().is_none() || !is_custom_selected(&conn) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+        assert!(opened.await.is_ok(), "2 paths, paths: {:?}", conn.paths());
+        let relay = relay_path().and_then(|id| conn.noq_connection().path(id));
+        relay.expect("an open path").close().anyerr()?;
+        // More than the idle timeout, and the path to nobody ends too.
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(relay_path(), None, "the only path is not idle");
+
+        let before = sent_to_nobody();
+        left.store(0, Ordering::Relaxed);
+        let echo = verify_echo(&conn, b"over the relay");
+        let echoed = tokio::time::timeout(Duration::from_secs(10), echo).await;
+        echoed.anyerr()??;
+        assert!(is_relay_selected(&conn), "paths: {:?}", conn.paths());
+        assert_eq!(sent_to_nobody(), before, "only the relay is tried again");
         conn.close(0u32.into(), b"done");
         router.shutdown().await.anyerr()?;
         Ok(())
