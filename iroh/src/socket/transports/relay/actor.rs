@@ -2045,16 +2045,20 @@ mod tests {
         actor.handle_relay_msg(packet(), &mut state);
 
         logs_assert(|lines: &[&str]| {
+            let levels = [" ERROR ", " WARN ", " INFO ", " DEBUG ", " TRACE "];
             let dropped: Vec<_> = lines
                 .iter()
                 .filter(|line| line.contains("Dropping received relay packet"))
-                .map(|line| (line.contains(" WARN "), line.contains("channel closed")))
+                .map(|line| {
+                    let level = levels.into_iter().find(|level| line.contains(level));
+                    (level, line.contains("channel closed"))
+                })
                 .collect();
-            if dropped == [(true, false), (false, true)] {
+            if dropped == [(Some(" WARN "), false), (Some(" DEBUG "), true)] {
                 Ok(())
             } else {
                 Err(format!(
-                    "(a warning, a closed queue) of each dropped packet: {dropped:?}"
+                    "(level, a closed queue) of each dropped packet: {dropped:?}"
                 ))
             }
         });
