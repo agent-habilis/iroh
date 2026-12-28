@@ -2985,7 +2985,7 @@ dependencies = [
 [[package]]
 name = "netwatch"
 version = "0.19.1"
-source = "git+https://github.com/agent-habilis/net-tools?rev=0704720ed5636bc5e71ffe1e592101852c16d274#0704720ed5636bc5e71ffe1e592101852c16d274"
+source = "git+https://github.com/agent-habilis/net-tools?rev=3ff0ae09450c950623a220ca5724d685788eba2e#3ff0ae09450c950623a220ca5724d685788eba2e"
 dependencies = [
  "atomic-waker",
  "bytes",
@@ -3594,7 +3594,7 @@ dependencies = [
 [[package]]
 name = "portmapper"
 version = "0.19.1"
-source = "git+https://github.com/agent-habilis/net-tools?rev=0704720ed5636bc5e71ffe1e592101852c16d274#0704720ed5636bc5e71ffe1e592101852c16d274"
+source = "git+https://github.com/agent-habilis/net-tools?rev=3ff0ae09450c950623a220ca5724d685788eba2e#3ff0ae09450c950623a220ca5724d685788eba2e"
 dependencies = [
  "base64",
  "bytes",
