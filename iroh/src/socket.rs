@@ -45,6 +45,7 @@ use noq::{
     NetworkChangeHint, TokenStore,
     crypto::rustls::{QuicClientConfig, QuicServerConfig},
 };
+use portable_atomic::AtomicU64;
 use rand::RngExt;
 use rustc_hash::FxHashSet;
 use tokio::sync::{
@@ -58,7 +59,7 @@ use transports::{LocalAddrsWatch, Transport, TransportConfig};
 use url::Url;
 
 use self::{
-    remote_map::{RemoteMap, RemoteStateMessage},
+    remote_map::{RemoteMap, RemoteRelays, RemoteStateMessage},
     transports::{RelayActorConfig, Transports},
 };
 #[cfg(not(wasm_browser))]
@@ -128,6 +129,21 @@ pub(crate) const PATH_MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 /// as long as the connection itself.
 pub(crate) const RELAY_PATH_MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How long the close of an endpoint waits for its peers to answer the close of their connections.
+///
+/// An answer takes one round trip, so each peer with a round trip below this value has the time to
+/// answer. No timer sends a close frame again: it goes out again only as the reply to a packet of
+/// the peer. The wait of QUIC itself is three probe timeouts of the slowest path, and that has no
+/// upper bound.
+const CLOSE_ANSWER_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// How long the close of an endpoint waits for the end of its socket actor.
+///
+/// Each await of the actor listens to the close, so the actor ends at its next await. The wait is
+/// the time until the host runs the actor again: 5 ms at the most in 962 closes on a quiet host,
+/// and 92 ms beside 60 processes that each keep a processor busy. The limit is about 10 times that.
+const ACTOR_END_TIMEOUT: Duration = Duration::from_secs(1);
+
 /// Maximum number of concurrent QUIC multipath paths per connection.
 ///
 /// We expect 1 relay path, and then leave space for ~3 IP and custom transport paths.
@@ -188,6 +204,7 @@ pub(crate) struct Options {
     pub(crate) metrics: EndpointMetrics,
     pub(crate) hooks: EndpointHooksList,
     pub(crate) path_selector: Arc<dyn PathSelector>,
+    pub(crate) remote_relays: RemoteRelays,
     pub(crate) portmapper_config: portmapper::PortmapperConfig,
     pub(crate) net_report_config: crate::net_report::NetReportConfig,
 
@@ -367,6 +384,8 @@ pub(crate) struct Socket {
     /// Local addresses
     local_addrs_watch: LocalAddrsWatch,
     home_relay_watch: HomeRelayWatcher,
+    /// How often the home relay told that another session with our endpoint id connected.
+    same_id_sessions: Arc<AtomicU64>,
     /// Currently bound IP addresses of all sockets
     #[cfg(not(wasm_browser))]
     ip_bind_addrs: Vec<SocketAddr>,
@@ -515,6 +534,10 @@ impl Socket {
 
     pub(crate) fn home_relay_status(&self) -> impl Watcher<Value = Vec<RelayStatus>> + use<> {
         self.home_relay_watch.clone()
+    }
+
+    pub(crate) fn same_id_sessions(&self) -> u64 {
+        self.same_id_sessions.load(Ordering::Relaxed)
     }
 
     /// Stores a new set of direct addresses.
@@ -902,6 +925,7 @@ impl EndpointInner {
             metrics,
             hooks,
             path_selector,
+            remote_relays,
             portmapper_config,
             net_report_config,
             static_config,
@@ -935,8 +959,10 @@ impl EndpointInner {
 
         let ipv6_reported = Arc::new(AtomicBool::new(false));
 
+        let my_relay = HomeRelayWatch::default();
+        let same_id_sessions = my_relay.same_id_sessions();
         let relay_actor_config = RelayActorConfig {
-            my_relay: HomeRelayWatch::default(),
+            my_relay,
             secret_key: secret_key.clone(),
             #[cfg(not(wasm_browser))]
             dns_resolver: dns_resolver.clone(),
@@ -994,6 +1020,7 @@ impl EndpointInner {
                 address_lookup.clone(),
                 shutdown_token.child_token(),
                 path_selector,
+                remote_relays,
                 span.clone(),
             )
         };
@@ -1016,6 +1043,7 @@ impl EndpointInner {
             metrics: metrics.clone(),
             local_addrs_watch: transports.local_addrs_watch(),
             home_relay_watch,
+            same_id_sessions,
             #[cfg(not(wasm_browser))]
             ip_bind_addrs: transports.ip_bind_addrs(),
             tls_config: tls_config.clone(),
@@ -1166,7 +1194,7 @@ impl EndpointInner {
         // So before removing this call, please consider carefully.
         // Among other things, this call tries its best to make sure that any queued close frames
         // (e.g. via the call to `endpoint.close(...)` above), are flushed out to the sockets
-        // *and acknowledged* (or time out with the "probe timeout" of usually 3 seconds).
+        // *and acknowledged* (or time out: see `CLOSE_ANSWER_TIMEOUT`).
         // This allows the other endpoints for these connections to be notified to release
         // their resources, or - depending on the protocol - that all data was received.
         // With the current noq API, this is the only way to ensure protocol code can use
@@ -1174,8 +1202,11 @@ impl EndpointInner {
         // If this call is skipped, then connections that protocols close just shortly before the
         // call to `Endpoint::close` will in most cases cause connection time-outs on remote ends.
         trace!("wait_all_draining start");
-        self.noq_endpoint().wait_all_draining().await;
-        trace!("wait_all_draining done");
+        let draining = self.noq_endpoint().wait_all_draining();
+        match time::timeout(CLOSE_ANSWER_TIMEOUT, draining).await {
+            Ok(()) => trace!("wait_all_draining done"),
+            Err(time::Elapsed { .. }) => debug!("a peer did not answer the close in time"),
+        }
 
         // Start cancellation of all actors.
         self.sock.shutdown.at_endpoint_closed.cancel();
@@ -1183,8 +1214,7 @@ impl EndpointInner {
         // MutexGuard is not held across await points
         let task = self.actor_task.lock().expect("poisoned").take();
         if let Some(task) = task {
-            // give the tasks a moment to shutdown cleanly
-            let shutdown_done = time::timeout(Duration::from_millis(100), async move {
+            let shutdown_done = time::timeout(ACTOR_END_TIMEOUT, async move {
                 if let Err(err) = task.await {
                     warn!("unexpected error in task shutdown: {:?}", err);
                 }
@@ -1193,7 +1223,8 @@ impl EndpointInner {
             match shutdown_done {
                 Ok(_) => trace!("tasks finished in time, shutdown complete"),
                 Err(time::Elapsed { .. }) => {
-                    // Dropping the task will abort it
+                    // The drop of the task aborts it. Nothing waits for its end from here on, so
+                    // it can hold its parts for a moment after this function returns.
                     warn!("tasks didn't finish in time, aborting");
                 }
             }
@@ -1435,6 +1466,11 @@ enum ActorMessage {
     #[cfg(all(test, with_crypto_provider))]
     #[debug("Block(..)")]
     Block(oneshot::Receiver<()>),
+    /// Keep the actor in one step without an await, as a busy host does. The sender tells that the
+    /// step started.
+    #[cfg(all(test, with_crypto_provider))]
+    #[debug("Stall(..)")]
+    Stall(oneshot::Sender<()>, Duration),
 }
 
 /// State for polling until a default route is available after a network change.
@@ -1853,6 +1889,11 @@ impl Actor {
             ActorMessage::Block(release) => {
                 release.await.ok();
             }
+            #[cfg(all(test, with_crypto_provider))]
+            ActorMessage::Stall(started, step) => {
+                started.send(()).ok();
+                std::thread::sleep(step);
+            }
         }
     }
 
@@ -2235,6 +2276,7 @@ mod tests {
             metrics: Default::default(),
             hooks: Default::default(),
             path_selector: Arc::new(BiasedRttPathSelector::default()),
+            remote_relays: Default::default(),
             portmapper_config: Default::default(),
             net_report_config: Default::default(),
             static_config,
@@ -2651,6 +2693,7 @@ mod tests {
             metrics: Default::default(),
             hooks: Default::default(),
             path_selector: Arc::new(BiasedRttPathSelector::default()),
+            remote_relays: Default::default(),
             portmapper_config: Default::default(),
             net_report_config: Default::default(),
             static_config,
@@ -3070,6 +3113,127 @@ mod tests {
             !logs_contain("tasks didn't finish in time"),
             "the close waited for an actor that was in the middle of a message"
         );
+        Ok(())
+    }
+
+    /// Puts the socket actor of `ep` in a step that takes `step`, and returns when the step runs.
+    async fn stall_the_actor(ep: &Endpoint, step: Duration) -> Result {
+        let (started, starts) = tokio::sync::oneshot::channel();
+        ep.inner()
+            .anyerr()?
+            .actor_sender
+            .send(super::ActorMessage::Stall(started, step))
+            .await
+            .anyerr()?;
+        starts.await.anyerr()
+    }
+
+    // The actor of the socket ends at its next await. On a busy host, that await can come much
+    // later than the close asks for it, and the close must wait for it. Two worker threads: the
+    // step of the actor holds one of them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[traced_test]
+    async fn an_actor_that_is_late_ends_before_the_close_does() -> Result {
+        let ep = Endpoint::builder(presets::Minimal).bind().await?;
+        stall_the_actor(&ep, Duration::from_millis(500)).await?;
+
+        ep.close().await;
+
+        assert!(
+            !logs_contain("tasks didn't finish in time"),
+            "the close did not wait for an actor that was late"
+        );
+        Ok(())
+    }
+
+    // An actor that never comes to its next await must not hold the close. The close ends its wait
+    // at the limit and says so.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[traced_test]
+    async fn an_actor_that_does_not_end_does_not_hold_the_close_back() -> Result {
+        let ep = Endpoint::builder(presets::Minimal).bind().await?;
+        stall_the_actor(&ep, super::ACTOR_END_TIMEOUT * 3).await?;
+
+        let started = time::Instant::now();
+        ep.close().await;
+        let took = started.elapsed();
+
+        assert!(
+            took < super::ACTOR_END_TIMEOUT * 2,
+            "the close took {took:?}"
+        );
+        assert!(
+            logs_contain("tasks didn't finish in time"),
+            "the close said nothing about an actor that did not end"
+        );
+        Ok(())
+    }
+
+    // A peer that is gone does not answer the close, so the close must not take longer than the
+    // time that a peer gets for its answer. It still ends everything: no connection keeps the
+    // socket, and the port is free after it. netwatch closes a dropped socket on a blocking
+    // thread, so the port comes back a moment late: 235 ms at the most in 400 closes, and the
+    // limit here is about 4 times that.
+    #[tokio::test]
+    #[traced_test]
+    async fn a_peer_that_never_answers_does_not_hold_the_close_back() -> Result {
+        let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.anyerr()?;
+        let ep = Endpoint::builder(presets::Minimal)
+            .clear_ip_transports()
+            .bind_addr("127.0.0.1:0")
+            .anyerr()?
+            .bind()
+            .await?;
+        let bound = ep.bound_sockets()[0];
+        let remote = EndpointAddr::new(SecretKey::generate().public())
+            .with_ip_addr(silent.local_addr().anyerr()?);
+        let dial = tokio::spawn({
+            let ep = ep.clone();
+            async move { ep.connect(remote, b"test").await }
+        });
+        let mut datagram = [0u8; 2048];
+        silent.recv_from(&mut datagram).await.anyerr()?;
+
+        info!("the close starts");
+        let started = time::Instant::now();
+        ep.close().await;
+        let took = started.elapsed();
+
+        assert!(
+            took < super::CLOSE_ANSWER_TIMEOUT + Duration::from_secs(1),
+            "the close took {took:?}"
+        );
+        assert!(
+            dial.await.anyerr()?.is_err(),
+            "nobody answered the dial, so it cannot connect"
+        );
+        drop(ep);
+        let port_is_free = async {
+            while tokio::net::UdpSocket::bind(bound).await.is_err() {
+                time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        assert!(
+            time::timeout(Duration::from_secs(1), port_is_free)
+                .await
+                .is_ok(),
+            "the port {bound} is not free after the close"
+        );
+        // A platform can warn while the endpoint binds, so only the lines since the close count.
+        logs_assert(|lines: &[&str]| {
+            let start = lines
+                .iter()
+                .position(|line| line.contains("the close starts"))
+                .ok_or("the log has no line of the start of the close")?;
+            let warned = lines[start..]
+                .iter()
+                .find(|line| line.contains(" WARN ") || line.contains(" ERROR "));
+            warned.map_or(Ok(()), |line| {
+                Err(format!(
+                    "a close that stops to wait is a normal end, but it wrote: {line}"
+                ))
+            })
+        });
         Ok(())
     }
 

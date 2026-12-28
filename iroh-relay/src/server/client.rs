@@ -275,7 +275,7 @@ pub enum RunError {
 pub(super) fn client_went_away(error: &impl n0_error::StackError) -> bool {
     use std::io::ErrorKind;
 
-    use n0_error::{AnyError, StackError as _};
+    use n0_error::AnyError;
 
     use crate::protos::handshake;
 

@@ -529,7 +529,7 @@ pub(crate) mod pkarr_dns_state {
         let name = format!("{IROH_TXT_NAME}.{}.{origin}", endpoint_id.to_z32());
         let name = rr::Name::from_utf8(name).expect("invalid name");
         txt_strings.into_iter().map(move |s| {
-            let txt = rr::rdata::TXT::new(vec![s]);
+            let txt = rr::rdata::TXT::try_from(s).expect("valid TXT");
             let rdata = rr::RData::TXT(txt);
             rr::Record::from_rdata(name.clone(), ttl, rdata)
         })

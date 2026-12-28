@@ -4,6 +4,7 @@ use std::{
     hash::Hash,
     sync::Arc,
     task::{Context, Poll, Waker, ready},
+    time::Duration,
 };
 
 use iroh_base::{CustomAddr, EndpointAddr, EndpointId, RelayUrl};
@@ -13,7 +14,6 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use tracing::{Span, error, trace};
 
-pub(crate) use self::remote_state::PathStateReceiver;
 use self::remote_state::RemoteStateActor;
 pub(super) use self::remote_state::RemoteStateMessage;
 pub use self::remote_state::{
@@ -28,6 +28,7 @@ pub use self::remote_state::{
 pub(crate) use self::remote_state::{
     PathSelection, PathSelectionContext, PathSelectionData, PathSelector,
 };
+pub(crate) use self::{remote_relays::RemoteRelays, remote_state::PathStateReceiver};
 use super::{
     DirectAddr, Metrics as SocketMetrics,
     mapped_addrs::{
@@ -40,6 +41,7 @@ use crate::{
     socket::concurrent_read_map::{ConcurrentReadMap, ReadOnlyMap},
 };
 
+mod remote_relays;
 mod remote_state;
 
 // TODO: use this
@@ -121,6 +123,10 @@ pub(super) fn to_transport_addr(
     }
 }
 
+/// How long a relay mapped addr of a remote with no actor stays after its last use. It is
+/// longer than a handshake can take.
+const RETIRED_RELAY_ADDR_GRACE: Duration = Duration::from_secs(60);
+
 /// Stores the state required for starting and cleaning up the `RemoteStateActor`s.
 ///
 /// When this is dropped, this will abort all tasks.
@@ -147,6 +153,8 @@ struct Tasks {
     poll_cleanup_waker: Option<Waker>,
     /// The path selector used by all [`RemoteStateActor`]s spawned by this map.
     path_selector: Arc<dyn PathSelector>,
+    /// The relays that an address of a remote can name.
+    remote_relays: RemoteRelays,
     /// The tracing span for this endpoint, to be used as parent span for `RemoteStateActor` tasks.
     span: Span,
 }
@@ -159,6 +167,7 @@ impl RemoteMap {
         address_lookup: address_lookup::AddressLookupServices,
         shutdown_token: CancellationToken,
         path_selector: Arc<dyn PathSelector>,
+        remote_relays: RemoteRelays,
         span: Span,
     ) -> Self {
         Self {
@@ -172,6 +181,7 @@ impl RemoteMap {
                 tasks: Default::default(),
                 poll_cleanup_waker: None,
                 path_selector,
+                remote_relays,
                 span,
             },
         }
@@ -234,14 +244,13 @@ impl RemoteMap {
         leftover_msgs: Vec<RemoteStateMessage>,
     ) -> bool {
         if leftover_msgs.is_empty() {
-            // the actor shut down cleanly — also evict the cached mapped addrs
-            // so they don't accumulate per remote ever seen
-            // (n0-computer/iroh#4294).
+            // The actor shut down cleanly: free its mapped addrs. A relay mapped addr is only
+            // retired: a handshake of this remote can hold it now.
             self.senders.remove(&remote_id);
             self.mapped_addrs.endpoint_addrs.remove(&remote_id);
             self.mapped_addrs
                 .relay_addrs
-                .retain(|key, _| key.1 != remote_id);
+                .retire(|key| key.1 == remote_id, RETIRED_RELAY_ADDR_GRACE);
             trace!(%remote_id, "cleaned up RemoteStateActor");
             true
         } else {
@@ -335,6 +344,7 @@ impl Tasks {
         initial_msgs: Vec<RemoteStateMessage>,
         mapped_addrs: &MappedAddrs,
     ) -> mpsc::Sender<RemoteStateMessage> {
+        mapped_addrs.relay_addrs.revive(|key| key.1 == eid);
         // Ensure there is a RemoteMappedAddr for this EndpointId.
         mapped_addrs.endpoint_addrs.get(&eid);
         let sender = RemoteStateActor::new(
@@ -345,6 +355,7 @@ impl Tasks {
             self.metrics.clone(),
             self.address_lookup.clone(),
             self.path_selector.clone(),
+            self.remote_relays.clone(),
         )
         .start(
             initial_msgs,
@@ -388,7 +399,7 @@ pub(crate) enum Source {
 
 #[cfg(test)]
 mod tests {
-    use std::{net::SocketAddr, time::Duration};
+    use std::net::SocketAddr;
 
     use iroh_base::{SecretKey, TransportAddr};
     use n0_future::future::now_or_never;
@@ -411,10 +422,59 @@ mod tests {
             address_lookup::AddressLookupServices::default(),
             shutdown_token.clone(),
             Arc::new(BiasedRttPathSelector::default()),
+            RemoteRelays::default(),
             Span::none(),
         );
         let guards = (watchable, shutdown_token.clone().drop_guard());
         (remote_map, shutdown_token, guards)
+    }
+
+    /// Starts the actor of `eid`, waits until it ends idle, and cleans it up.
+    async fn run_actor_to_its_end(remote_map: &mut RemoteMap, eid: EndpointId) {
+        let (tx, rx) = oneshot::channel();
+        let ip = TransportAddr::Ip(SocketAddr::from(([127, 0, 0, 1], 1234)));
+        remote_map
+            .resolve_remote(EndpointAddr::from_parts(eid, [ip]), tx)
+            .await;
+        rx.await.expect("resolve response").expect("resolve");
+        assert_eq!(remote_map.cleanup().await, eid);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_relay_mapped_addr_of_an_ended_actor_is_freed_after_the_grace() {
+        let (mut remote_map, _shutdown_token, _guards) = make_remote_map();
+        let [remote, other] = [3, 4].map(|seed| SecretKey::from_bytes(&[seed; 32]).public());
+        let relay_url: RelayUrl = "https://relay.example.invalid".parse().unwrap();
+        let relay_addrs = remote_map.mapped_addrs.relay_addrs.clone();
+        let addr = relay_addrs.get(&(relay_url, remote));
+        run_actor_to_its_end(&mut remote_map, remote).await;
+
+        // The end of a later actor drops the entries whose grace is over.
+        run_actor_to_its_end(&mut remote_map, other).await;
+
+        assert_eq!(relay_addrs.lookup(&addr), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_relay_mapped_addr_of_a_late_handshake_outlives_the_actor() {
+        let (mut remote_map, _shutdown_token, _guards) = make_remote_map();
+        let remote = SecretKey::from_bytes(&[3u8; 32]).public();
+        let relay_url: RelayUrl = "https://relay.example.invalid".parse().unwrap();
+        let key = (relay_url, remote);
+        let relay_addrs = remote_map.mapped_addrs.relay_addrs.clone();
+
+        let datagram = async {
+            tokio::time::sleep(Duration::from_secs(59)).await;
+            relay_addrs.get(&key)
+        };
+        let ((), addr) = tokio::join!(run_actor_to_its_end(&mut remote_map, remote), datagram);
+
+        assert_eq!(
+            relay_addrs.lookup(&addr),
+            Some(key.clone()),
+            "the reply to the handshake has no destination"
+        );
+        assert_eq!(relay_addrs.get(&key), addr);
     }
 
     /// Regression test: No new RemoteStateActors may be started before

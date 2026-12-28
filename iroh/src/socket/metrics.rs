@@ -33,6 +33,9 @@ pub struct Metrics {
     /// [`Self::recv_datagrams`] for the datagram count.
     pub recv_gro_datagrams: Counter,
 
+    /// Number of times an address of a remote named a relay that is not in the list of the endpoint.
+    pub remote_relays_refused: Counter,
+
     /// Number of times the home relay changed to a different relay.
     ///
     /// This includes the initial assignment from no home relay to a home relay.

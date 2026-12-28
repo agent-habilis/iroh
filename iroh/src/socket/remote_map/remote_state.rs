@@ -28,7 +28,7 @@ pub use self::{
     path_watcher::{Path, PathEvent, PathEventStream, PathList, PathListIter, PathListStream},
     remote_info::{RemoteInfo, TransportAddrInfo, TransportAddrUsage},
 };
-use super::Source;
+use super::{RemoteRelays, Source};
 use crate::{
     address_lookup::{AddressLookupFailed, AddressLookupServices, Item as AddressLookupItem},
     endpoint::DirectAddr,
@@ -168,6 +168,8 @@ struct State {
 
     /// The path selector used to pick the preferred path among the candidates.
     path_selector: Arc<dyn PathSelector>,
+    /// The relays that an address of the remote can name.
+    remote_relays: RemoteRelays,
 }
 
 impl RemoteStateActor {
@@ -180,6 +182,7 @@ impl RemoteStateActor {
         metrics: Arc<SocketMetrics>,
         address_lookup: AddressLookupServices,
         path_selector: Arc<dyn PathSelector>,
+        remote_relays: RemoteRelays,
     ) -> Self {
         Self {
             connections: FxHashMap::default(),
@@ -201,6 +204,7 @@ impl RemoteStateActor {
                 pending_open_paths: VecDeque::new(),
                 address_lookup_stream: None,
                 path_selector,
+                remote_relays,
             },
         }
     }
@@ -318,6 +322,7 @@ impl RemoteStateActor {
                 _ = &mut scheduled_path_open => {
                     trace!("triggering scheduled path_open");
                     self.state.scheduled_open_path = None;
+                    retain_known(&mut self.state.pending_open_paths, &self.state.paths);
                     let mut addrs = std::mem::take(&mut self.state.pending_open_paths);
                     while let Some(addr) = addrs.pop_front() {
                         self.open_path_on_all_conns(&addr);
@@ -482,6 +487,16 @@ impl RemoteStateActor {
 
     /// Handles [`RemoteStateMessage::RemoveAddrs`].
     fn handle_msg_remove_addrs(&mut self, addrs: BTreeSet<TransportAddr>, tx: oneshot::Sender<()>) {
+        // The table has a relay of the list by the URL of the list, and the relay of a connection by
+        // its own. The list is no filter here.
+        let as_in_table = |addr| match addr {
+            TransportAddr::Relay(named) => {
+                let listed = self.state.remote_relays.find(&named);
+                TransportAddr::Relay(listed.unwrap_or(named))
+            }
+            addr => addr,
+        };
+        let addrs = addrs.into_iter().map(as_in_table);
         let addrs: Vec<_> = to_transports_addr(self.state.endpoint_id, addrs).collect();
         for addr in &addrs {
             self.state.paths.remove(addr);
@@ -917,16 +932,36 @@ impl State {
         }
     }
 
+    /// The addresses that the caller or Address Lookup names for the remote, as the table has them.
+    ///
+    /// An address that names a relay which is not in [`Self::remote_relays`] is left out. The path
+    /// of a connection does not come through here: no address names it.
+    fn named_addrs(&self, addrs: impl IntoIterator<Item = TransportAddr>) -> Vec<transports::Addr> {
+        let known = |addr| match addr {
+            TransportAddr::Relay(named) => {
+                let relay = self.remote_relays.find(&named);
+                if relay.is_none() {
+                    self.metrics.remote_relays_refused.inc();
+                    debug!(remote = %self.endpoint_id.fmt_short(), relay = %named, "relay refused: not in the list of this endpoint");
+                }
+                relay.map(TransportAddr::Relay)
+            }
+            addr => Some(addr),
+        };
+        to_transports_addr(self.endpoint_id, addrs.into_iter().filter_map(known)).collect()
+    }
+
     /// Handles [`RemoteStateMessage::ResolveRemote`].
     fn handle_msg_resolve_remote(
         &mut self,
         addrs: BTreeSet<TransportAddr>,
         tx: oneshot::Sender<Result<(), AddressLookupFailed>>,
     ) {
-        let addrs: Vec<_> = to_transports_addr(self.endpoint_id, addrs).collect();
+        let addrs = self.named_addrs(addrs);
         // habilis-network patch (Initial fan-out, part 3): see `schedule_open_learned_paths`.
+        self.paths
+            .insert_multiple(addrs.iter().cloned(), Source::App);
         self.schedule_open_learned_paths(addrs.iter());
-        self.paths.insert_multiple(addrs.into_iter(), Source::App);
         self.paths.resolve_remote(tx);
         // Start Address Lookup if we have no selected path.
         self.trigger_address_lookup();
@@ -999,13 +1034,11 @@ impl State {
                     let source = Source::AddressLookup {
                         name: item.provenance().to_string(),
                     };
-                    let addrs: Vec<_> =
-                        to_transports_addr(self.endpoint_id, item.into_endpoint_addr().addrs)
-                            .collect();
+                    let addrs = self.named_addrs(item.into_endpoint_addr().addrs);
                     // habilis-network patch (Initial fan-out, part 3): see
                     // `schedule_open_learned_paths`.
+                    self.paths.insert_multiple(addrs.iter().cloned(), source);
                     self.schedule_open_learned_paths(addrs.iter());
-                    self.paths.insert_multiple(addrs.into_iter(), source);
                 }
             }
         }
@@ -1210,6 +1243,7 @@ impl State {
             self.pending_open_paths.push_back(four_tuple);
             queued = true;
         }
+        retain_known(&mut self.pending_open_paths, &self.paths);
         if queued && self.scheduled_open_path.is_none() {
             self.scheduled_open_path = Some(Instant::now());
         }
@@ -1738,6 +1772,15 @@ fn to_transports_addr(
     })
 }
 
+/// Drops the queued addresses that are not in the table of the remote any more.
+///
+/// An address can leave the table while it is in the queue: the caller took it out, or the remote
+/// has more addresses than the table keeps. No path is opened to it, and the queue is never longer
+/// than the table.
+fn retain_known(queue: &mut VecDeque<transports::FourTuple>, paths: &RemotePathState) {
+    queue.retain(|path| paths.contains(&path.remote()));
+}
+
 /// Queues `open_addr` to be opened again on the next scheduled attempt, unless it is queued.
 ///
 /// The attempt opens each queued address on every connection of the remote, and each
@@ -1871,6 +1914,20 @@ mod tests {
         assert!(!left_ip(None, &relay), "nothing before");
         assert!(!left_ip(Some(&relay), &ip), "relay to IP");
         assert!(!left_ip(Some(&relay), &relay), "no move");
+    }
+
+    #[test]
+    fn a_queued_address_that_left_the_table_is_dropped() {
+        let addr = |port| transports::Addr::Ip(SocketAddr::from((Ipv4Addr::LOCALHOST, port)));
+        let path = |port| transports::FourTuple::from_remote(addr(port));
+        let mut paths = RemotePathState::new(Default::default());
+        paths.insert_multiple([addr(1), addr(2), addr(3)].into_iter(), Source::App);
+        let mut queue = VecDeque::from([path(1), path(2), path(3)]);
+        paths.remove(&addr(2));
+
+        retain_known(&mut queue, &paths);
+
+        assert_eq!(queue, [path(1), path(3)]);
     }
 
     // A connection with no free path id queues the address for a later attempt. The
