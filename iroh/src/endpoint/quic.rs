@@ -147,10 +147,9 @@ impl QuicTransportConfig {
         self.0.clone()
     }
 
-    /// The idle timeout that iroh sets on the paths of a connection once it has more than one.
+    /// The idle timeout that iroh sets on the open paths of a connection that has more than one.
     ///
-    /// iroh sets it on the paths, and not in the config of noq: noq would start the timer in
-    /// the handshake, where it cannot close a path.
+    /// The config of noq has it too, for the paths that are not open yet.
     pub(crate) fn path_idle_timeout(&self) -> Duration {
         self.1
     }
@@ -170,7 +169,8 @@ impl QuicTransportConfigBuilder {
     }
 
     /// Builds a [`QuicTransportConfig`] from the builder.
-    pub fn build(self) -> QuicTransportConfig {
+    pub fn build(mut self) -> QuicTransportConfig {
+        self.0.default_path_max_idle_timeout(Some(self.1));
         QuicTransportConfig(Arc::new(self.0), self.1)
     }
 
@@ -494,9 +494,9 @@ impl QuicTransportConfigBuilder {
     /// interact with the [`QuicTransportConfigBuilder::max_idle_timeout`], if the last path is
     /// abandoned the entire connection will be closed.
     ///
-    /// iroh sets the timeout on the paths of a connection after the handshake, and only while
-    /// the connection has more than one open path. A connection with one path is ended by the
-    /// connection idle timeout.
+    /// A path that does not open is abandoned after this time too. The timeout applies to the
+    /// open paths of a connection only while it has more than one. A connection with one path is
+    /// ended by the connection idle timeout.
     ///
     /// Note: values higher than `PATH_MAX_IDLE_TIMEOUT` (15 seconds) are clamped and a warning is logged.
     pub fn default_path_max_idle_timeout(mut self, timeout: Duration) -> Self {
