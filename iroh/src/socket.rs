@@ -3087,6 +3087,98 @@ mod tests {
         Ok(())
     }
 
+    // With no IP transport the relay is the only one that the socket can poll. Once it is
+    // skipped, a poll of the drained socket has no transport left, and none of them failed.
+    #[tokio::test]
+    #[traced_test]
+    async fn a_drained_relay_only_socket_does_not_report_failed_transports() -> Result {
+        use crate::{RelayMode, test_utils::run_relay_server};
+
+        let (relay_map, _relay_url, _guard) = run_relay_server().await?;
+        let bind = |relay_only: bool| {
+            let relay_map = relay_map.clone();
+            async move {
+                let mut builder = Endpoint::builder(presets::Minimal);
+                if relay_only {
+                    builder = builder.clear_ip_transports();
+                }
+                let ep = builder
+                    .relay_mode(RelayMode::Custom(relay_map))
+                    .alpns(vec![ALPN.to_vec()])
+                    .ca_tls_config(CaTlsConfig::insecure_skip_verify())
+                    .bind()
+                    .await?;
+                ep.online().await;
+                Ok::<_, n0_error::AnyError>(ep)
+            }
+        };
+        let (closing, sender) = (bind(true).await?, bind(false).await?);
+        let (received_tx, received) = tokio::sync::oneshot::channel();
+        let accepting = tokio::spawn({
+            let closing = closing.clone();
+            async move {
+                let incoming = closing.accept().await.expect("the endpoint is open");
+                let conn = incoming.await.expect("a connection");
+                conn.read_datagram().await.expect("a datagram");
+                received_tx.send(()).ok();
+                std::future::pending::<()>().await;
+            }
+        });
+        let full = closing.addr();
+        let relay_only = EndpointAddr::new(full.id).with_addrs(
+            full.relay_urls()
+                .map(|url| TransportAddr::Relay(url.clone()))
+                .collect::<Vec<_>>(),
+        );
+        let conn = sender.connect(relay_only, ALPN).await?;
+        let sending = tokio::spawn(async move {
+            while conn
+                .send_datagram(bytes::Bytes::from_static(&[7; 200]))
+                .is_ok()
+            {
+                time::sleep(Duration::from_millis(1)).await;
+            }
+        });
+        received.await.anyerr()?;
+
+        // The drain is done: the socket does the next step of `close` and stays there.
+        closing
+            .inner()
+            .anyerr()?
+            .shutdown
+            .at_endpoint_closed
+            .cancel();
+        // The relay actor logs this line once its relays are closed, right before it stops and
+        // drops the queue. From then on, each datagram of the sender wakes the driver.
+        time::timeout(Duration::from_secs(5), async {
+            while !logs_contain("0 active relay conns") {
+                time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .anyerr()?;
+        let sent_before = sender.socket_metrics().send_relay.get();
+        time::sleep(Duration::from_millis(200)).await;
+
+        assert!(
+            sender.socket_metrics().send_relay.get() > sent_before,
+            "the sender sent no datagram in the window, so the test proves nothing"
+        );
+        assert!(
+            !logs_contain("relay_recv_channel closed"),
+            "the relay transport was polled after its queue closed"
+        );
+        assert!(
+            !logs_contain("All transports failed to receive"),
+            "the drained socket reported its transports as failed"
+        );
+        sending.abort();
+        accepting.abort();
+        closing.close().await;
+        sender.close().await;
+        Ok(())
+    }
+
     // An endpoint with a relay and no IP transport has nothing else that wakes its driver while
     // it closes. The close must still send the close frame to the peer, end without a warning,
     // and take no more time than before.
