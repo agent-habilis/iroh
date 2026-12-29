@@ -155,6 +155,10 @@ struct ActiveRelayActor {
     /// last datagram sent to the relay, received datagrams will trigger QUIC ACKs which is
     /// sufficient to keep active connections open.
     inactive_timeout: Pin<Box<time::Sleep>>,
+    /// Ticks when the datagrams that wait for a relay server that is away are stale.
+    ///
+    /// It goes on over each dial and each back-off, and starts again when a connection ends.
+    undeliverable_flush: time::Interval,
     /// Token indicating the [`ActiveRelayActor`] should stop.
     stop_token: CancellationToken,
     metrics: Arc<SocketMetrics>,
@@ -263,6 +267,14 @@ enum DialError {
     Connect { source: ConnectError },
 }
 
+/// Why a relay actor stops waiting for its next dial.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BackoffEnd {
+    Elapsed,
+    NetworkChanged,
+    Shutdown,
+}
+
 impl ActiveRelayActor {
     fn new(opts: ActiveRelayActorOptions) -> Self {
         let ActiveRelayActorOptions {
@@ -277,6 +289,9 @@ impl ActiveRelayActor {
             my_relay,
         } = opts;
         let relay_client_builder = Self::create_relay_builder(url.clone(), connection_opts);
+        let mut undeliverable_flush = time::interval(UNDELIVERABLE_DATAGRAM_TIMEOUT);
+        undeliverable_flush.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        undeliverable_flush.reset(); // Skip the immediate interval
         ActiveRelayActor {
             prio_inbox,
             inbox,
@@ -286,6 +301,7 @@ impl ActiveRelayActor {
             relay_client_builder,
             is_home_relay: false,
             inactive_timeout: Box::pin(time::sleep(RELAY_INACTIVE_CLEANUP_TIME)),
+            undeliverable_flush,
             stop_token,
             metrics,
             my_relay,
@@ -344,8 +360,11 @@ impl ActiveRelayActor {
                     break;
                 };
                 debug!("retry in {delay:?}");
-                if !self.sleep_backoff(delay).await {
-                    break;
+                match self.sleep_backoff(delay).await {
+                    BackoffEnd::Elapsed => {}
+                    // The dials that failed say nothing about the new network.
+                    BackoffEnd::NetworkChanged => backoff = Self::build_backoff(),
+                    BackoffEnd::Shutdown => break,
                 }
             } else {
                 // If the relay connection remained established long enough so that we received a pong
@@ -356,16 +375,17 @@ impl ActiveRelayActor {
         debug!("exiting");
     }
 
-    /// Waits out a reconnect backoff delay while still answering priority messages.
+    /// Waits out a reconnect backoff delay, or until the local network changes.
+    ///
+    /// The actor serves its inboxes and drops stale datagrams in that time, so that nobody
+    /// who sends to it waits for the relay server.
     ///
     /// Other active relays may query [`ActiveRelayPrioMessage::HasEndpointRoute`] on this
     /// relay while it is backing off, e.g. when [`RelayActor`] is looking for an existing
     /// relay connection to an endpoint. Answering immediately (with `false`, since a
     /// disconnected relay cannot have an endpoint route) keeps that lookup from stalling
     /// for however long is left of this relay's own unrelated backoff.
-    ///
-    /// Returns `false` if the actor should shut down instead of retrying.
-    async fn sleep_backoff(&mut self, delay: Duration) -> bool {
+    async fn sleep_backoff(&mut self, delay: Duration) -> BackoffEnd {
         let sleep = time::sleep(delay);
         tokio::pin!(sleep);
         loop {
@@ -373,12 +393,12 @@ impl ActiveRelayActor {
                 biased;
                 _ = self.stop_token.cancelled() => {
                     debug!("Shutdown.");
-                    return false;
+                    return BackoffEnd::Shutdown;
                 }
                 msg = self.prio_inbox.recv() => {
                     let Some(msg) = msg else {
                         warn!("Priority inbox closed, shutdown.");
-                        return false;
+                        return BackoffEnd::Shutdown;
                     };
                     match msg {
                         ActiveRelayPrioMessage::HasEndpointRoute(_peer, sender) => {
@@ -386,7 +406,46 @@ impl ActiveRelayActor {
                         }
                     }
                 }
-                _ = &mut sleep => return true,
+                msg = self.inbox.recv() => {
+                    let Some(msg) = msg else {
+                        debug!("Inbox closed, shutdown.");
+                        return BackoffEnd::Shutdown;
+                    };
+                    match msg {
+                        ActiveRelayMessage::SetHomeRelay(is_home) => {
+                            self.set_home_relay(is_home);
+                        }
+                        ActiveRelayMessage::CheckConnection { .. } => {
+                            return BackoffEnd::NetworkChanged;
+                        }
+                        #[cfg(test)]
+                        ActiveRelayMessage::GetLocalAddr(sender) => {
+                            sender.send(None).ok();
+                        }
+                        #[cfg(test)]
+                        ActiveRelayMessage::PingServer(sender) => {
+                            drop(sender);
+                        }
+                    }
+                }
+                _ = self.undeliverable_flush.tick() => {
+                    self.drop_undeliverable();
+                }
+                _ = &mut sleep => return BackoffEnd::Elapsed,
+            }
+        }
+    }
+
+    /// Drops the datagrams that wait for the relay server, so that the queue is not full of stale ones.
+    fn drop_undeliverable(&mut self) {
+        let mut logged = false;
+        while self.relay_datagrams_send.try_recv().is_ok() {
+            if !logged {
+                debug!(
+                    ?UNDELIVERABLE_DATAGRAM_TIMEOUT,
+                    "Dropping datagrams to send."
+                );
+                logged = true;
             }
         }
     }
@@ -415,9 +474,12 @@ impl ActiveRelayActor {
         };
         self.my_relay
             .set_status(&self.url, RelayConnectionState::Connected);
-        self.run_connected(client)
+        let ended = self
+            .run_connected(client)
             .instrument(info_span!("connected"))
-            .await
+            .await;
+        self.undeliverable_flush.reset();
+        ended
     }
 
     fn reset_inactive_timeout(&mut self) {
@@ -451,10 +513,6 @@ impl ActiveRelayActor {
         // is not an ideal mechanism, an alternative approach would be to use
         // e.g. ConcurrentQueue with force_push, though now you might still send very stale
         // packets when eventually connected.  So perhaps this is a reasonable compromise.
-        let mut send_datagram_flush = time::interval(UNDELIVERABLE_DATAGRAM_TIMEOUT);
-        send_datagram_flush.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        send_datagram_flush.reset(); // Skip the immediate interval
-
         let dialing_fut = self.dial_relay();
         tokio::pin!(dialing_fut);
         loop {
@@ -505,15 +563,9 @@ impl ActiveRelayActor {
                         }
                     }
                 }
-                _ = send_datagram_flush.tick() => {
+                _ = self.undeliverable_flush.tick() => {
                     self.reset_inactive_timeout();
-                    let mut logged = false;
-                    while self.relay_datagrams_send.try_recv().is_ok() {
-                        if !logged {
-                            debug!(?UNDELIVERABLE_DATAGRAM_TIMEOUT, "Dropping datagrams to send.");
-                            logged = true;
-                        }
-                    }
+                    self.drop_undeliverable();
                 }
                 _ = &mut self.inactive_timeout, if !self.is_home_relay => {
                     debug!(?RELAY_INACTIVE_CLEANUP_TIME, "Inactive, exiting.");
@@ -1507,10 +1559,12 @@ mod tests {
     };
     use n0_error::{AnyError as Error, Result, StackResultExt, StdResultExt};
     use n0_tracing_test::traced_test;
+    use n0_watcher::Watcher;
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::{TcpListener, TcpStream},
         sync::{mpsc, oneshot, watch},
+        time::Instant,
     };
     use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
     use tracing::{Instrument, info, info_span};
@@ -1518,9 +1572,10 @@ mod tests {
 
     use super::{
         ActiveRelayActor, ActiveRelayActorOptions, ActiveRelayHandle, ActiveRelayMessage,
-        ActiveRelayPrioMessage, Config, ConnectedRelayState, HomeRelayWatch, PING_INTERVAL,
-        RELAY_INACTIVE_CLEANUP_TIME, RelayActor, RelayConnectionOptions, RelayConnectionState,
-        RelayMap, RelayRecvDatagram, RelaySendItem, UNDELIVERABLE_DATAGRAM_TIMEOUT,
+        ActiveRelayPrioMessage, BackoffEnd, Config, ConnectedRelayState, HomeRelayWatch,
+        PING_INTERVAL, RELAY_INACTIVE_CLEANUP_TIME, RelayActor, RelayConnectionOptions,
+        RelayConnectionState, RelayMap, RelayRecvDatagram, RelaySendItem,
+        UNDELIVERABLE_DATAGRAM_TIMEOUT,
     };
     use crate::{dns::DnsResolver, test_utils};
 
@@ -1696,6 +1751,153 @@ mod tests {
             "the first datagram is in the queue"
         );
         assert!(queue.try_recv().is_err(), "the other datagrams are dropped");
+    }
+
+    /// An [`ActiveRelayActor`] that a test drives itself, with the senders to its inbox and to its datagram queue of 1
+    /// place.
+    fn driven_actor(
+        url: &RelayUrl,
+        my_relay: HomeRelayWatch,
+    ) -> (
+        ActiveRelayActor,
+        mpsc::Sender<ActiveRelayMessage>,
+        mpsc::Sender<RelaySendItem>,
+        mpsc::Sender<ActiveRelayPrioMessage>,
+    ) {
+        let (prio_inbox, prio_inbox_) = mpsc::channel(1);
+        let (inbox_sender, inbox) = mpsc::channel(1);
+        let (queue, relay_datagrams_send) = mpsc::channel(1);
+        let (relay_datagrams_recv, _received) = mpsc::channel(1);
+        let actor = ActiveRelayActor::new(ActiveRelayActorOptions {
+            url: url.clone(),
+            prio_inbox_,
+            inbox,
+            relay_datagrams_send,
+            relay_datagrams_recv,
+            connection_opts: RelayConnectionOptions {
+                secret_key: SecretKey::from_bytes(&[0u8; 32]),
+                dns_resolver: DnsResolver::new(),
+                proxy_url: None,
+                prefer_ipv6: Arc::new(AtomicBool::new(false)),
+                tls_config: CaTlsConfig::insecure_skip_verify()
+                    .client_config(default_provider())
+                    .expect("infallible"),
+                auth_token: None,
+            },
+            stop_token: CancellationToken::new(),
+            metrics: Default::default(),
+            my_relay,
+        });
+        (actor, inbox_sender, queue, prio_inbox)
+    }
+
+    /// Nobody waits long for a relay server that is away: its actor drops the datagrams also between 2 dials.
+    #[tokio::test(start_paused = true)]
+    async fn a_relay_actor_drops_datagrams_in_its_back_off() {
+        let url: RelayUrl = "http://127.0.0.1:1".parse().expect("a relay URL");
+        let (mut actor, _inbox, queue, _prio_inbox) = driven_actor(&url, Default::default());
+        queue.try_send(send_item(&url)).expect("1 place");
+        let start = Instant::now();
+
+        let sent = tokio::select! {
+            _ = actor.sleep_backoff(Duration::from_secs(16)) => None,
+            sent = queue.send(send_item(&url)) => Some(sent),
+        };
+
+        let sent = sent.expect("a sender waits for the whole back-off");
+        sent.expect("the actor runs");
+        assert!(start.elapsed() <= UNDELIVERABLE_DATAGRAM_TIMEOUT);
+    }
+
+    /// A datagram that is not stale at the end of a back-off waits for the next dial.
+    #[tokio::test(start_paused = true)]
+    async fn a_relay_actor_keeps_a_new_datagram_in_its_back_off() {
+        let url: RelayUrl = "http://127.0.0.1:1".parse().expect("a relay URL");
+        let (mut actor, _inbox, queue, _prio_inbox) = driven_actor(&url, Default::default());
+        let after_the_drop = UNDELIVERABLE_DATAGRAM_TIMEOUT + Duration::from_millis(100);
+        let later = after_the_drop + Duration::from_millis(100);
+
+        let (_, sent) = tokio::join!(actor.sleep_backoff(later), async {
+            tokio::time::sleep(after_the_drop).await;
+            queue.send(send_item(&url)).await
+        });
+
+        sent.expect("the actor runs");
+        let kept = actor.relay_datagrams_send.try_recv();
+        assert!(kept.is_ok(), "the next dial has nothing to send");
+    }
+
+    /// The time until the next dial says nothing about a new network.
+    #[tokio::test(start_paused = true)]
+    async fn a_change_of_the_network_ends_the_back_off() {
+        let url: RelayUrl = "http://127.0.0.1:1".parse().expect("a relay URL");
+        let (mut actor, inbox, _queue, _prio_inbox) = driven_actor(&url, Default::default());
+        let check = ActiveRelayMessage::CheckConnection { local_ips: vec![] };
+        inbox.try_send(check).expect("1 place");
+        let start = Instant::now();
+
+        let end = actor.sleep_backoff(Duration::from_secs(16)).await;
+
+        assert_eq!(end, BackoffEnd::NetworkChanged);
+        assert_eq!(
+            start.elapsed(),
+            Duration::ZERO,
+            "the dial waits for the back-off"
+        );
+    }
+
+    /// The URL of a relay whose dial fails before it uses the network, so that a paused clock stays exact.
+    fn undialable() -> RelayUrl {
+        "none://relay.invalid".parse().expect("a relay URL")
+    }
+
+    /// Many short dials and short back-offs do not keep a sender waiting longer than 1 long dial.
+    #[tokio::test(start_paused = true)]
+    async fn a_relay_actor_drops_datagrams_over_a_chain_of_dials() {
+        let url = undialable();
+        let (actor, _inbox, queue, _prio_inbox) = driven_actor(&url, Default::default());
+        queue.try_send(send_item(&url)).expect("1 place");
+        let start = Instant::now();
+        let _actor = AbortOnDropHandle::new(tokio::spawn(actor.run()));
+
+        let limit = UNDELIVERABLE_DATAGRAM_TIMEOUT * 4;
+        let sent = tokio::time::timeout(limit, queue.send(send_item(&url))).await;
+
+        let waited = start.elapsed();
+        assert!(
+            waited <= UNDELIVERABLE_DATAGRAM_TIMEOUT,
+            "a sender waits {waited:?}"
+        );
+        assert!(matches!(sent, Ok(Ok(()))), "the actor runs");
+    }
+
+    /// After a change of the network the actor dials as often as at its start.
+    #[tokio::test(start_paused = true)]
+    async fn a_change_of_the_network_starts_the_back_off_again() {
+        let url = undialable();
+        let my_relay = HomeRelayWatch::default();
+        my_relay.set(url.clone(), RelayConnectionState::Connecting);
+        let mut states = my_relay.watch();
+        let (actor, inbox, _queue, _prio_inbox) = driven_actor(&url, my_relay);
+        let _actor = AbortOnDropHandle::new(tokio::spawn(actor.run()));
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        states.get();
+
+        let check = ActiveRelayMessage::CheckConnection { local_ips: vec![] };
+        inbox.send(check).await.expect("the actor runs");
+        let mut failed_dials = 0;
+        let _ = tokio::time::timeout(Duration::from_secs(1), async {
+            while let Ok(state) = states.updated().await {
+                let state = state.expect("the home relay stays");
+                failed_dials += usize::from(state.last_error().is_some());
+            }
+        })
+        .await;
+
+        assert!(
+            failed_dials >= 3,
+            "{failed_dials} dials in 1 s after the change"
+        );
     }
 
     /// Starts a new [`ActiveRelayActor`].
@@ -2337,8 +2539,8 @@ mod tests {
         let mut actor = ActiveRelayActor::new(opts);
 
         let backoff = tokio::spawn(async move {
-            let keep_running = actor.sleep_backoff(Duration::from_secs(10)).await;
-            (actor, keep_running)
+            let end = actor.sleep_backoff(Duration::from_secs(10)).await;
+            (actor, end)
         });
 
         // Query the actor while it waits out the backoff delay. The reply must
@@ -2357,8 +2559,8 @@ mod tests {
         assert!(!reply, "a disconnected relay has no endpoint routes");
 
         // The backoff itself still runs to completion.
-        let (_actor, keep_running) = backoff.await.expect("backoff task panicked");
-        assert!(keep_running, "backoff should complete normally");
+        let (_actor, end) = backoff.await.expect("backoff task panicked");
+        assert_eq!(end, BackoffEnd::Elapsed, "backoff should complete normally");
     }
 
     /// Only the status message of the home relay moves the count: not the text that a relay with
