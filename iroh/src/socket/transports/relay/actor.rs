@@ -174,8 +174,12 @@ enum ActiveRelayMessage {
     /// should contain the current local IP addresses.  If the connection uses a local
     /// socket with an IP address in this list the relay server will be pinged.  If the
     /// connection uses a local socket with an IP address not in this list the server will
-    /// always re-connect.
-    CheckConnection { local_ips: Vec<IpAddr> },
+    /// always re-connect, unless the connection is newer than the addresses.
+    CheckConnection {
+        local_ips: Vec<IpAddr>,
+        /// When the addresses were read.
+        read_at: Instant,
+    },
     /// Sets this relay as the home relay, or not.
     SetHomeRelay(bool),
     #[cfg(test)]
@@ -604,6 +608,7 @@ impl ActiveRelayActor {
         client: iroh_relay::client::Client,
     ) -> Result<(), RelayConnectionError> {
         trace!("Actor loop: connected to relay");
+        let connected_at = Instant::now();
         event!(
             target: "iroh::_events::relay::connected",
             Level::DEBUG,
@@ -689,7 +694,8 @@ impl ActiveRelayActor {
                                     .set_status(&self.url, RelayConnectionState::Connected);
                             }
                         }
-                        ActiveRelayMessage::CheckConnection { local_ips } => {
+                        ActiveRelayMessage::CheckConnection { read_at, .. } if read_at < connected_at => {}
+                        ActiveRelayMessage::CheckConnection { local_ips, .. } => {
                             match client_stream.local_addr() {
                                 Some(addr) if local_ips.contains(&addr.ip()) => {
                                     let data = state.ping_tracker.new_health_check_ping();
@@ -1442,6 +1448,7 @@ impl RelayActor {
     /// Sends a [`ActiveRelayMessage::CheckConnection`] to all active relays with current
     /// local IPs.
     async fn send_check_connection(&self) {
+        let read_at = Instant::now();
         #[cfg(not(wasm_browser))]
         let ifs = interfaces::State::new().await;
         #[cfg(not(wasm_browser))]
@@ -1460,7 +1467,7 @@ impl RelayActor {
             async move {
                 handle
                     .inbox_addr
-                    .send(ActiveRelayMessage::CheckConnection { local_ips })
+                    .send(ActiveRelayMessage::CheckConnection { local_ips, read_at })
                     .await
                     .ok();
             }
@@ -1573,9 +1580,9 @@ mod tests {
     use super::{
         ActiveRelayActor, ActiveRelayActorOptions, ActiveRelayHandle, ActiveRelayMessage,
         ActiveRelayPrioMessage, BackoffEnd, Config, ConnectedRelayState, HomeRelayWatch,
-        PING_INTERVAL, RELAY_INACTIVE_CLEANUP_TIME, RelayActor, RelayConnectionOptions,
-        RelayConnectionState, RelayMap, RelayRecvDatagram, RelaySendItem,
-        UNDELIVERABLE_DATAGRAM_TIMEOUT,
+        PING_INTERVAL, RELAY_INACTIVE_CLEANUP_TIME, RelayActor, RelayConnectionError,
+        RelayConnectionOptions, RelayConnectionState, RelayMap, RelayRecvDatagram, RelaySendItem,
+        RunError, UNDELIVERABLE_DATAGRAM_TIMEOUT,
     };
     use crate::{dns::DnsResolver, test_utils};
 
@@ -1832,7 +1839,10 @@ mod tests {
     async fn a_change_of_the_network_ends_the_back_off() {
         let url: RelayUrl = "http://127.0.0.1:1".parse().expect("a relay URL");
         let (mut actor, inbox, _queue, _prio_inbox) = driven_actor(&url, Default::default());
-        let check = ActiveRelayMessage::CheckConnection { local_ips: vec![] };
+        let check = ActiveRelayMessage::CheckConnection {
+            local_ips: vec![],
+            read_at: Instant::now(),
+        };
         inbox.try_send(check).expect("1 place");
         let start = Instant::now();
 
@@ -1883,7 +1893,10 @@ mod tests {
         tokio::time::sleep(Duration::from_secs(60)).await;
         states.get();
 
-        let check = ActiveRelayMessage::CheckConnection { local_ips: vec![] };
+        let check = ActiveRelayMessage::CheckConnection {
+            local_ips: vec![],
+            read_at: Instant::now(),
+        };
         inbox.send(check).await.expect("the actor runs");
         let mut failed_dials = 0;
         let _ = tokio::time::timeout(Duration::from_secs(1), async {
@@ -1897,6 +1910,62 @@ mod tests {
         assert!(
             failed_dials >= 3,
             "{failed_dials} dials in 1 s after the change"
+        );
+    }
+
+    /// The addresses of the time before a connection was made say nothing about it.
+    #[tokio::test]
+    async fn a_check_does_not_end_a_newer_connection() {
+        let (_map, url, _server) = test_utils::run_relay_server().await.expect("a relay");
+        let (mut actor, inbox, _queue, _prio_inbox) = driven_actor(&url, Default::default());
+        let check = ActiveRelayMessage::CheckConnection {
+            local_ips: vec![],
+            read_at: Instant::now(),
+        };
+        let client = actor
+            .run_dialing()
+            .await
+            .expect("no stop")
+            .expect("a connection");
+        inbox.try_send(check).expect("1 place");
+
+        let limit = Duration::from_millis(500);
+        let ended = tokio::time::timeout(limit, actor.run_connected(client)).await;
+
+        assert!(ended.is_err(), "the connection ends: {ended:?}");
+    }
+
+    /// A connection ends if its local address is gone after the connection was made.
+    #[tokio::test]
+    async fn a_newer_check_ends_a_connection_with_no_local_address() {
+        let (_map, url, _server) = test_utils::run_relay_server().await.expect("a relay");
+        let (mut actor, inbox, _queue, _prio_inbox) = driven_actor(&url, Default::default());
+        let client = actor
+            .run_dialing()
+            .await
+            .expect("no stop")
+            .expect("a connection");
+        let connected = tokio::time::timeout(Duration::from_secs(5), actor.run_connected(client));
+
+        let (ended, sent) = tokio::join!(connected, async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let check = ActiveRelayMessage::CheckConnection {
+                local_ips: vec![],
+                read_at: Instant::now(),
+            };
+            inbox.send(check).await
+        });
+
+        sent.expect("the actor runs");
+        let ended = ended.expect("the connection stays");
+        let source = match ended.expect_err("the connection ends with an error") {
+            RelayConnectionError::Handshake { source, .. }
+            | RelayConnectionError::Established { source, .. } => source,
+            RelayConnectionError::Dial { source, .. } => panic!("no dial runs: {source:?}"),
+        };
+        assert!(
+            matches!(source, RunError::LocalIpInvalid { .. }),
+            "{source:?}"
         );
     }
 
@@ -2087,6 +2156,7 @@ mod tests {
         inbox_tx
             .send(ActiveRelayMessage::CheckConnection {
                 local_ips: vec![local_addr.ip()],
+                read_at: Instant::now(),
             })
             .await
             .std_context("send check connection message")?;
@@ -2115,6 +2185,7 @@ mod tests {
         inbox_tx
             .send(ActiveRelayMessage::CheckConnection {
                 local_ips: Vec::new(),
+                read_at: Instant::now(),
             })
             .await
             .std_context("send check connection msg")?;
@@ -2347,6 +2418,7 @@ mod tests {
         async fn check_connection(&self) {
             let check = ActiveRelayMessage::CheckConnection {
                 local_ips: vec![Ipv4Addr::LOCALHOST.into()],
+                read_at: Instant::now(),
             };
             self.inbox.send(check).await.expect("the actor runs");
         }
@@ -2768,6 +2840,7 @@ mod tests {
                 .inbox
                 .send(ActiveRelayMessage::CheckConnection {
                     local_ips: Vec::new(),
+                    read_at: Instant::now(),
                 })
                 .await
                 .std_context("send check connection msg")?;
