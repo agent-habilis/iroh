@@ -343,6 +343,14 @@ impl ShutdownState {
     fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Relaxed)
     }
+
+    /// Whether the endpoint is drained and its actors are stopping.
+    ///
+    /// The actors of the transports stop, and their queues close, before [`Self::is_closed`]
+    /// is set.
+    fn is_drained(&self) -> bool {
+        self.at_endpoint_closed.is_cancelled()
+    }
 }
 
 /// Iroh connectivity layer.
@@ -427,6 +435,11 @@ impl Socket {
     /// Whether the iroh endpoint is closed and all its actors stopped.
     pub(crate) fn is_closed(&self) -> bool {
         self.shutdown.is_closed()
+    }
+
+    /// Whether the endpoint is drained and its actors are stopping.
+    pub(crate) fn is_drained(&self) -> bool {
+        self.shutdown.is_drained()
     }
 
     /// Whether [`crate::Endpoint::close`] has been called.
