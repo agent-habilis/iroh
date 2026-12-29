@@ -136,6 +136,13 @@ pub(crate) const RELAY_PATH_MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(30)
 /// upper bound.
 const CLOSE_ANSWER_TIMEOUT: Duration = Duration::from_secs(1);
 
+/// How long the close of an endpoint waits for the end of its socket actor.
+///
+/// Each await of the actor listens to the close, so the actor ends at its next await. The wait is
+/// the time until the host runs the actor again: 5 ms at the most in 962 closes on a quiet host,
+/// and 92 ms beside 60 processes that each keep a processor busy. The limit is about 10 times that.
+const ACTOR_END_TIMEOUT: Duration = Duration::from_secs(1);
+
 /// Maximum number of concurrent QUIC multipath paths per connection.
 ///
 /// We expect 1 relay path, and then leave space for ~3 IP and custom transport paths.
@@ -1190,8 +1197,7 @@ impl EndpointInner {
         // MutexGuard is not held across await points
         let task = self.actor_task.lock().expect("poisoned").take();
         if let Some(task) = task {
-            // give the tasks a moment to shutdown cleanly
-            let shutdown_done = time::timeout(Duration::from_millis(100), async move {
+            let shutdown_done = time::timeout(ACTOR_END_TIMEOUT, async move {
                 if let Err(err) = task.await {
                     // The runtime cancels the actor when it drops during this close. The actor
                     // had only to return here, so no work is lost.
@@ -1206,7 +1212,8 @@ impl EndpointInner {
             match shutdown_done {
                 Ok(_) => trace!("tasks finished in time, shutdown complete"),
                 Err(time::Elapsed { .. }) => {
-                    // Dropping the task will abort it
+                    // The drop of the task aborts it. Nothing waits for its end from here on, so
+                    // it can hold its parts for a moment after this function returns.
                     warn!("tasks didn't finish in time, aborting");
                 }
             }
@@ -1449,6 +1456,11 @@ enum ActorMessage {
     #[cfg(all(test, with_crypto_provider))]
     #[debug("Block(..)")]
     Block(oneshot::Sender<()>, oneshot::Receiver<()>),
+    /// Keep the actor in one step without an await, as a busy host does. The sender tells that the
+    /// step started.
+    #[cfg(all(test, with_crypto_provider))]
+    #[debug("Stall(..)")]
+    Stall(oneshot::Sender<()>, Duration),
 }
 
 /// State for polling until a default route is available after a network change.
@@ -1888,6 +1900,11 @@ impl Actor {
             ActorMessage::Block(entered, release) => {
                 entered.send(()).ok();
                 release.await.ok();
+            }
+            #[cfg(all(test, with_crypto_provider))]
+            ActorMessage::Stall(started, step) => {
+                started.send(()).ok();
+                std::thread::sleep(step);
             }
         }
     }
@@ -3144,6 +3161,59 @@ mod tests {
         assert!(
             !logs_contain("tasks didn't finish in time"),
             "the close waited for an actor that was in the middle of a message"
+        );
+        Ok(())
+    }
+
+    /// Puts the socket actor of `ep` in a step that takes `step`, and returns when the step runs.
+    async fn stall_the_actor(ep: &Endpoint, step: Duration) -> Result {
+        let (started, starts) = tokio::sync::oneshot::channel();
+        ep.inner()
+            .anyerr()?
+            .actor_sender
+            .send(super::ActorMessage::Stall(started, step))
+            .await
+            .anyerr()?;
+        starts.await.anyerr()
+    }
+
+    // The actor of the socket ends at its next await. On a busy host, that await can come much
+    // later than the close asks for it, and the close must wait for it. Two worker threads: the
+    // step of the actor holds one of them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[traced_test]
+    async fn an_actor_that_is_late_ends_before_the_close_does() -> Result {
+        let ep = Endpoint::builder(presets::Minimal).bind().await?;
+        stall_the_actor(&ep, Duration::from_millis(500)).await?;
+
+        ep.close().await;
+
+        assert!(
+            !logs_contain("tasks didn't finish in time"),
+            "the close did not wait for an actor that was late"
+        );
+        Ok(())
+    }
+
+    // An actor that never comes to its next await must not hold the close. The close ends its wait
+    // at the limit and says so.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[traced_test]
+    async fn an_actor_that_does_not_end_does_not_hold_the_close_back() -> Result {
+        let ep = Endpoint::builder(presets::Minimal).bind().await?;
+        stall_the_actor(&ep, super::ACTOR_END_TIMEOUT * 3).await?;
+
+        let started = time::Instant::now();
+        ep.close().await;
+        let took = started.elapsed();
+
+        assert!(
+            took < super::ACTOR_END_TIMEOUT * 2,
+            "the close took {took:?}"
+        );
+        assert!(
+            logs_contain("tasks didn't finish in time"),
+            "the close said nothing about an actor that did not end"
         );
         Ok(())
     }
