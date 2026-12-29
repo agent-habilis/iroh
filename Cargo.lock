@@ -2985,7 +2985,7 @@ dependencies = [
 [[package]]
 name = "netwatch"
 version = "0.19.1"
-source = "git+https://github.com/agent-habilis/net-tools?rev=e02960255ef2f5b2ba4aa3d4cf195e0b8673f370#e02960255ef2f5b2ba4aa3d4cf195e0b8673f370"
+source = "git+https://github.com/agent-habilis/net-tools?rev=6a6c21ed71224a47f5361beb5ea480a44cf31d8f#6a6c21ed71224a47f5361beb5ea480a44cf31d8f"
 dependencies = [
  "atomic-waker",
  "bytes",
@@ -3067,7 +3067,7 @@ checksum = "38bf9645c8b145698bb0b18a4637dcacbc421ea49bef2317e4fd8065a387cf21"
 [[package]]
 name = "noq"
 version = "1.1.0"
-source = "git+https://github.com/agent-habilis/noq?rev=2b2252ce483cd9a5f88296fa7989bc54324a0bdf#2b2252ce483cd9a5f88296fa7989bc54324a0bdf"
+source = "git+https://github.com/agent-habilis/noq?rev=5ae15e836a5078c5cb7b54c2d8a70b70f032fb37#5ae15e836a5078c5cb7b54c2d8a70b70f032fb37"
 dependencies = [
  "bytes",
  "cfg_aliases",
@@ -3088,7 +3088,7 @@ dependencies = [
 [[package]]
 name = "noq-proto"
 version = "1.1.0"
-source = "git+https://github.com/agent-habilis/noq?rev=2b2252ce483cd9a5f88296fa7989bc54324a0bdf#2b2252ce483cd9a5f88296fa7989bc54324a0bdf"
+source = "git+https://github.com/agent-habilis/noq?rev=5ae15e836a5078c5cb7b54c2d8a70b70f032fb37#5ae15e836a5078c5cb7b54c2d8a70b70f032fb37"
 dependencies = [
  "aes-gcm",
  "aws-lc-rs",
@@ -3594,7 +3594,7 @@ dependencies = [
 [[package]]
 name = "portmapper"
 version = "0.19.1"
-source = "git+https://github.com/agent-habilis/net-tools?rev=e02960255ef2f5b2ba4aa3d4cf195e0b8673f370#e02960255ef2f5b2ba4aa3d4cf195e0b8673f370"
+source = "git+https://github.com/agent-habilis/net-tools?rev=6a6c21ed71224a47f5361beb5ea480a44cf31d8f#6a6c21ed71224a47f5361beb5ea480a44cf31d8f"
 dependencies = [
  "base64",
  "bytes",
