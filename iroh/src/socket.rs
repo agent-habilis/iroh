@@ -2247,7 +2247,11 @@ impl Display for DirectAddrType {
 
 #[cfg(all(test, with_crypto_provider))]
 mod tests {
-    use std::{net::SocketAddrV4, sync::Arc, time::Duration};
+    use std::{
+        net::{Ipv4Addr, SocketAddrV4},
+        sync::Arc,
+        time::Duration,
+    };
 
     use data_encoding::HEXLOWER;
     use futures_util::FutureExt;
@@ -2262,7 +2266,7 @@ mod tests {
     use tokio_util::task::AbortOnDropHandle;
     use tracing::{Instrument, error, info, info_span, instrument};
 
-    use super::{LocalInterfaces, Options};
+    use super::{DirectAddr, DirectAddrType, LocalInterfaces, Options, RemoteStateMessage};
     use crate::{
         Endpoint, SecretKey,
         address_lookup::memory::MemoryLookup,
@@ -2533,6 +2537,47 @@ mod tests {
         run_roundtrip(m1.clone(), m2.clone(), &data, ExpectedLoss::AlmostNone).await?;
         run_roundtrip(m2.clone(), m1.clone(), &data, ExpectedLoss::AlmostNone).await?;
 
+        Ok(())
+    }
+
+    /// A new local address is a candidate for a direct path, also when a network change comes in the
+    /// same turn of the actor.
+    #[tokio::test]
+    #[traced_test]
+    async fn test_a_new_local_address_beside_a_network_change_is_a_candidate() -> Result {
+        let (_guard, client, server) = endpoint_pair().await;
+        let accepting = tokio::spawn({
+            let server = server.clone();
+            async move { server.accept().await.expect("an open endpoint").await }
+        });
+        let conn = client.connect(server.addr(), ALPN).await?;
+        let _accepted = accepting.await.anyerr()?.anyerr()?;
+        let sock = client.inner()?.sock.clone();
+        let nobody = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).anyerr()?;
+        let new = nobody.local_addr().anyerr()?;
+
+        sock.configured_addrs.write().expect("poisoned").insert(new);
+        let mut addrs = sock.direct_addrs.addrs.get();
+        addrs.insert(DirectAddr {
+            addr: new,
+            typ: DirectAddrType::Config,
+        });
+        // No await between the two: the actor of the remote sees both in one turn.
+        sock.store_direct_addresses(addrs);
+        let change = RemoteStateMessage::NetworkChange { is_major: true };
+        assert!(sock.try_send_remote_state_msg(server.id(), change).is_ok());
+
+        let candidates = || {
+            let conn = conn.noq_connection();
+            conn.get_local_nat_traversal_addresses().unwrap_or_default()
+        };
+        let is_a_candidate = async {
+            while !candidates().contains(&new) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let is_a_candidate = tokio::time::timeout(Duration::from_secs(2), is_a_candidate).await;
+        assert!(is_a_candidate.is_ok(), "{new} is not in {:?}", candidates());
         Ok(())
     }
 

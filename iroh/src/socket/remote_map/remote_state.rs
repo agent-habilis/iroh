@@ -1337,9 +1337,13 @@ impl State {
     }
 
     /// Returns the current set of local direct addresses.
-    fn local_candidates(&mut self) -> BTreeSet<SocketAddr> {
+    /// The local addresses that the connections have as candidates.
+    ///
+    /// Only the main loop takes a new value: a reader that takes it hides the change from the loop, and
+    /// the connections keep the old addresses.
+    fn local_candidates(&self) -> BTreeSet<SocketAddr> {
         self.local_direct_addrs
-            .get()
+            .peek()
             .iter()
             .map(|d| d.addr)
             .collect()
