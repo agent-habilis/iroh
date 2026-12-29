@@ -218,8 +218,11 @@ jobs:
       RUSTDOCFLAGS: ""
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@nightly
+      # Pinned: the nightly of 2026-12-29 does not compile `asn1-rs` (E0308).
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-12-04
       - name: cargo check
         run: |
           rm -f Cargo.lock
-          cargo +nightly check -Z minimal-versions --workspace --all-features --lib --bins
+          cargo +nightly-2026-12-04 check -Z minimal-versions --workspace --all-features --lib --bins
