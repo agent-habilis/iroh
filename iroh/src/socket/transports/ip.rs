@@ -484,8 +484,13 @@ impl IpTransports {
         })
     }
 
-    pub(super) fn iter_mut(&mut self) -> impl Iterator<Item = &mut IpTransport> {
-        self.v4.iter_mut().chain(self.v6.iter_mut())
+    pub(super) fn len(&self) -> usize {
+        self.v4.len() + self.v6.len()
+    }
+
+    /// Returns the transport at `index` in the order of [`Self::iter`].
+    pub(super) fn get_mut(&mut self, index: usize) -> Option<&mut IpTransport> {
+        self.v4.iter_mut().chain(self.v6.iter_mut()).nth(index)
     }
 }
 

@@ -313,30 +313,29 @@ impl Transports {
             };
         }
 
-        // To improve fairness, every other call reverses the ordering of polling.
+        // For fairness each call starts at the next transport, so that a transport that is always
+        // ready cannot keep another one from its turn.
         self.poll_recv_counter = self.poll_recv_counter.wrapping_add(1);
-        let counter = self.poll_recv_counter;
-        if counter.is_multiple_of(2) {
+        #[cfg(not(wasm_browser))]
+        let ip_count = self.ip.len();
+        #[cfg(wasm_browser)]
+        let ip_count = 0;
+        let relay_end = ip_count + self.relay.len();
+        let count = relay_end + self.custom.len();
+        let start = self.poll_recv_counter.checked_rem(count).unwrap_or(0);
+        for index in (start..count).chain(0..start) {
             #[cfg(not(wasm_browser))]
-            for transport in self.ip.iter_mut() {
+            if let Some(transport) = self.ip.get_mut(index) {
                 poll_transport!(transport);
+                continue;
             }
-            for transport in self.relay.iter_mut().filter(|t| !t.is_closed()) {
-                poll_transport!(transport);
-            }
-            for transport in self.custom.iter_mut() {
-                poll_transport!(transport);
-            }
-        } else {
-            for transport in self.custom.iter_mut().rev() {
-                poll_transport!(transport);
-            }
-            for transport in self.relay.iter_mut().rev().filter(|t| !t.is_closed()) {
-                poll_transport!(transport);
-            }
-            #[cfg(not(wasm_browser))]
-            for transport in self.ip.iter_mut() {
-                poll_transport!(transport);
+            if index < relay_end {
+                let transport = &mut self.relay[index - ip_count];
+                if !transport.is_closed() {
+                    poll_transport!(transport);
+                }
+            } else {
+                poll_transport!(self.custom[index - relay_end]);
             }
         }
 
@@ -1490,6 +1489,88 @@ mod tests {
             "the idle sender kept the only send queue slot"
         );
         endpoint.close().await;
+    }
+
+    #[test]
+    fn each_transport_that_is_always_ready_gets_its_turn() {
+        const LANES: u8 = 5;
+        const ROUNDS: usize = 100;
+
+        // GIVEN: custom transport lanes that are always ready.
+        let polls = Arc::new(AtomicUsize::new(0));
+        let lanes = (0..LANES).map(|id| ready_custom_endpoint(id, polls.clone()));
+        let mut transports = custom_only_transports(lanes.collect());
+
+        // WHEN: receive polling runs as often for each lane.
+        let selected =
+            sample_ready_custom_transport_selection(&mut transports, ROUNDS * usize::from(LANES));
+
+        // THEN: each lane is selected equally often, the lanes in the middle too.
+        for lane in 0..LANES {
+            let turns = selected.iter().filter(|&&id| id == lane).count();
+            assert_eq!(turns, ROUNDS, "the turns of lane {lane}");
+        }
+    }
+
+    #[cfg(not(wasm_browser))]
+    #[tokio::test]
+    async fn two_ip_sockets_with_data_take_turns() {
+        use std::net::{Ipv4Addr, UdpSocket};
+
+        const POLLS: usize = 20;
+
+        // GIVEN: two IP sockets that hold datagrams with the number of their socket.
+        let config = |port| ip::Config::V4 {
+            ip_net: ipnet::Ipv4Net::new(Ipv4Addr::LOCALHOST, 8).expect("a prefix"),
+            port,
+            is_required: true,
+            is_default: false,
+        };
+        let metrics = EndpointMetrics::default();
+        let mut transports = custom_only_transports(Vec::new());
+        transports.ip =
+            ip::IpTransports::bind([config(0), config(0)].into_iter(), &metrics).unwrap();
+        let addrs: Vec<SocketAddr> = transports
+            .ip
+            .iter()
+            .map(|socket| socket.local_addr_watch().get())
+            .collect();
+        let sender = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let send_to_both = || {
+            for (number, addr) in addrs.iter().enumerate() {
+                sender.send_to(&[number as u8], addr).unwrap();
+            }
+        };
+        for _ in 0..POLLS {
+            send_to_both();
+        }
+        // The runtime learns that both sockets are readable.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+        // WHEN: receive polling runs while both sockets always have data. One poll can take all
+        // the datagrams that a socket holds, so each poll finds a new one.
+        let mut turns = [0; 2];
+        for _ in 0..POLLS {
+            send_to_both();
+            let mut storage = [[0u8; 8]; noq_udp::BATCH_SIZE];
+            let mut metas = [noq_udp::RecvMeta::default(); noq_udp::BATCH_SIZE];
+            let received = std::future::poll_fn(|cx| {
+                let mut bufs = storage.each_mut().map(|buf| IoSliceMut::new(buf));
+                transports.inner_poll_recv(cx, &mut bufs, &mut metas)
+            });
+            let n = tokio::time::timeout(std::time::Duration::from_secs(5), received)
+                .await
+                .expect("a socket has data")
+                .unwrap();
+            assert_ne!(n, 0, "a socket gives a datagram");
+            turns[usize::from(storage[0][0])] += 1;
+        }
+
+        // THEN: both sockets get their turns.
+        assert!(
+            turns.iter().all(|&count| count >= POLLS / 4),
+            "the turns of the two sockets: {turns:?}"
+        );
     }
 
     fn custom_only_transports(custom: Vec<Box<dyn CustomEndpoint>>) -> Transports {
