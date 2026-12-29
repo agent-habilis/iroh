@@ -362,7 +362,10 @@ mod tests {
     use super::*;
     use crate::{
         Endpoint, EndpointAddr, RelayMode, SecretKey, TransportAddr,
-        endpoint::{Builder, Connection, QuicTransportConfig, Side, presets, transports::AddrKind},
+        endpoint::{
+            Builder, Connection, ConnectionError, QuicTransportConfig, Side, presets,
+            transports::AddrKind,
+        },
         protocol::{AcceptError, ProtocolHandler, Router},
         socket::{
             MAX_MULTIPATH_PATHS,
@@ -1362,6 +1365,66 @@ mod tests {
         assert!(is_relay_selected(&conn), "paths: {:?}", conn.paths());
         assert_eq!(sent_to_nobody(), before, "only the relay is tried again");
         conn.close(0u32.into(), b"done");
+        router.shutdown().await.anyerr()?;
+        Ok(())
+    }
+
+    /// The only path of a connection stays when it is idle, and it does not hold the connection: when
+    /// the peer is silent, the connection ends at its own idle timeout.
+    #[tokio::test]
+    #[traced_test]
+    async fn test_a_connection_with_an_idle_only_path_ends_at_its_own_idle_timeout() -> Result<()> {
+        let network = TestNetwork::new();
+        let (s1, s2) = (SecretKey::generate(), SecretKey::generate());
+        let left = Arc::new(AtomicIsize::new(isize::MAX));
+        let silent = FallsSilent {
+            inner: network.create_transport(s1.public())?,
+            peer: to_custom_addr(s2.public()),
+            left: left.clone(),
+        };
+        let idle = Duration::from_secs(6);
+        let config = QuicTransportConfig::builder()
+            .default_path_max_idle_timeout(idle / 2)
+            .default_path_keep_alive_interval(Duration::from_millis(200))
+            .max_idle_timeout(Some(idle.try_into().anyerr()?))
+            .build();
+        let endpoint = |key: SecretKey| {
+            Endpoint::builder(presets::Minimal)
+                .secret_key(key)
+                .relay_mode(RelayMode::Disabled)
+                .clear_ip_transports()
+        };
+        let ep1 = endpoint(s1)
+            .add_custom_transport(Arc::new(silent))
+            .transport_config(config)
+            .bind()
+            .await?;
+        let ep2 = endpoint(s2.clone())
+            .add_custom_transport(network.create_transport(s2.public())?)
+            .bind()
+            .await?;
+        let router = Router::builder(ep2.clone()).accept(ECHO_ALPN, Echo).spawn();
+        let conn = ep1
+            .connect(custom_only_addr(s2.public()), ECHO_ALPN)
+            .await?;
+        verify_echo(&conn, b"the peer answers").await?;
+
+        left.store(0, Ordering::Relaxed);
+        let silent_since = Instant::now();
+        tokio::time::sleep(idle * 3 / 4).await;
+        assert_eq!(conn.paths().len(), 1, "the only path stays");
+        assert!(conn.close_reason().is_none(), "the connection is open");
+
+        let closed = tokio::time::timeout(idle * 3, conn.closed()).await;
+        assert!(
+            matches!(closed, Ok(ConnectionError::TimedOut)),
+            "the end of the connection: {closed:?}"
+        );
+        let after = silent_since.elapsed();
+        assert!(
+            after < idle + Duration::from_secs(2),
+            "the connection ended {after:?} after the peer fell silent"
+        );
         router.shutdown().await.anyerr()?;
         Ok(())
     }
