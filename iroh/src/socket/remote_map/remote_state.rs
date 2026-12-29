@@ -2464,8 +2464,10 @@ async fn maybe_next<S: Stream + Unpin>(maybe_stream: Option<&mut S>) -> Option<O
 
 #[cfg(all(test, not(wasm_browser)))]
 mod tests {
-    use super::path_state::{MAX_NOT_OPEN_RELAY_PATHS, MAX_UNTRIED_CUSTOM_PATHS};
-    use super::*;
+    use super::{
+        path_state::{MAX_NOT_OPEN_RELAY_PATHS, MAX_UNTRIED_CUSTOM_PATHS},
+        *,
+    };
 
     /// A dial opens its relay addresses at once, without the queue. It opens no path to an
     /// address that the table did not keep.
