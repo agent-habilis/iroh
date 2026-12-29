@@ -30,7 +30,7 @@ pub use self::{
     path_watcher::{Path, PathEvent, PathEventStream, PathList, PathListIter, PathListStream},
     remote_info::{RemoteInfo, TransportAddrInfo, TransportAddrUsage},
 };
-use super::{MappedAddrs, Source};
+use super::{MappedAddrs, RemoteRelays, Source};
 use crate::{
     address_lookup::{AddressLookupFailed, AddressLookupServices, Item as AddressLookupItem},
     endpoint::DirectAddr,
@@ -201,6 +201,8 @@ struct State {
 
     /// The path selector used to pick the preferred path among the candidates.
     path_selector: Arc<dyn PathSelector>,
+    /// The relays that an address of the remote can name.
+    remote_relays: RemoteRelays,
 
     /// The addresses that were removed while the current Address Lookup stream runs. A result
     /// of that stream can be older than the removal.
@@ -241,6 +243,7 @@ impl RemoteStateActor {
         metrics: Arc<SocketMetrics>,
         address_lookup: AddressLookupServices,
         path_selector: Arc<dyn PathSelector>,
+        remote_relays: RemoteRelays,
     ) -> Self {
         Self {
             connections: FxHashMap::default(),
@@ -270,6 +273,7 @@ impl RemoteStateActor {
                 reopens: Default::default(),
                 address_lookup_stream: None,
                 path_selector,
+                remote_relays,
             },
         }
     }
@@ -408,6 +412,7 @@ impl RemoteStateActor {
                 }
                 _ = &mut scheduled_path_open => {
                     trace!("triggering scheduled path_open");
+                    retain_known(&mut self.state.pending_open_paths, &self.state.paths);
                     for addr in self.state.take_due_open_paths(Instant::now()) {
                         self.open_path_on_all_conns(&addr);
                     }
@@ -607,6 +612,16 @@ impl RemoteStateActor {
 
     /// Handles [`RemoteStateMessage::RemoveAddrs`].
     fn handle_msg_remove_addrs(&mut self, addrs: BTreeSet<TransportAddr>) {
+        // The table has a relay of the list by the URL of the list, and the relay of a connection by
+        // its own. The list is no filter here.
+        let as_in_table = |addr| match addr {
+            TransportAddr::Relay(named) => {
+                let listed = self.state.remote_relays.find(&named);
+                TransportAddr::Relay(listed.unwrap_or(named))
+            }
+            addr => addr,
+        };
+        let addrs = addrs.into_iter().map(as_in_table);
         let addrs: Vec<_> = to_transports_addr(self.state.endpoint_id, addrs).collect();
         let removed = |tuple: &transports::FourTuple| addrs.contains(&tuple.remote());
 
@@ -1383,6 +1398,25 @@ impl State {
         }
     }
 
+    /// The addresses that the caller or Address Lookup names for the remote, as the table has them.
+    ///
+    /// An address that names a relay which is not in [`Self::remote_relays`] is left out. The path
+    /// of a connection does not come through here: no address names it.
+    fn named_addrs(&self, addrs: impl IntoIterator<Item = TransportAddr>) -> Vec<transports::Addr> {
+        let known = |addr| match addr {
+            TransportAddr::Relay(named) => {
+                let relay = self.remote_relays.find(&named);
+                if relay.is_none() {
+                    self.metrics.remote_relays_refused.inc();
+                    debug!(remote = %self.endpoint_id.fmt_short(), relay = %named, "relay refused: not in the list of this endpoint");
+                }
+                relay.map(TransportAddr::Relay)
+            }
+            addr => Some(addr),
+        };
+        to_transports_addr(self.endpoint_id, addrs.into_iter().filter_map(known)).collect()
+    }
+
     /// Handles [`RemoteStateMessage::ResolveRemote`]. Returns the addresses to open: each
     /// custom and each relay address that the dial names.
     fn handle_msg_resolve_remote(
@@ -1390,21 +1424,29 @@ impl State {
         addrs: BTreeSet<TransportAddr>,
         tx: oneshot::Sender<Result<(), AddressLookupFailed>>,
     ) -> Vec<transports::FourTuple> {
-        let addrs: Vec<_> = to_transports_addr(self.endpoint_id, addrs).collect();
-        let to_open = addrs
-            .iter()
-            .filter(|addr| !matches!(addr, transports::Addr::Ip(_)))
-            .map(|addr| transports::FourTuple::from_remote(addr.clone()))
-            .collect();
+        let addrs = self.named_addrs(addrs);
         for addr in &addrs {
             self.removed_in_lookup.remove(addr);
             self.removed_kept.remove(addr);
         }
-        self.paths.insert_multiple(addrs.into_iter(), Source::App);
+        self.paths
+            .insert_multiple(addrs.iter().cloned(), Source::App);
+        retain_known(&mut self.pending_open_paths, &self.paths);
+        let to_open = self.paths_to_open(&addrs);
         self.paths.resolve_remote(tx);
         // Start Address Lookup if we have no selected path.
         self.trigger_address_lookup();
         to_open
+    }
+
+    /// The paths to open for the named `addrs`: each custom and each relay address that the table
+    /// kept. No path is opened to an address that left it.
+    fn paths_to_open(&self, addrs: &[transports::Addr]) -> Vec<transports::FourTuple> {
+        addrs
+            .iter()
+            .filter(|addr| !matches!(addr, transports::Addr::Ip(_)) && self.paths.contains(addr))
+            .map(|addr| transports::FourTuple::from_remote(addr.clone()))
+            .collect()
     }
 
     /// Triggers Address Lookup for the remote endpoint, if needed.
@@ -1478,17 +1520,14 @@ impl State {
                     let source = Source::AddressLookup {
                         name: item.provenance().to_string(),
                     };
-                    let addrs =
-                        to_transports_addr(self.endpoint_id, item.into_endpoint_addr().addrs)
-                            .filter(|addr| !self.removed_in_lookup.contains(addr))
-                            .collect::<Vec<_>>();
+                    let mut addrs = self.named_addrs(item.into_endpoint_addr().addrs);
+                    addrs.retain(|addr| !self.removed_in_lookup.contains(addr));
                     for addr in &addrs {
                         self.removed_kept.remove(addr);
-                        if !matches!(addr, transports::Addr::Ip(_)) {
-                            to_open.push(transports::FourTuple::from_remote(addr.clone()));
-                        }
                     }
-                    self.paths.insert_multiple(addrs.into_iter(), source);
+                    self.paths.insert_multiple(addrs.iter().cloned(), source);
+                    retain_known(&mut self.pending_open_paths, &self.paths);
+                    to_open = self.paths_to_open(&addrs);
                 }
             }
         }
@@ -2406,6 +2445,15 @@ fn to_transports_addr(
     })
 }
 
+/// Drops the queued addresses that are not in the table of the remote any more.
+///
+/// An address can leave the table while it is in the queue: the caller took it out, or the remote
+/// has more addresses than the table keeps. No path is opened to it, and the queue is never longer
+/// than the table.
+fn retain_known(queue: &mut VecDeque<(transports::FourTuple, Instant)>, paths: &RemotePathState) {
+    queue.retain(|(path, _)| paths.contains(&path.remote()));
+}
+
 /// Returns the next item if `maybe_stream` is `Some`, or `None` otherwise.
 async fn maybe_next<S: Stream + Unpin>(maybe_stream: Option<&mut S>) -> Option<Option<S::Item>> {
     match maybe_stream {
@@ -2416,7 +2464,52 @@ async fn maybe_next<S: Stream + Unpin>(maybe_stream: Option<&mut S>) -> Option<O
 
 #[cfg(all(test, not(wasm_browser)))]
 mod tests {
+    use super::path_state::{MAX_NOT_OPEN_RELAY_PATHS, MAX_UNTRIED_CUSTOM_PATHS};
     use super::*;
+
+    /// A dial opens its relay addresses at once, without the queue. It opens no path to an
+    /// address that the table did not keep.
+    #[tokio::test]
+    async fn a_dial_opens_no_address_that_left_the_table() {
+        let endpoint_id = iroh_base::SecretKey::from_bytes(&[1; 32]).public();
+        let mut actor = RemoteStateActor::new(
+            endpoint_id,
+            n0_watcher::Watchable::new(BTreeSet::new()).watch(),
+            MappedAddrs::default(),
+            Arc::new(SocketMetrics::default()),
+            AddressLookupServices::default(),
+            Arc::new(crate::socket::biased_rtt_path_selector::BiasedRttPathSelector::default()),
+            Default::default(),
+        );
+        let relays = (0..20).map(|i| {
+            let url = format!("https://relay-{i}.example");
+            TransportAddr::Relay(url.parse().expect("a relay URL"))
+        });
+
+        let (tx, _rx) = oneshot::channel();
+        let opened = actor.state.handle_msg_resolve_remote(relays.collect(), tx);
+
+        assert_eq!(opened.len(), MAX_NOT_OPEN_RELAY_PATHS, "{opened:?}");
+        for path in opened {
+            assert!(actor.state.paths.contains(&path.remote()), "{path:?}");
+        }
+    }
+
+    #[test]
+    fn a_queued_address_that_left_the_table_is_dropped() {
+        let addr =
+            |port| transports::Addr::Ip(SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port)));
+        let now = Instant::now();
+        let path = |port| (transports::FourTuple::from_remote(addr(port)), now);
+        let mut paths = RemotePathState::new(Default::default());
+        paths.insert_multiple([addr(1), addr(2), addr(3)].into_iter(), Source::App);
+        let mut queue = VecDeque::from([path(1), path(2), path(3)]);
+        paths.remove(&addr(2));
+
+        retain_known(&mut queue, &paths);
+
+        assert_eq!(queue, [path(1), path(3)]);
+    }
 
     #[tokio::test]
     async fn blocked_relay_does_not_delay_direct_initial() {
@@ -2514,6 +2607,7 @@ mod tests {
             Arc::new(SocketMetrics::default()),
             AddressLookupServices::default(),
             Arc::new(crate::socket::biased_rtt_path_selector::BiasedRttPathSelector::default()),
+            Default::default(),
         );
         let custom = transports::Addr::Custom(iroh_base::CustomAddr::from_parts(1, &[1]));
         actor
@@ -2575,6 +2669,7 @@ mod tests {
             Arc::new(SocketMetrics::default()),
             AddressLookupServices::default(),
             Arc::new(crate::socket::biased_rtt_path_selector::BiasedRttPathSelector::default()),
+            Default::default(),
         );
         let custom = transports::Addr::Custom(iroh_base::CustomAddr::from_parts(1, &[1]));
         actor
@@ -2645,9 +2740,10 @@ mod tests {
             Arc::new(SocketMetrics::default()),
             AddressLookupServices::default(),
             Arc::new(crate::socket::biased_rtt_path_selector::BiasedRttPathSelector::default()),
+            Default::default(),
         );
         let known = |ids: std::ops::Range<u64>| ids.map(|id| transports::Addr::Custom(custom(id)));
-        actor.state.paths.insert_multiple(known(0..40), Source::App);
+        name_custom_addrs(&mut actor.state.paths, known(0..40));
         tokio::time::advance(Duration::from_secs(1)).await;
         actor
             .state
@@ -2680,6 +2776,21 @@ mod tests {
         assert!(again.contains(&custom(40)), "{again:?}");
     }
 
+    /// Puts the custom `addrs` in the table. A source keeps a few untried custom addresses, so
+    /// each few of them come from a source of their own.
+    fn name_custom_addrs(
+        paths: &mut RemotePathState,
+        addrs: impl Iterator<Item = transports::Addr>,
+    ) {
+        let addrs: Vec<_> = addrs.collect();
+        for (n, few) in addrs.chunks(MAX_UNTRIED_CUSTOM_PATHS).enumerate() {
+            let source = Source::AddressLookup {
+                name: format!("lookup-{n}"),
+            };
+            paths.insert_multiple(few.iter().cloned(), source);
+        }
+    }
+
     /// The custom addresses that get the datagrams of each resend. The remote has 43 addresses of
     /// 1 batch, and `resends[i]` is the count of resends of dial `i`.
     async fn resend_targets(resends: &[usize]) -> Vec<Vec<iroh_base::CustomAddr>> {
@@ -2694,10 +2805,11 @@ mod tests {
             Arc::new(SocketMetrics::default()),
             AddressLookupServices::default(),
             Arc::new(crate::socket::biased_rtt_path_selector::BiasedRttPathSelector::default()),
+            Default::default(),
         );
-        actor.state.paths.insert_multiple(
+        name_custom_addrs(
+            &mut actor.state.paths,
             (0..43).map(|id| transports::Addr::Custom(custom(id))),
-            Source::App,
         );
         actor.state.selected_path = Some(transports::FourTuple::from_remote(
             transports::Addr::Custom(custom(0)),
@@ -2767,6 +2879,7 @@ mod tests {
             Arc::new(SocketMetrics::default()),
             AddressLookupServices::default(),
             Arc::new(crate::socket::biased_rtt_path_selector::BiasedRttPathSelector::default()),
+            Default::default(),
         );
         let now = Instant::now();
         actor.state.schedule_holepunch(now + EVICTION_ROUND_DELAY);
@@ -2790,6 +2903,7 @@ mod tests {
             Arc::new(SocketMetrics::default()),
             AddressLookupServices::default(),
             Arc::new(crate::socket::biased_rtt_path_selector::BiasedRttPathSelector::default()),
+            Default::default(),
         );
         actor
             .state
@@ -2924,6 +3038,7 @@ mod tests {
             Arc::new(SocketMetrics::default()),
             AddressLookupServices::default(),
             Arc::new(crate::socket::biased_rtt_path_selector::BiasedRttPathSelector::default()),
+            Default::default(),
         );
         let (path_state, _receiver) = PathStateSender::new();
         actor.connections.insert(
@@ -3394,6 +3509,7 @@ mod tests {
             Default::default(),
             Default::default(),
             Arc::new(BiasedRttPathSelector::default()),
+            Default::default(),
         );
         actor.state.paths.insert_open_path(relay, Source::App);
         actor
