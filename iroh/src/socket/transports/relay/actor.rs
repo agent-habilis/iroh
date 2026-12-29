@@ -1299,30 +1299,37 @@ impl RelayActor {
     }
 
     /// Sends datagrams to the correct [`ActiveRelayActor`], or drops them if its queue is full.
-    async fn try_send_datagram(&mut self, item: RelaySendItem) {
-        let url = item.url.clone();
-        let handle = self
-            .active_relay_handle_for_endpoint(&item.url, &item.remote_endpoint)
-            .await;
-        match handle.datagrams_send_queue.try_send(item) {
-            Ok(()) => {}
-            Err(mpsc::error::TrySendError::Closed(_)) => {
-                warn!(?url, "Dropped datagram(s): ActiveRelayActor closed.");
-            }
-            Err(mpsc::error::TrySendError::Full(item)) => {
-                // We do not want to block the datagrams for every other relay on this one.
-                // Instead we let noq handle this as a lost datagram.
-                let datagrams = item.datagrams.segment_size.map_or(1, |size| {
-                    item.datagrams.contents.len().div_ceil(size.get().into())
-                });
-                self.config
-                    .metrics
-                    .send_relay_queue_full
-                    .inc_by(datagrams as _);
-                trace!(
-                    ?url,
-                    "Dropped datagram(s): ActiveRelayActor send queue full."
-                );
+    ///
+    /// An [`ActiveRelayActor`] stops when it is idle, and its handle stays in the map until its
+    /// task is joined. A datagram that meets such a handle starts a new actor.
+    async fn try_send_datagram(&mut self, mut item: RelaySendItem) {
+        loop {
+            let handle = self
+                .active_relay_handle_for_endpoint(&item.url, &item.remote_endpoint)
+                .await;
+            match handle.datagrams_send_queue.try_send(item) {
+                Ok(()) => return,
+                Err(mpsc::error::TrySendError::Closed(unsent)) => {
+                    debug!(url = ?unsent.url, "ActiveRelayActor stopped, starting a new one.");
+                    self.reap_active_relays();
+                    item = unsent;
+                }
+                Err(mpsc::error::TrySendError::Full(item)) => {
+                    // We do not want to block the datagrams for every other relay on this one.
+                    // Instead we let noq handle this as a lost datagram.
+                    let datagrams = item.datagrams.segment_size.map_or(1, |size| {
+                        item.datagrams.contents.len().div_ceil(size.get().into())
+                    });
+                    self.config
+                        .metrics
+                        .send_relay_queue_full
+                        .inc_by(datagrams as _);
+                    trace!(
+                        url = ?item.url,
+                        "Dropped datagram(s): ActiveRelayActor send queue full."
+                    );
+                    return;
+                }
             }
         }
     }
@@ -1541,7 +1548,7 @@ impl RelayActor {
     /// Cleans up [`ActiveRelayActor`]s which have stopped running.
     fn reap_active_relays(&mut self) {
         self.active_relays
-            .retain(|_url, handle| !handle.inbox_addr.is_closed());
+            .retain(|_url, handle| !handle.is_stopped());
 
         // Make sure home relay exists
         if let Some(status) = self.config.my_relay.get() {
@@ -1601,6 +1608,13 @@ struct ActiveRelayHandle {
     datagrams_send_queue: mpsc::Sender<RelaySendItem>,
 }
 
+impl ActiveRelayHandle {
+    /// Whether the actor is gone. It drops its receivers one after the other, so 1 closed queue is enough.
+    fn is_stopped(&self) -> bool {
+        self.inbox_addr.is_closed() || self.datagrams_send_queue.is_closed()
+    }
+}
+
 /// A single datagram received from a relay server.
 ///
 /// This could be either a QUIC or DISCO packet.
@@ -1643,6 +1657,20 @@ mod tests {
     #[tokio::test]
     #[traced_test]
     async fn close_all_active_relays_survives_a_cancelled_task() {
+        let mut actor = relay_actor();
+
+        let handle = actor.active_relay_tasks.spawn(std::future::pending::<()>());
+        handle.abort();
+
+        // Panicked with `join_all`.
+        actor.close_all_active_relays().await;
+
+        assert!(actor.active_relay_tasks.is_empty());
+        assert!(logs_contain("ActiveRelayActor cancelled"));
+    }
+
+    /// A [`RelayActor`] with no relay.
+    fn relay_actor() -> RelayActor {
         let (relay_datagram_recv_queue, _recv_rx) = mpsc::channel(1);
         let config = Config {
             my_relay: Default::default(),
@@ -1658,17 +1686,38 @@ mod tests {
             relay_map: RelayMap::empty(),
             client_identity_fn: None,
         };
-        let mut actor =
-            RelayActor::new(config, relay_datagram_recv_queue, CancellationToken::new());
+        RelayActor::new(config, relay_datagram_recv_queue, CancellationToken::new())
+    }
 
-        let handle = actor.active_relay_tasks.spawn(std::future::pending::<()>());
-        handle.abort();
+    /// A datagram for an [`ActiveRelayActor`] that just stopped goes to a new one.
+    #[tokio::test]
+    async fn a_datagram_for_a_stopped_active_relay_starts_a_new_one() {
+        let mut actor = relay_actor();
+        let url: RelayUrl = "http://127.0.0.1:1".parse().expect("a relay URL");
+        // The handle of an actor that the test plays. The inbox stays open, as it does for a
+        // moment when an actor stops.
+        let (prio_inbox_addr, _prio_inbox) = mpsc::channel(1);
+        let (inbox_addr, _inbox) = mpsc::channel(1);
+        let (datagrams_send_queue, queue) = mpsc::channel(1);
+        let handle = ActiveRelayHandle {
+            prio_inbox_addr,
+            inbox_addr,
+            datagrams_send_queue,
+        };
+        actor.active_relays.insert(url.clone(), handle);
+        drop(queue);
 
-        // Panicked with `join_all`.
-        actor.close_all_active_relays().await;
+        let item = RelaySendItem {
+            remote_endpoint: SecretKey::from_bytes(&[2u8; 32]).public(),
+            url: url.clone(),
+            datagrams: Datagrams::from(b"hello"),
+        };
+        actor.try_send_datagram(item).await;
 
-        assert!(actor.active_relay_tasks.is_empty());
-        assert!(logs_contain("ActiveRelayActor cancelled"));
+        // The new actor has not run yet, so the datagram is still in its queue.
+        let queue = &actor.active_relays[&url].datagrams_send_queue;
+        assert!(!queue.is_closed(), "the stopped actor is still in the map");
+        assert_eq!(queue.max_capacity() - queue.capacity(), 1);
     }
 
     #[tokio::test]
