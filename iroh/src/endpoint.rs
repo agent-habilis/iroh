@@ -1909,10 +1909,12 @@ impl Endpoint {
     /// on the connection. Once all connections are closed or timed out, the future
     /// finishes.
     ///
-    /// This wait takes 1 second at the most. A peer answers in one round trip, so in the usual
-    /// case this call's future returns much more quickly. A peer that is gone, or whose round trip
-    /// is longer, can miss the notification. It then finds the end of the connection by its own
-    /// timeout.
+    /// The wait for the peers takes 1 second at the most. A peer answers in one round trip, so in
+    /// the usual case it is much shorter. A peer that is gone, or whose round trip is longer, can
+    /// miss the notification. It then finds the end of the connection by its own timeout.
+    ///
+    /// The close then waits up to 1 second for its socket actor, so these 2 bounded waits take 2
+    /// seconds at the most. The end of the runtime comes after them, and its wait has no bound.
     ///
     /// It is highly recommended you *do* wait for this close call to finish, if possible.
     /// Not doing so will make connections that were still open while closing the endpoint

@@ -30,6 +30,8 @@ pub(super) const MAX_UNTRIED_IP_PATHS: usize = crate::socket::MAX_QNT_ADDRESSES 
 /// Maximum number of custom paths that were never tried which we keep around for each [`Source`].
 ///
 /// A remote has 1 address for each custom transport, and an endpoint has a few of these transports.
+/// So this is in effect the max of custom transports that 1 source can name for a remote. With
+/// more than the max in 1 call, the lowest addresses stay.
 pub(super) const MAX_UNTRIED_CUSTOM_PATHS: usize = 8;
 
 /// Maximum number of relay paths that are not open which we keep around for each [`Source`].
