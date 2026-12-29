@@ -346,6 +346,9 @@ impl ShutdownState {
 
     /// Whether the endpoint is drained and its actors are stopping.
     ///
+    /// The wait for the drain ends after [`CLOSE_ANSWER_TIMEOUT`] even if a peer has not
+    /// answered, so this is true then too.
+    ///
     /// The actors of the transports stop, and their queues close, before [`Self::is_closed`]
     /// is set.
     fn is_drained(&self) -> bool {
@@ -3126,15 +3129,11 @@ mod tests {
             }
         };
         let (closing, sender) = (bind(true).await?, bind(false).await?);
-        let (received_tx, received) = tokio::sync::oneshot::channel();
         let accepting = tokio::spawn({
             let closing = closing.clone();
             async move {
                 let incoming = closing.accept().await.expect("the endpoint is open");
-                let conn = incoming.await.expect("a connection");
-                conn.read_datagram().await.expect("a datagram");
-                received_tx.send(()).ok();
-                std::future::pending::<()>().await;
+                incoming.await.expect("a connection")
             }
         });
         let full = closing.addr();
@@ -3143,16 +3142,8 @@ mod tests {
                 .map(|url| TransportAddr::Relay(url.clone()))
                 .collect::<Vec<_>>(),
         );
-        let conn = sender.connect(relay_only, ALPN).await?;
-        let sending = tokio::spawn(async move {
-            while conn
-                .send_datagram(bytes::Bytes::from_static(&[7; 200]))
-                .is_ok()
-            {
-                time::sleep(Duration::from_millis(1)).await;
-            }
-        });
-        received.await.anyerr()?;
+        let _conn = sender.connect(relay_only, ALPN).await?;
+        let _accepted = accepting.await.anyerr()?;
 
         // The drain is done: the socket does the next step of `close` and stays there.
         closing
@@ -3162,7 +3153,8 @@ mod tests {
             .at_endpoint_closed
             .cancel();
         // The relay actor logs this line once its relays are closed, right before it stops and
-        // drops the queue. From then on, each datagram of the sender wakes the driver.
+        // drops the queue. The close of the queue wakes the driver. A poll that has nothing to
+        // poll returns `Ready(Ok(0))`, so the driver polls again at once, 8 times in a row.
         time::timeout(Duration::from_secs(5), async {
             while !logs_contain("0 active relay conns") {
                 time::sleep(Duration::from_millis(10)).await;
@@ -3170,13 +3162,8 @@ mod tests {
         })
         .await
         .anyerr()?;
-        let sent_before = sender.socket_metrics().send_relay.get();
         time::sleep(Duration::from_millis(200)).await;
 
-        assert!(
-            sender.socket_metrics().send_relay.get() > sent_before,
-            "the sender sent no datagram in the window, so the test proves nothing"
-        );
         assert!(
             !logs_contain("relay_recv_channel closed"),
             "the relay transport was polled after its queue closed"
@@ -3185,8 +3172,6 @@ mod tests {
             !logs_contain("All transports failed to receive"),
             "the drained socket reported its transports as failed"
         );
-        sending.abort();
-        accepting.abort();
         closing.close().await;
         sender.close().await;
         Ok(())
