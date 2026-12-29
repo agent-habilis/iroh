@@ -46,8 +46,18 @@ impl PingTracker {
         self.max_timeout
     }
 
-    /// Starts a new ping with an RTT-based timeout.
+    /// Starts a new regular ping, which has the maximum ping timeout.
+    ///
+    /// The timeout does not follow the RTT: a relay that is near answers in less than a
+    /// millisecond, and a short stall of this host or of the relay is not a broken connection.
     pub fn new_ping(&mut self) -> [u8; 8] {
+        self.new_ping_with_timeout(self.max_timeout)
+    }
+
+    /// Starts a new ping with an RTT-based timeout, for a connection that may be broken.
+    ///
+    /// Use this after a network change, to find a broken connection fast.
+    pub fn new_health_check_ping(&mut self) -> [u8; 8] {
         let timeout = self.ping_timeout();
         self.new_ping_with_timeout(timeout)
     }
@@ -80,7 +90,7 @@ impl PingTracker {
         }
     }
 
-    /// Returns the timeout for the next ping.
+    /// Returns the timeout for the next health check ping.
     ///
     /// Uses 3x the last measured RTT (to account for jitter), falling back to
     /// the default timeout if no RTT has been measured yet.
