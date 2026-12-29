@@ -357,6 +357,7 @@ mod tests {
     use n0_error::{Result, StdResultExt};
     use n0_future::StreamExt;
     use n0_tracing_test::traced_test;
+    use tokio::time::Instant;
 
     use super::*;
     use crate::{
@@ -1412,6 +1413,7 @@ mod tests {
         for second in 1..=limit {
             tokio::time::sleep(Duration::from_secs(1)).await;
             let now = tries();
+            assert!(now <= before + 1, "more than 1 try at {second} s");
             if now > before {
                 at.push(second);
             }
@@ -1474,6 +1476,7 @@ mod tests {
         };
         let client = endpoint(SecretKey::generate())?.bind().await?;
         let server = endpoint(SecretKey::generate())?.bind().await?;
+        let dialing = Instant::now();
         let (dialed, _accepted) = connect(&client, &server).await?;
         let direct = || {
             let paths = dialed.paths();
@@ -1483,30 +1486,33 @@ mod tests {
                 .map(|p| p.id())
                 .collect::<Vec<_>>()
         };
-        let until = async |is_direct: bool, limit: u64| {
+        let until = async |is_direct: bool, limit: Instant| {
             let changed = async {
                 while direct().is_empty() == is_direct {
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
             };
-            let changed = tokio::time::timeout(Duration::from_secs(limit), changed);
-            changed.await.is_ok()
+            tokio::time::timeout_at(limit, changed).await.is_ok()
         };
-        assert!(until(true, 10).await, "the connection gets a direct path");
-        // The first tries are over.
+        let second_check = dialing + Duration::from_secs(15);
+        assert!(
+            until(true, second_check).await,
+            "the connection gets a direct path"
+        );
+        // The first check, after 5 s, is over. The second one comes 15 s after the connection.
         tokio::time::sleep(Duration::from_secs(6)).await;
         for id in direct() {
             let path = dialed.noq_connection().path(id).expect("an open path");
             path.close().anyerr()?;
         }
         assert!(
-            until(false, 5).await,
+            until(false, second_check).await,
             "the direct path ends, paths: {:?}",
             dialed.paths()
         );
         assert!(
-            until(true, 8).await,
-            "a new direct path, paths: {:?}",
+            until(true, second_check).await,
+            "a new direct path before the second check, paths: {:?}",
             dialed.paths()
         );
         Ok(())
