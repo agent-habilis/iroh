@@ -1353,7 +1353,7 @@ mod tests {
     use super::Endpoint;
     use crate::{
         RelayMode,
-        endpoint::{ConnectOptions, Incoming, PathList, ZeroRttStatus, presets},
+        endpoint::{ConnectOptions, ConnectionError, Incoming, PathList, ZeroRttStatus, presets},
         test_utils::run_relay_server,
     };
 
@@ -1646,6 +1646,14 @@ mod tests {
         })
         .await
         .expect("client paths watcher did not close within 1s of connection close");
+        // The close reaches the server over a socket, and that takes real time.
+        tokio::time::resume();
+        let reason = conn_server.closed().await;
+        assert!(
+            matches!(reason, ConnectionError::ApplicationClosed(_)),
+            "the server reads the close of the client: {reason:?}"
+        );
+        tokio::time::pause();
         tokio::time::timeout(Duration::from_nanos(1), async {
             while paths_server.next().await.is_some() {}
         })
