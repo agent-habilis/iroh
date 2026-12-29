@@ -171,14 +171,15 @@ jobs:
           persist-credentials: false
           ref: ${{ inputs.git-ref }}
 
+      # Pinned: the nightly of 2026-12-29 does not compile `asn1-rs` (E0308).
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
-          toolchain: nightly
+          toolchain: nightly-2026-12-04
 
       - name: cargo check
         run: |
           rm -f Cargo.lock
-          cargo +nightly check -Z minimal-versions --workspace --all-features --lib --bins
+          cargo +nightly-2026-12-04 check -Z minimal-versions --workspace --all-features --lib --bins
 
   # hyper 1.9.0 replaces the `Connection` header of a response with `close` when keep-alive is off.
   # A browser refuses an upgrade whose 101 answer has no `upgrade` token, so the relay must not
