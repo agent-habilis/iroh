@@ -1364,4 +1364,151 @@ mod tests {
         router.shutdown().await.anyerr()?;
         Ok(())
     }
+
+    /// A client with 1 IP address and a server with none, connected over the custom transport.
+    async fn connected_with_no_direct_path() -> Result<(Endpoint, Endpoint, Connection, Connection)>
+    {
+        let network = TestNetwork::new();
+        let endpoint = |key: SecretKey| -> Result<Builder> {
+            let transport = network.create_transport(key.public())?;
+            Ok(Endpoint::builder(presets::Minimal)
+                .secret_key(key)
+                .relay_mode(RelayMode::Disabled)
+                .alpns(vec![ECHO_ALPN.to_vec()])
+                .clear_ip_transports()
+                .add_custom_transport(transport))
+        };
+        let client = endpoint(SecretKey::generate())?
+            .bind_addr((std::net::Ipv4Addr::LOCALHOST, 0))
+            .anyerr()?
+            .bind()
+            .await?;
+        let server = endpoint(SecretKey::generate())?.bind().await?;
+        let (dialed, accepted) = connect(&client, &server).await?;
+        Ok((client, server, dialed, accepted))
+    }
+
+    async fn connect(client: &Endpoint, server: &Endpoint) -> Result<(Connection, Connection)> {
+        let accepting = async {
+            server
+                .accept()
+                .await
+                .expect("an open endpoint")
+                .await
+                .anyerr()
+        };
+        let dialing = client.connect(custom_only_addr(server.id()), ECHO_ALPN);
+        let (dialed, accepted) = tokio::join!(dialing, accepting);
+        Ok((dialed?, accepted?))
+    }
+
+    /// The seconds from now at which `client` tries to get a direct path, from 1 s to `limit` s.
+    async fn tries_in(limit: u64, client: &Endpoint) -> Vec<u64> {
+        let tries = || client.metrics().socket.holepunch_attempts.get();
+        // Each look is between two full seconds.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let mut at = Vec::new();
+        let mut before = tries();
+        for second in 1..=limit {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let now = tries();
+            if now > before {
+                at.push(second);
+            }
+            before = now;
+        }
+        at
+    }
+
+    /// The time between two tries for a direct path doubles from 5 s up to 1 minute.
+    #[tokio::test(start_paused = true)]
+    #[traced_test]
+    async fn test_the_tries_for_a_direct_path_have_a_back_off() -> Result<()> {
+        let (client, _server, _dialed, _accepted) = connected_with_no_direct_path().await?;
+        assert_eq!(tries_in(200, &client).await, [5, 15, 35, 75, 135, 195]);
+        Ok(())
+    }
+
+    /// A new connection does not wait for the back-off of the one before it.
+    #[tokio::test(start_paused = true)]
+    #[traced_test]
+    async fn test_a_new_connection_starts_the_tries_again() -> Result<()> {
+        let (client, server, dialed, _accepted) = connected_with_no_direct_path().await?;
+        tokio::time::sleep(Duration::from_secs(42)).await;
+        dialed.close(0u32.into(), b"done");
+        let (_dialed, _accepted) = connect(&client, &server).await?;
+        assert_eq!(tries_in(12, &client).await, [5]);
+        Ok(())
+    }
+
+    /// A new address of the remote does not wait for the back-off of the addresses before it.
+    #[tokio::test(start_paused = true)]
+    #[traced_test]
+    async fn test_a_new_address_starts_the_tries_again() -> Result<()> {
+        let (client, _server, _dialed, accepted) = connected_with_no_direct_path().await?;
+        tokio::time::sleep(Duration::from_secs(42)).await;
+        let nobody = std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0)).anyerr()?;
+        let accepted = accepted.noq_connection();
+        accepted
+            .add_nat_traversal_address(nobody.local_addr().anyerr()?)
+            .anyerr()?;
+        assert_eq!(tries_in(12, &client).await, [5]);
+        Ok(())
+    }
+
+    /// A connection that loses its direct path gets one again soon.
+    #[tokio::test]
+    #[traced_test]
+    async fn test_a_direct_path_that_ends_is_followed_by_a_new_one() -> Result<()> {
+        let network = TestNetwork::new();
+        let endpoint = |key: SecretKey| -> Result<Builder> {
+            let transport = network.create_transport(key.public())?;
+            Endpoint::builder(presets::Minimal)
+                .secret_key(key)
+                .relay_mode(RelayMode::Disabled)
+                .alpns(vec![ECHO_ALPN.to_vec()])
+                .clear_ip_transports()
+                .add_custom_transport(transport)
+                .bind_addr((std::net::Ipv4Addr::LOCALHOST, 0))
+                .anyerr()
+        };
+        let client = endpoint(SecretKey::generate())?.bind().await?;
+        let server = endpoint(SecretKey::generate())?.bind().await?;
+        let (dialed, _accepted) = connect(&client, &server).await?;
+        let direct = || {
+            let paths = dialed.paths();
+            paths
+                .iter()
+                .filter(|p| p.is_ip())
+                .map(|p| p.id())
+                .collect::<Vec<_>>()
+        };
+        let until = async |is_direct: bool, limit: u64| {
+            let changed = async {
+                while direct().is_empty() == is_direct {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            };
+            let changed = tokio::time::timeout(Duration::from_secs(limit), changed);
+            changed.await.is_ok()
+        };
+        assert!(until(true, 10).await, "the connection gets a direct path");
+        // The first tries are over.
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        for id in direct() {
+            let path = dialed.noq_connection().path(id).expect("an open path");
+            path.close().anyerr()?;
+        }
+        assert!(
+            until(false, 5).await,
+            "the direct path ends, paths: {:?}",
+            dialed.paths()
+        );
+        assert!(
+            until(true, 8).await,
+            "a new direct path, paths: {:?}",
+            dialed.paths()
+        );
+        Ok(())
+    }
 }
