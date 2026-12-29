@@ -570,9 +570,17 @@ impl ActiveRelayActor {
         let mut send_datagrams_buf = Vec::with_capacity(SEND_DATAGRAM_BATCH_SIZE);
 
         // Regularly send pings so we know the connection is healthy.
-        // The first ping will be sent immediately.
         let mut ping_interval = time::interval(PING_INTERVAL);
         ping_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        ping_interval.reset(); // Skip the immediate interval
+
+        // The first ping is sent here and not by the interval: a message that is received before
+        // the first tick resets the interval, and until a pong comes the connection does not count
+        // as established.
+        let data = state.ping_tracker.new_ping();
+        let fut = client_sink.send(ClientToRelayMsg::Ping(data));
+        self.run_sending(fut, &mut state, &mut client_stream)
+            .await?;
 
         let res = loop {
             if let Some(data) = state.pong_pending.take() {
@@ -626,7 +634,10 @@ impl ActiveRelayActor {
                         ActiveRelayMessage::CheckConnection { local_ips } => {
                             match client_stream.local_addr() {
                                 Some(addr) if local_ips.contains(&addr.ip()) => {
-                                    let data = state.ping_tracker.new_ping();
+                                    let data = state.ping_tracker.new_health_check_ping();
+                                    // A regular ping would replace the health check, and give a
+                                    // broken connection the whole timeout.
+                                    ping_interval.reset();
                                     let fut = client_sink.send(ClientToRelayMsg::Ping(data));
                                     self.run_sending(fut, &mut state, &mut client_stream).await?;
                                 }
@@ -1484,10 +1495,10 @@ pub(crate) struct RelayRecvDatagram {
 mod tests {
     use std::{
         collections::BTreeSet,
-        net::SocketAddr,
+        net::{Ipv4Addr, SocketAddr},
         sync::{
             Arc,
-            atomic::{AtomicBool, Ordering},
+            atomic::{AtomicBool, AtomicUsize, Ordering},
         },
         time::Duration,
     };
@@ -1500,13 +1511,18 @@ mod tests {
     };
     use n0_error::{AnyError as Error, Result, StackResultExt, StdResultExt};
     use n0_tracing_test::traced_test;
-    use tokio::sync::{mpsc, oneshot};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, TcpStream},
+        sync::{mpsc, oneshot, watch},
+    };
     use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
     use tracing::{Instrument, info, info_span};
+    use url::Url;
 
     use super::{
         ActiveRelayActor, ActiveRelayActorOptions, ActiveRelayHandle, ActiveRelayMessage,
-        ActiveRelayPrioMessage, Config, ConnectedRelayState, HomeRelayWatch,
+        ActiveRelayPrioMessage, Config, ConnectedRelayState, HomeRelayWatch, PING_INTERVAL,
         RELAY_INACTIVE_CLEANUP_TIME, RelayActor, RelayConnectionOptions, RelayConnectionState,
         RelayMap, RelayRecvDatagram, RelaySendItem, UNDELIVERABLE_DATAGRAM_TIMEOUT,
     };
@@ -1932,6 +1948,253 @@ mod tests {
         Ok(())
     }
 
+    /// A TCP forwarder in front of a relay, which can hold back what the relay sends.
+    struct HoldingForwarder {
+        url: RelayUrl,
+        /// How many connections the forwarder accepted.
+        connections: Arc<AtomicUsize>,
+        /// While this is `true`, nothing from the relay goes on to a client.
+        hold: watch::Sender<bool>,
+        /// Whether the forwarder has bytes of the relay that it holds back, or held back before.
+        has_held: watch::Receiver<bool>,
+        _task: AbortOnDropHandle<()>,
+    }
+
+    impl HoldingForwarder {
+        async fn spawn(relay_url: RelayUrl) -> Result<Self> {
+            let relay_port = relay_url.port().context("the test relay has a port")?;
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.anyerr()?;
+            let mut url = Url::from(relay_url);
+            url.set_port(Some(listener.local_addr().anyerr()?.port()))
+                .expect("an https url takes a port");
+            let connections = Arc::new(AtomicUsize::new(0));
+            let (hold, hold_rx) = watch::channel(false);
+            let (has_held_tx, has_held) = watch::channel(false);
+            let task = tokio::spawn({
+                let connections = connections.clone();
+                async move {
+                    while let Ok((client, _)) = listener.accept().await {
+                        connections.fetch_add(1, Ordering::Relaxed);
+                        let relay = TcpStream::connect((Ipv4Addr::LOCALHOST, relay_port)).await;
+                        let Ok(relay) = relay else { return };
+                        let (mut from_client, mut to_client) = client.into_split();
+                        let (mut from_relay, mut to_relay) = relay.into_split();
+                        tokio::spawn(async move {
+                            tokio::io::copy(&mut from_client, &mut to_relay).await.ok();
+                        });
+                        let mut hold = hold_rx.clone();
+                        let has_held = has_held_tx.clone();
+                        tokio::spawn(async move {
+                            let mut buf = vec![0; 4096];
+                            while let Ok(len @ 1..) = from_relay.read(&mut buf).await {
+                                if *hold.borrow() {
+                                    has_held.send_replace(true);
+                                }
+                                if hold.wait_for(|hold| !hold).await.is_err()
+                                    || to_client.write_all(&buf[..len]).await.is_err()
+                                {
+                                    return;
+                                }
+                            }
+                        });
+                    }
+                }
+            });
+            Ok(Self {
+                url: url.into(),
+                connections,
+                hold,
+                has_held,
+                _task: AbortOnDropHandle::new(task),
+            })
+        }
+
+        fn connections(&self) -> usize {
+            self.connections.load(Ordering::Relaxed)
+        }
+    }
+
+    /// An [`ActiveRelayActor`] that is connected, and has the short RTT of a relay that is near.
+    struct ConnectedActor {
+        inbox: mpsc::Sender<ActiveRelayMessage>,
+        cancel_token: CancellationToken,
+        task: AbortOnDropHandle<()>,
+        // The actor stops when one of these closes.
+        _prio_inbox: mpsc::Sender<ActiveRelayPrioMessage>,
+        send_datagrams: mpsc::Sender<RelaySendItem>,
+        recv_datagrams: mpsc::Receiver<RelayRecvDatagram>,
+    }
+
+    impl ConnectedActor {
+        /// Starts the actor, and does not wait until it is connected.
+        fn spawn(url: RelayUrl, secret_key: SecretKey) -> Self {
+            let (send_datagrams, send_datagram_rx) = mpsc::channel(16);
+            let (datagram_recv_tx, recv_datagrams) = mpsc::channel(16);
+            let (prio_inbox, prio_inbox_rx) = mpsc::channel(8);
+            let (inbox, inbox_rx) = mpsc::channel(16);
+            let cancel_token = CancellationToken::new();
+            let task = start_active_relay_actor(
+                secret_key,
+                cancel_token.clone(),
+                url,
+                prio_inbox_rx,
+                inbox_rx,
+                send_datagram_rx,
+                datagram_recv_tx,
+                Default::default(),
+                info_span!("actor-under-test"),
+            );
+            Self {
+                inbox,
+                cancel_token,
+                task,
+                _prio_inbox: prio_inbox,
+                send_datagrams,
+                recv_datagrams,
+            }
+        }
+
+        async fn start(url: RelayUrl) -> Result<Self> {
+            let actor = Self::spawn(url, SecretKey::from_bytes(&[1u8; 32]));
+            tokio::time::timeout(Duration::from_secs(5), async {
+                // The actor drops a ping while it still connects.
+                while !actor.ping_server().await {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                // The pong to the health check gives the tracker its RTT. The relay answers in
+                // order, so the pong is there once the second ping has its answer.
+                actor.check_connection().await;
+                assert!(actor.ping_server().await, "the actor is connected");
+            })
+            .await
+            .std_context("the actor connects")?;
+            Ok(actor)
+        }
+
+        /// Pings the relay outside the ping tracker. Returns whether an answer came.
+        async fn ping_server(&self) -> bool {
+            let (tx, rx) = oneshot::channel();
+            let ping = ActiveRelayMessage::PingServer(tx);
+            self.inbox.send(ping).await.expect("the actor runs");
+            rx.await.is_ok()
+        }
+
+        /// Starts a health check, as after a network change that keeps the local address.
+        async fn check_connection(&self) {
+            let check = ActiveRelayMessage::CheckConnection {
+                local_ips: vec![Ipv4Addr::LOCALHOST.into()],
+            };
+            self.inbox.send(check).await.expect("the actor runs");
+        }
+
+        async fn stop(self) -> Result {
+            self.cancel_token.cancel();
+            self.task.await.std_context("wait for task to finish")
+        }
+    }
+
+    /// A pong that comes late, but within the ping timeout, keeps the relay connection.
+    ///
+    /// A relay that is near answers the first ping in less than a millisecond. The regular pings
+    /// after it keep the whole timeout all the same: a short stall of the host is not a broken
+    /// connection.
+    ///
+    /// The time is the real one, because the relay is behind a real socket.
+    #[tokio::test]
+    #[traced_test]
+    async fn a_late_pong_to_a_regular_ping_keeps_the_relay_connection() -> Result {
+        let (_relay_map, relay_url, _server) = test_utils::run_relay_server().await?;
+        let mut forwarder = HoldingForwarder::spawn(relay_url).await?;
+        let actor = ConnectedActor::start(forwarder.url.clone()).await?;
+
+        // The next thing that the relay sends is the pong to the regular ping.
+        forwarder.hold.send_replace(true);
+        let pong = forwarder.has_held.wait_for(|has_held| *has_held);
+        tokio::time::timeout(PING_INTERVAL + Duration::from_secs(5), pong)
+            .await
+            .std_context("the pong to the regular ping")?
+            .std_context("the forwarder runs")?;
+        // Longer than the timeout of a health check on this relay, 500 ms.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        forwarder.hold.send_replace(false);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        assert_eq!(
+            forwarder.connections(),
+            1,
+            "the actor connected again after a late pong"
+        );
+        actor.stop().await
+    }
+
+    /// A connection counts as established soon after it is up, also when a datagram comes before the
+    /// first ping: when the relay stops, the connection is lost, and not a failed handshake.
+    #[tokio::test]
+    #[traced_test]
+    async fn an_early_datagram_does_not_hold_back_the_first_ping() -> Result {
+        let (_relay_map, relay_url, server) = test_utils::run_relay_server().await?;
+        // The timer of the runtime ticks each millisecond, and the datagram has to come before the
+        // next tick. So not each connection shows the problem.
+        let mut actors = Vec::new();
+        for seed in 1..=20 {
+            let secret_key = SecretKey::from_bytes(&[seed; 32]);
+            let remote_endpoint = secret_key.public();
+            let mut actor = ConnectedActor::spawn(relay_url.clone(), secret_key);
+            // The relay sends the datagram back to the actor.
+            let item = RelaySendItem {
+                remote_endpoint,
+                url: relay_url.clone(),
+                datagrams: Datagrams::from(b"early"),
+            };
+            actor.send_datagrams.send(item).await.anyerr()?;
+            tokio::time::timeout(Duration::from_secs(5), actor.recv_datagrams.recv())
+                .await
+                .std_context("the datagram comes back")?;
+            actors.push(actor);
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        server.shutdown().await.anyerr()?;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        assert!(
+            logs_contain("Lost connection to relay server"),
+            "the actors saw that the relay stopped"
+        );
+        assert!(
+            !logs_contain("Failed to handshake with relay server"),
+            "a connection that carried a datagram did not count as established"
+        );
+        for actor in actors {
+            actor.stop().await?;
+        }
+        Ok(())
+    }
+
+    /// A regular ping that is due during a health check does not replace it: a broken connection
+    /// is found in the short time of the health check.
+    #[tokio::test]
+    #[traced_test]
+    async fn a_regular_ping_does_not_extend_a_health_check() -> Result {
+        let (_relay_map, relay_url, _server) = test_utils::run_relay_server().await?;
+        let forwarder = HoldingForwarder::spawn(relay_url).await?;
+        let actor = ConnectedActor::start(forwarder.url.clone()).await?;
+
+        // The connection breaks, and the health check starts just before the regular ping is due.
+        forwarder.hold.send_replace(true);
+        tokio::time::sleep(PING_INTERVAL - Duration::from_millis(250)).await;
+        assert_eq!(forwarder.connections(), 1, "the actor is still connected");
+        actor.check_connection().await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+
+        assert_eq!(
+            forwarder.connections(),
+            2,
+            "the health check did not find the broken connection in its short time"
+        );
+        actor.stop().await
+    }
+
     #[tokio::test]
     async fn test_ping_tracker() {
         tokio::time::pause();
@@ -1959,6 +2222,23 @@ mod tests {
 
         let res = tokio::time::timeout(Duration::from_secs(10), tracker.timeout()).await;
         assert!(res.is_err(), "ping timeout should only happen once");
+    }
+
+    /// A short RTT shortens the timeout of a health check, and not the one of a regular ping.
+    #[tokio::test(start_paused = true)]
+    async fn only_a_health_check_ping_follows_the_rtt() {
+        let mut tracker = PingTracker::default();
+        let ping = tracker.new_ping();
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        tracker.pong_received(ping);
+
+        tracker.new_ping();
+        let res = tokio::time::timeout(Duration::from_millis(4900), tracker.timeout()).await;
+        assert!(res.is_err(), "a regular ping has the whole timeout");
+
+        tracker.new_health_check_ping();
+        let res = tokio::time::timeout(Duration::from_millis(600), tracker.timeout()).await;
+        assert!(res.is_ok(), "a health check ping ends early");
     }
 
     #[tokio::test]
