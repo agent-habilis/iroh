@@ -3067,7 +3067,7 @@ checksum = "38bf9645c8b145698bb0b18a4637dcacbc421ea49bef2317e4fd8065a387cf21"
 [[package]]
 name = "noq"
 version = "1.1.0"
-source = "git+https://github.com/agent-habilis/noq?rev=d42da7d06414afad239b234637f77f4e42f5ddbf#d42da7d06414afad239b234637f77f4e42f5ddbf"
+source = "git+https://github.com/agent-habilis/noq?rev=6826a40b7a88e24ff56c8a7b5713386f2c55f569#6826a40b7a88e24ff56c8a7b5713386f2c55f569"
 dependencies = [
  "bytes",
  "cfg_aliases",
@@ -3088,7 +3088,7 @@ dependencies = [
 [[package]]
 name = "noq-proto"
 version = "1.1.0"
-source = "git+https://github.com/agent-habilis/noq?rev=d42da7d06414afad239b234637f77f4e42f5ddbf#d42da7d06414afad239b234637f77f4e42f5ddbf"
+source = "git+https://github.com/agent-habilis/noq?rev=6826a40b7a88e24ff56c8a7b5713386f2c55f569#6826a40b7a88e24ff56c8a7b5713386f2c55f569"
 dependencies = [
  "aes-gcm",
  "aws-lc-rs",
