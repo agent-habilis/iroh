@@ -619,9 +619,17 @@ impl ActiveRelayActor {
         let mut send_datagrams_buf = Vec::with_capacity(SEND_DATAGRAM_BATCH_SIZE);
 
         // Regularly send pings so we know the connection is healthy.
-        // The first ping will be sent immediately.
         let mut ping_interval = time::interval(PING_INTERVAL);
         ping_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        ping_interval.reset(); // Skip the immediate interval
+
+        // The first ping is sent here and not by the interval: a message that is received before
+        // the first tick resets the interval, and until a pong comes the connection does not count
+        // as established.
+        let data = state.ping_tracker.new_ping();
+        let fut = client_sink.send(ClientToRelayMsg::Ping(data));
+        self.run_sending(fut, &mut state, &mut client_stream)
+            .await?;
 
         let res = loop {
             if let Some(data) = state.pong_pending.take() {
@@ -675,7 +683,10 @@ impl ActiveRelayActor {
                         ActiveRelayMessage::CheckConnection { local_ips } => {
                             match client_stream.local_addr() {
                                 Some(addr) if local_ips.contains(&addr.ip()) => {
-                                    let data = state.ping_tracker.new_ping();
+                                    let data = state.ping_tracker.new_health_check_ping();
+                                    // A regular ping would replace the health check, and give a
+                                    // broken connection the whole timeout.
+                                    ping_interval.reset();
                                     let fut = client_sink.send(ClientToRelayMsg::Ping(data));
                                     self.run_sending(fut, &mut state, &mut client_stream).await?;
                                 }
@@ -2642,6 +2653,23 @@ mod tests {
 
         let res = tokio::time::timeout(Duration::from_secs(10), tracker.timeout()).await;
         assert!(res.is_err(), "ping timeout should only happen once");
+    }
+
+    /// A short RTT shortens the timeout of a health check, and not the one of a regular ping.
+    #[tokio::test(start_paused = true)]
+    async fn only_a_health_check_ping_follows_the_rtt() {
+        let mut tracker = PingTracker::default();
+        let ping = tracker.new_ping();
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        tracker.pong_received(ping);
+
+        tracker.new_ping();
+        let res = tokio::time::timeout(Duration::from_millis(4900), tracker.timeout()).await;
+        assert!(res.is_err(), "a regular ping has the whole timeout");
+
+        tracker.new_health_check_ping();
+        let res = tokio::time::timeout(Duration::from_millis(600), tracker.timeout()).await;
+        assert!(res.is_ok(), "a health check ping ends early");
     }
 
     #[tokio::test]
