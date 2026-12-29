@@ -3386,6 +3386,41 @@ mod tests {
         );
     }
 
+    // A path that this endpoint closed stays in `paths` until noq reports it abandoned. It is
+    // not open, so the selector must not see it: a selector that picks it selects a path that
+    // is gone, and `open_path_on_conn` takes the path for open and opens nothing.
+    #[cfg(with_crypto_provider)]
+    #[tokio::test]
+    async fn a_path_that_is_closing_is_not_offered_to_the_selector() {
+        let t = three_paths().await;
+        let (path_state, _path_state_receiver) = PathStateSender::new();
+        let ip = |port| {
+            transports::FourTuple::from_remote(transports::Addr::from(std::net::SocketAddr::from(
+                ([127, 0, 0, 1], port),
+            )))
+        };
+        let open = ip(4000);
+        let mut state = ConnectionState {
+            handle: t.conn.weak_handle(),
+            path_state,
+            paths: Default::default(),
+            closing: Default::default(),
+            has_been_direct: false,
+        };
+        state.paths.insert(PathId::ZERO, open.clone());
+        state.paths.insert(PathId::MAX, ip(4001));
+        state.closing.insert(PathId::MAX);
+        let mut connections = FxHashMap::default();
+        connections.insert(ConnId(t.conn.stable_id()), state);
+
+        let offered: Vec<_> = PathSelectionContext::new(None, &connections)
+            .paths()
+            .map(|path| path.network_path().clone())
+            .collect();
+
+        assert_eq!(offered, vec![open]);
+    }
+
     #[cfg(with_crypto_provider)]
     #[tokio::test]
     async fn a_refused_close_leaves_the_path_for_the_selector() {

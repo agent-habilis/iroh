@@ -5296,6 +5296,103 @@ mod tests {
         Ok(())
     }
 
+    // A server that has the Initial of a client and never gets the rest of the handshake keeps a
+    // connection in the handshake. noq has no multipath yet for it, and it refuses to close a
+    // path for being idle and logs a warning. The path idle timeout must start after the
+    // handshake.
+    #[tokio::test]
+    async fn a_handshake_that_stalls_gets_no_path_idle_timeout() -> Result {
+        let warnings = NoqWarnings::default();
+        let _guard = warnings.install();
+        let short_idle = super::QuicTransportConfig::builder()
+            .default_path_max_idle_timeout(Duration::from_secs(1))
+            .build();
+        let server = Endpoint::builder(presets::Minimal)
+            .alpns(vec![TEST_ALPN.to_vec()])
+            .transport_config(short_idle.clone())
+            .bind()
+            .await?;
+        let server_port = server
+            .bound_sockets()
+            .into_iter()
+            .find(|addr| addr.is_ipv4())
+            .expect("an IPv4 socket")
+            .port();
+        let server_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, server_port));
+        let accepting = tokio::spawn({
+            let server = server.clone();
+            async move {
+                while let Some(incoming) = server.accept().await {
+                    tokio::spawn(incoming.into_future());
+                }
+            }
+        });
+
+        // A proxy between the client and the server. It passes the first packet of the client,
+        // the Initial, and drops the others. The replies of the server pass.
+        let client_side = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.anyerr()?);
+        let proxy_addr = client_side.local_addr().anyerr()?;
+        let server_side = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.anyerr()?);
+        let client_addr = Arc::new(std::sync::Mutex::new(None));
+        let forward = tokio::spawn({
+            let (client_side, server_side, client_addr) = (
+                client_side.clone(),
+                server_side.clone(),
+                client_addr.clone(),
+            );
+            async move {
+                let mut buf = vec![0u8; 2048];
+                let mut passed = false;
+                while let Ok((len, from)) = client_side.recv_from(&mut buf).await {
+                    *client_addr.lock().expect("lock") = Some(from);
+                    if !passed {
+                        passed = true;
+                        server_side.send_to(&buf[..len], server_addr).await.ok();
+                    }
+                }
+            }
+        });
+        let backward = tokio::spawn({
+            let (client_side, server_side, client_addr) = (
+                client_side.clone(),
+                server_side.clone(),
+                client_addr.clone(),
+            );
+            async move {
+                let mut buf = vec![0u8; 2048];
+                while let Ok((len, _)) = server_side.recv_from(&mut buf).await {
+                    let to = *client_addr.lock().expect("lock");
+                    if let Some(to) = to {
+                        client_side.send_to(&buf[..len], to).await.ok();
+                    }
+                }
+            }
+        });
+
+        let client = Endpoint::builder(presets::Minimal).bind().await?;
+        let to_proxy = EndpointAddr::new(server.id()).with_addrs([TransportAddr::Ip(proxy_addr)]);
+        let dialing = tokio::spawn({
+            let client = client.clone();
+            async move { client.connect(to_proxy, TEST_ALPN).await }
+        });
+
+        time::sleep(Duration::from_secs(4)).await;
+
+        assert_eq!(
+            warnings.count(),
+            0,
+            "noq warned about a path of a connection in the handshake: {:?}",
+            warnings.0.lock().expect("lock")
+        );
+        dialing.abort();
+        forward.abort();
+        backward.abort();
+        accepting.abort();
+        client.close().await;
+        server.close().await;
+        Ok(())
+    }
+
     // The idle timer of a path cannot close the last path of a connection: noq keeps it, and
     // the connection idle timeout governs the connection.
     #[tokio::test]
