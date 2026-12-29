@@ -570,9 +570,17 @@ impl ActiveRelayActor {
         let mut send_datagrams_buf = Vec::with_capacity(SEND_DATAGRAM_BATCH_SIZE);
 
         // Regularly send pings so we know the connection is healthy.
-        // The first ping will be sent immediately.
         let mut ping_interval = time::interval(PING_INTERVAL);
         ping_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        ping_interval.reset(); // Skip the immediate interval
+
+        // The first ping is sent here and not by the interval: a message that is received before
+        // the first tick resets the interval, and until a pong comes the connection does not count
+        // as established.
+        let data = state.ping_tracker.new_ping();
+        let fut = client_sink.send(ClientToRelayMsg::Ping(data));
+        self.run_sending(fut, &mut state, &mut client_stream)
+            .await?;
 
         let res = loop {
             if let Some(data) = state.pong_pending.take() {
@@ -2005,19 +2013,20 @@ mod tests {
         task: AbortOnDropHandle<()>,
         // The actor stops when one of these closes.
         _prio_inbox: mpsc::Sender<ActiveRelayPrioMessage>,
-        _send_datagrams: mpsc::Sender<RelaySendItem>,
-        _recv_datagrams: mpsc::Receiver<RelayRecvDatagram>,
+        send_datagrams: mpsc::Sender<RelaySendItem>,
+        recv_datagrams: mpsc::Receiver<RelayRecvDatagram>,
     }
 
     impl ConnectedActor {
-        async fn start(url: RelayUrl) -> Result<Self> {
+        /// Starts the actor, and does not wait until it is connected.
+        fn spawn(url: RelayUrl, secret_key: SecretKey) -> Self {
             let (send_datagrams, send_datagram_rx) = mpsc::channel(16);
             let (datagram_recv_tx, recv_datagrams) = mpsc::channel(16);
             let (prio_inbox, prio_inbox_rx) = mpsc::channel(8);
             let (inbox, inbox_rx) = mpsc::channel(16);
             let cancel_token = CancellationToken::new();
             let task = start_active_relay_actor(
-                SecretKey::from_bytes(&[1u8; 32]),
+                secret_key,
                 cancel_token.clone(),
                 url,
                 prio_inbox_rx,
@@ -2027,14 +2036,18 @@ mod tests {
                 Default::default(),
                 info_span!("actor-under-test"),
             );
-            let actor = Self {
+            Self {
                 inbox,
                 cancel_token,
                 task,
                 _prio_inbox: prio_inbox,
-                _send_datagrams: send_datagrams,
-                _recv_datagrams: recv_datagrams,
-            };
+                send_datagrams,
+                recv_datagrams,
+            }
+        }
+
+        async fn start(url: RelayUrl) -> Result<Self> {
+            let actor = Self::spawn(url, SecretKey::from_bytes(&[1u8; 32]));
             tokio::time::timeout(Duration::from_secs(5), async {
                 // The actor drops a ping while it still connects.
                 while !actor.ping_server().await {
@@ -2104,6 +2117,50 @@ mod tests {
             "the actor connected again after a late pong"
         );
         actor.stop().await
+    }
+
+    /// A connection counts as established soon after it is up, also when a datagram comes before the
+    /// first ping: when the relay stops, the connection is lost, and not a failed handshake.
+    #[tokio::test]
+    #[traced_test]
+    async fn an_early_datagram_does_not_hold_back_the_first_ping() -> Result {
+        let (_relay_map, relay_url, server) = test_utils::run_relay_server().await?;
+        // The timer of the runtime ticks each millisecond, and the datagram has to come before the
+        // next tick. So not each connection shows the problem.
+        let mut actors = Vec::new();
+        for seed in 1..=20 {
+            let secret_key = SecretKey::from_bytes(&[seed; 32]);
+            let remote_endpoint = secret_key.public();
+            let mut actor = ConnectedActor::spawn(relay_url.clone(), secret_key);
+            // The relay sends the datagram back to the actor.
+            let item = RelaySendItem {
+                remote_endpoint,
+                url: relay_url.clone(),
+                datagrams: Datagrams::from(b"early"),
+            };
+            actor.send_datagrams.send(item).await.anyerr()?;
+            tokio::time::timeout(Duration::from_secs(5), actor.recv_datagrams.recv())
+                .await
+                .std_context("the datagram comes back")?;
+            actors.push(actor);
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        server.shutdown().await.anyerr()?;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        assert!(
+            logs_contain("Lost connection to relay server"),
+            "the actors saw that the relay stopped"
+        );
+        assert!(
+            !logs_contain("Failed to handshake with relay server"),
+            "a connection that carried a datagram did not count as established"
+        );
+        for actor in actors {
+            actor.stop().await?;
+        }
+        Ok(())
     }
 
     /// A regular ping that is due during a health check does not replace it: a broken connection
