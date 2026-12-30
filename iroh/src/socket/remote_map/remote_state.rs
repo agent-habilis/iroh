@@ -59,7 +59,7 @@ const GOOD_ENOUGH_LATENCY: Duration = Duration::from_millis(10);
 // /// It's also the idle time at which we stop doing QAD queries to keep NAT mappings alive.
 // pub(super) const SESSION_ACTIVE_TIMEOUT: Duration = Duration::from_secs(45);
 
-/// How often we try to upgrade to a better path.
+/// The longest time between two checks for a better path.
 ///
 /// Even if we have some non-relay route that works.
 const UPGRADE_INTERVAL: Duration = Duration::from_secs(60);
@@ -102,6 +102,31 @@ pub(super) struct RemoteStateActor {
     ///
     /// This is on a separate struct so that we can have parallel mutable borrows to `connections` and `state`.
     state: State,
+}
+
+/// The time of the next check for a better path, see [`RemoteStateActor::check_connections`].
+///
+/// The first wait is [`HOLEPUNCH_ATTEMPTS_INTERVAL`], and it doubles up to [`UPGRADE_INTERVAL`]: a
+/// network that is away for a short time is tried again soon, and one that has no direct path
+/// costs little.
+#[derive(Debug)]
+struct Checks {
+    at: Instant,
+    wait: Duration,
+}
+
+impl Checks {
+    fn start(now: Instant) -> Self {
+        Self {
+            at: now + HOLEPUNCH_ATTEMPTS_INTERVAL,
+            wait: HOLEPUNCH_ATTEMPTS_INTERVAL,
+        }
+    }
+
+    fn next(&mut self, now: Instant) {
+        self.wait = (self.wait * 2).min(UPGRADE_INTERVAL);
+        self.at = now + self.wait;
+    }
 }
 
 /// State of the [`RemoteStateActor`] and hooks into the rest of the remote endpoint.
@@ -154,6 +179,9 @@ struct State {
     selected_path: Option<transports::FourTuple>,
     /// Time at which we should schedule the next holepunch attempt.
     scheduled_holepunch: Option<Instant>,
+    /// Starts again when a connection is added, when an address is new, and when a connection loses
+    /// its last direct path.
+    checks: Checks,
     /// When to next attempt opening paths in [`Self::pending_open_paths`].
     scheduled_open_path: Option<Instant>,
     /// Paths which we still need to open.
@@ -200,6 +228,10 @@ impl RemoteStateActor {
                 last_holepunch: None,
                 selected_path: Default::default(),
                 scheduled_holepunch: None,
+                checks: Checks {
+                    at: Instant::now() + UPGRADE_INTERVAL,
+                    wait: UPGRADE_INTERVAL,
+                },
                 scheduled_open_path: None,
                 pending_open_paths: VecDeque::new(),
                 address_lookup_stream: None,
@@ -253,9 +285,6 @@ impl RemoteStateActor {
         let idle_timeout = time::sleep(ACTOR_MAX_IDLE_TIMEOUT);
         n0_future::pin!(idle_timeout);
 
-        let check_connections = time::interval(UPGRADE_INTERVAL);
-        n0_future::pin!(check_connections);
-
         loop {
             let scheduled_path_open = match self.state.scheduled_open_path {
                 Some(when) => MaybeFuture::Some(time::sleep_until(when)),
@@ -267,6 +296,8 @@ impl RemoteStateActor {
                 None => MaybeFuture::None,
             };
             n0_future::pin!(scheduled_hp);
+            let next_check = time::sleep_until(self.state.checks.at);
+            n0_future::pin!(next_check);
             if !self.is_idle(&inbox) {
                 idle_timeout
                     .as_mut()
@@ -336,7 +367,8 @@ impl RemoteStateActor {
                 Some(item) = maybe_next(self.state.address_lookup_stream.as_mut()), if self.state.address_lookup_stream.is_some() => {
                     self.state.handle_address_lookup_item(item);
                 }
-                _ = check_connections.tick() => {
+                _ = &mut next_check => {
+                    self.state.checks.next(Instant::now());
                     self.check_connections();
                 }
                 _ = &mut idle_timeout => {
@@ -480,6 +512,7 @@ impl RemoteStateActor {
                 }
             }
         }
+        self.state.checks = Checks::start(Instant::now());
         self.trigger_holepunching();
         self.select_path();
         tx.send(path_state_receiver).ok();
@@ -622,6 +655,9 @@ impl RemoteStateActor {
                     || !local_candidates.is_subset(&last_hp.local_candidates)
             })
             .unwrap_or(true);
+        if new_candidates {
+            self.state.checks = Checks::start(Instant::now());
+        }
         if !new_candidates && let Some(ref last_hp) = self.state.last_holepunch {
             let next_hp = last_hp.when + HOLEPUNCH_ATTEMPTS_INTERVAL;
             let now = Instant::now();
@@ -671,6 +707,9 @@ impl RemoteStateActor {
                     return;
                 };
                 conn_state.update_path_idle_timeouts(&conn);
+                if network_path.is_ip() && !conn_state.paths.values().any(|path| path.is_ip()) {
+                    self.state.checks = Checks::start(Instant::now());
+                }
 
                 // We track all known remote addresses for the peer in `State::paths`. The paths are tracked
                 // by remote address only (we ignore the local IP). Therefore, we mark a remote addr as abandoned
@@ -698,6 +737,10 @@ impl RemoteStateActor {
             }
             NoqPathEvent::Discarded { id, path_stats, .. } => {
                 debug!(%conn_id, path_id = %id, ?path_stats, "path discarded");
+            }
+            NoqPathEvent::Idle { id, .. } => {
+                debug!(%conn_id, path_id = %id, "the only path is idle");
+                self.state.open_relay_paths(conn_id, conn_state, &conn);
             }
             NoqPathEvent::RemoteStatus { .. } | NoqPathEvent::ObservedAddr { .. } => {
                 // Nothing to do for these events.
@@ -1249,6 +1292,28 @@ impl State {
         }
     }
 
+    /// Opens a path to each known relay address of the remote that `conn` has no path to.
+    ///
+    /// The fallback for a connection whose only path is idle. A relay that did not answer when
+    /// its path was opened first can answer now.
+    fn open_relay_paths(
+        &mut self,
+        conn_id: ConnId,
+        conn_state: &ConnectionState,
+        conn: &noq::Connection,
+    ) {
+        let relays: Vec<_> = self
+            .paths
+            .addrs()
+            .filter(|addr| addr.is_relay())
+            .cloned()
+            .collect();
+        for relay in relays {
+            let relay = transports::FourTuple::from_remote(relay);
+            self.open_path_on_conn(conn_id, conn_state, conn, &relay);
+        }
+    }
+
     /// Returns the [`PathStatus`] for `addr`.
     ///
     /// Returns [`PathStatus::Available`] if `addr` is the currently-selected path,
@@ -1459,10 +1524,8 @@ impl ConnectionState {
 
     /// Sets the idle timeout of the open paths of the connection.
     ///
-    /// A path that idles is closed by noq. That is useful only when another path can carry
-    /// the connection. With one open path, noq refuses to close it and logs a warning, and the
-    /// connection idle timeout ends the connection anyway. So the paths have no idle timeout
-    /// while only one is open, and get it back when a second one opens.
+    /// A path that idles is closed by noq if another path can carry the connection. The only
+    /// path stays, and noq tells that it is idle, see [`State::open_relay_paths`].
     fn update_path_idle_timeouts(&mut self, conn: &noq::Connection) {
         let open: Vec<_> = self
             .paths
@@ -1479,14 +1542,12 @@ impl ConnectionState {
             let Some(path) = conn.path(*path_id) else {
                 continue;
             };
-            let timeout = if open.len() <= 1 {
-                None
-            } else if *is_relay {
-                Some(RELAY_PATH_MAX_IDLE_TIMEOUT)
+            let timeout = if *is_relay {
+                RELAY_PATH_MAX_IDLE_TIMEOUT
             } else {
-                Some(self.path_idle_timeout)
+                self.path_idle_timeout
             };
-            let result = path.set_max_idle_timeout(timeout);
+            let result = path.set_max_idle_timeout(Some(timeout));
             debug!(
                 conn_id = %ConnId(conn.stable_id()),
                 %path_id,

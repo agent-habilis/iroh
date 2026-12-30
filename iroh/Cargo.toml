@@ -72,8 +72,8 @@ portable-atomic = "1"
 # stays on crates.io: the fork takes it from there too, so `noq` and `netwatch` share one copy.
 # Pinned here, not in a `[patch]`, because `[patch]` is not inherited across workspaces. Drop
 # this hunk when upstream takes the change.
-noq = { version = "1.1.0", git = "https://github.com/agent-habilis/noq", rev = "5ae15e836a5078c5cb7b54c2d8a70b70f032fb37", default-features = false, features = ["rustls"] }
-noq-proto = { version = "1.1.0", git = "https://github.com/agent-habilis/noq", rev = "5ae15e836a5078c5cb7b54c2d8a70b70f032fb37", default-features = false }
+noq = { version = "1.1.0", git = "https://github.com/agent-habilis/noq", rev = "6826a40b7a88e24ff56c8a7b5713386f2c55f569", default-features = false, features = ["rustls"] }
+noq-proto = { version = "1.1.0", git = "https://github.com/agent-habilis/noq", rev = "6826a40b7a88e24ff56c8a7b5713386f2c55f569", default-features = false }
 noq-udp = { version = "1.1.0", default-features = false }
 rand = "0.10"
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "stream"] }
@@ -113,7 +113,7 @@ hickory-resolver = { version = "0.26.4", default-features = false }
 # cross the portmapper/iroh boundary, so it fails to compile rather than merely
 # duplicating. Either both move or neither does.
 portmapper = { version = "0.19.1", git = "https://github.com/agent-habilis/net-tools", rev = "6a6c21ed71224a47f5361beb5ea480a44cf31d8f", optional = true, default-features = false }
-noq = { version = "1.1.0", git = "https://github.com/agent-habilis/noq", rev = "5ae15e836a5078c5cb7b54c2d8a70b70f032fb37", default-features = false, features = ["runtime-tokio", "rustls"] }
+noq = { version = "1.1.0", git = "https://github.com/agent-habilis/noq", rev = "6826a40b7a88e24ff56c8a7b5713386f2c55f569", default-features = false, features = ["runtime-tokio", "rustls"] }
 tokio = { version = "1", features = [
     "io-util",
     "macros",

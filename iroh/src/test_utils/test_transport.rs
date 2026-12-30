@@ -345,18 +345,32 @@ impl CustomEndpoint for TestTransport {
 
 #[cfg(test)]
 mod tests {
-    use std::{sync::Arc, time::Duration};
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicIsize, Ordering},
+        },
+        time::Duration,
+    };
 
     use iroh_relay::RelayMap;
     use n0_error::{Result, StdResultExt};
+    use n0_future::StreamExt;
     use n0_tracing_test::traced_test;
+    use tokio::time::Instant;
 
     use super::*;
     use crate::{
         Endpoint, EndpointAddr, RelayMode, SecretKey, TransportAddr,
-        endpoint::{Builder, Connection, presets, transports::AddrKind},
+        endpoint::{
+            Builder, Connection, ConnectionError, QuicTransportConfig, Side, presets,
+            transports::AddrKind,
+        },
         protocol::{AcceptError, ProtocolHandler, Router},
-        socket::biased_rtt_path_selector::{BiasedRttPathSelector, TransportBias},
+        socket::{
+            MAX_MULTIPATH_PATHS,
+            biased_rtt_path_selector::{BiasedRttPathSelector, TransportBias},
+        },
         test_utils::run_relay_server,
     };
 
@@ -1067,6 +1081,503 @@ mod tests {
         verify_echo(&conn, b"custom after ip").await?;
         conn.close(0u32.into(), b"done");
         router.shutdown().await.anyerr()?;
+        Ok(())
+    }
+
+    /// A transport that sends `left` more datagrams to `peer`, then none, and then it receives nothing.
+    #[derive(Debug, Clone)]
+    struct FallsSilent {
+        inner: Arc<TestTransport>,
+        peer: CustomAddr,
+        // Each sender of the transport counts.
+        left: Arc<AtomicIsize>,
+    }
+
+    impl CustomSender for FallsSilent {
+        fn is_valid_send_addr(&self, addr: &CustomAddr) -> bool {
+            self.inner.create_sender().is_valid_send_addr(addr)
+        }
+
+        fn poll_send(
+            &self,
+            cx: &mut std::task::Context,
+            dst: &CustomAddr,
+            src: Option<&CustomAddr>,
+            transmit: &Transmit<'_>,
+        ) -> Poll<io::Result<()>> {
+            if *dst == self.peer && self.left.fetch_sub(1, Ordering::Relaxed) <= 0 {
+                return Poll::Ready(Ok(()));
+            }
+            self.inner.create_sender().poll_send(cx, dst, src, transmit)
+        }
+    }
+
+    impl CustomTransport for FallsSilent {
+        fn bind(&self) -> io::Result<Box<dyn CustomEndpoint>> {
+            Ok(Box::new(self.clone()))
+        }
+    }
+
+    impl CustomEndpoint for FallsSilent {
+        fn watch_local_addrs(&self) -> n0_watcher::Direct<Vec<CustomAddr>> {
+            self.inner.watch_local_addrs()
+        }
+
+        fn create_sender(&self) -> Arc<dyn CustomSender> {
+            Arc::new(self.clone())
+        }
+
+        fn poll_recv(
+            &mut self,
+            cx: &mut std::task::Context,
+            bufs: &mut [io::IoSliceMut<'_>],
+            metas: &mut [noq_udp::RecvMeta],
+            recv_infos: &mut [RecvInfo],
+        ) -> Poll<io::Result<usize>> {
+            let mut inner = (*self.inner).clone();
+            loop {
+                let received = std::task::ready!(inner.poll_recv(cx, bufs, metas, recv_infos));
+                if received.is_err() || self.left.load(Ordering::Relaxed) > 0 {
+                    return Poll::Ready(received);
+                }
+            }
+        }
+    }
+
+    /// Connects over the relay and opens a path on the custom transport, where the client falls
+    /// silent: the server sees the path, and no side validates it.
+    ///
+    /// Only the endpoint on `short` has a short path idle timeout. Returns whether that end of the
+    /// connection abandons the path that does not open.
+    async fn a_path_with_no_answer_ends_on(short: Side) -> Result<bool> {
+        let (relay_map, _relay_url, _guard) = run_relay_server().await?;
+        let network = TestNetwork::new();
+        let (s1, s2) = (SecretKey::generate(), SecretKey::generate());
+        let silent = FallsSilent {
+            inner: network.create_transport(s1.public())?,
+            peer: to_custom_addr(s2.public()),
+            left: Arc::new(AtomicIsize::new(1)),
+        };
+        let t2 = network.create_transport(s2.public())?;
+        let config = |side| {
+            let builder = QuicTransportConfig::builder();
+            if side == short {
+                builder.default_path_max_idle_timeout(Duration::from_secs(1))
+            } else {
+                builder
+            }
+            .build()
+        };
+        let endpoint = |key| {
+            Endpoint::builder(presets::Minimal)
+                .secret_key(key)
+                .relay_mode(RelayMode::Custom(relay_map.clone()))
+                .ca_tls_config(crate::tls::CaTlsConfig::insecure_skip_verify())
+                .clear_ip_transports()
+        };
+        let client = endpoint(s1)
+            .add_custom_transport(Arc::new(silent))
+            .transport_config(config(Side::Client))
+            .bind()
+            .await?;
+        let server = endpoint(s2.clone())
+            .add_custom_transport(t2)
+            .transport_config(config(Side::Server))
+            .alpns(vec![ECHO_ALPN.to_vec()])
+            .bind()
+            .await?;
+        client.online().await;
+        server.online().await;
+
+        let relay_only = EndpointAddr::from_parts(
+            s2.public(),
+            server.addr().addrs.into_iter().filter(|a| a.is_relay()),
+        );
+        let accepting = async {
+            server
+                .accept()
+                .await
+                .expect("an open endpoint")
+                .await
+                .anyerr()
+        };
+        let (dialed, accepted) = tokio::join!(client.connect(relay_only, ECHO_ALPN), accepting);
+        let (dialed, accepted) = (dialed?, accepted?);
+        let conn = match short {
+            Side::Client => &dialed,
+            Side::Server => &accepted,
+        };
+        let mut events = conn.noq_connection().path_events();
+
+        let resolved = client
+            .inner()
+            .anyerr()?
+            .resolve_remote(custom_only_addr(s2.public()))
+            .await;
+        resolved.anyerr()?.anyerr()?;
+        let ended = tokio::time::timeout(Duration::from_secs(8), async {
+            while let Some(event) = events.next().await {
+                if matches!(event, Ok(noq::PathEvent::Abandoned { .. })) {
+                    return true;
+                }
+            }
+            false
+        })
+        .await;
+        assert!(
+            dialed.close_reason().is_none() && is_relay_selected(&dialed),
+            "the connection stays on the relay"
+        );
+        client.close().await;
+        server.close().await;
+        Ok(ended.unwrap_or(false))
+    }
+
+    /// A path that does not open has the path idle timeout too, on the client and on the server.
+    #[tokio::test]
+    #[traced_test]
+    async fn test_path_that_does_not_open_idles_out() -> Result<()> {
+        for side in [Side::Client, Side::Server] {
+            assert!(
+                a_path_with_no_answer_ends_on(side).await?,
+                "{side:?}: the path that does not open stays"
+            );
+        }
+        Ok(())
+    }
+
+    /// Paths that do not open give their places to a path that opens.
+    #[tokio::test]
+    #[traced_test]
+    async fn test_paths_that_do_not_open_give_their_places_back() -> Result<()> {
+        let (relay_map, _relay_url, _guard) = run_relay_server().await?;
+        let network = TestNetwork::new();
+        let (s1, s2) = (SecretKey::generate(), SecretKey::generate());
+        let t1 = network.create_transport(s1.public())?;
+        let t2 = network.create_transport(s2.public())?;
+        let config = EndpointConfig::default().with_relay(relay_map);
+        let short = QuicTransportConfig::builder()
+            .default_path_max_idle_timeout(Duration::from_secs(1))
+            .build();
+        let ep1 = endpoint_builder(s1, t1, config.clone())
+            .transport_config(short)
+            .bind()
+            .await?;
+        let ep2 = endpoint_builder(s2.clone(), t2, config).bind().await?;
+        ep1.online().await;
+        ep2.online().await;
+        let router = Router::builder(ep2.clone()).accept(ECHO_ALPN, Echo).spawn();
+        let relay_only = EndpointAddr::from_parts(
+            s2.public(),
+            ep2.addr().addrs.into_iter().filter(|a| a.is_relay()),
+        );
+        let conn = ep1.connect(relay_only, ECHO_ALPN).await?;
+
+        let mut silent = Vec::new();
+        for _ in 0..MAX_MULTIPATH_PATHS {
+            let nobody = SecretKey::generate().public();
+            network.create_transport(nobody)?;
+            silent.push(TransportAddr::Custom(to_custom_addr(nobody)));
+        }
+        let silent = EndpointAddr::from_parts(s2.public(), silent);
+        for addr in [silent, custom_only_addr(s2.public())] {
+            let resolved = ep1.inner().anyerr()?.resolve_remote(addr).await;
+            resolved.anyerr()?.anyerr()?;
+        }
+        let opened = tokio::time::timeout(Duration::from_secs(10), async {
+            while !is_custom_selected(&conn) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await;
+        assert!(
+            opened.is_ok(),
+            "the path that answers opens, paths: {:?}",
+            conn.paths()
+        );
+        verify_echo(&conn, b"after the silent ones").await?;
+        conn.close(0u32.into(), b"done");
+        router.shutdown().await.anyerr()?;
+        Ok(())
+    }
+
+    /// A connection whose only path is idle opens a path to its relay, and to no other address.
+    #[tokio::test]
+    #[traced_test]
+    async fn test_an_idle_only_path_opens_the_relay_path() -> Result<()> {
+        let (relay_map, _relay_url, _guard) = run_relay_server().await?;
+        let network = TestNetwork::new();
+        let (s1, s2) = (SecretKey::generate(), SecretKey::generate());
+        let t2 = network.create_transport(s2.public())?;
+        let nobody = SecretKey::generate().public();
+        network.create_transport(nobody)?;
+        let sent_to_nobody = || {
+            let network = network.inner.lock().expect("poisoned");
+            network.channels[&nobody].1.len()
+        };
+        let left = Arc::new(AtomicIsize::new(isize::MAX));
+        let silent = FallsSilent {
+            inner: network.create_transport(s1.public())?,
+            peer: to_custom_addr(s2.public()),
+            left: left.clone(),
+        };
+        let quick = QuicTransportConfig::builder()
+            .default_path_max_idle_timeout(Duration::from_secs(1))
+            .default_path_keep_alive_interval(Duration::from_millis(200))
+            .build();
+        let config = EndpointConfig::default().with_relay(relay_map.clone());
+        let ep1 = Endpoint::builder(presets::Minimal)
+            .secret_key(s1)
+            .relay_mode(RelayMode::Custom(relay_map))
+            .ca_tls_config(crate::tls::CaTlsConfig::insecure_skip_verify())
+            .clear_ip_transports()
+            .add_custom_transport(Arc::new(silent))
+            .transport_config(quick)
+            .bind()
+            .await?;
+        let ep2 = endpoint_builder(s2.clone(), t2, config).bind().await?;
+        ep1.online().await;
+        ep2.online().await;
+        let router = Router::builder(ep2.clone()).accept(ECHO_ALPN, Echo).spawn();
+        let mut addr = mixed_addr(&ep2, s2.public());
+        addr.addrs
+            .insert(TransportAddr::Custom(to_custom_addr(nobody)));
+        let conn = ep1.connect(addr, ECHO_ALPN).await?;
+
+        let relay_path = || conn.paths().iter().find(|p| p.is_relay()).map(|p| p.id());
+        let opened = tokio::time::timeout(Duration::from_secs(5), async {
+            while relay_path().is_none() || !is_custom_selected(&conn) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+        assert!(opened.await.is_ok(), "2 paths, paths: {:?}", conn.paths());
+        let relay = relay_path().and_then(|id| conn.noq_connection().path(id));
+        relay.expect("an open path").close().anyerr()?;
+        // More than the idle timeout, and the path to nobody ends too.
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(relay_path(), None, "the only path is not idle");
+
+        let before = sent_to_nobody();
+        left.store(0, Ordering::Relaxed);
+        let echo = verify_echo(&conn, b"over the relay");
+        let echoed = tokio::time::timeout(Duration::from_secs(10), echo).await;
+        echoed.anyerr()??;
+        assert!(is_relay_selected(&conn), "paths: {:?}", conn.paths());
+        assert_eq!(sent_to_nobody(), before, "only the relay is tried again");
+        conn.close(0u32.into(), b"done");
+        router.shutdown().await.anyerr()?;
+        Ok(())
+    }
+
+    /// The only path of a connection stays when it is idle, and it does not hold the connection: when
+    /// the peer is silent, the connection ends at its own idle timeout.
+    #[tokio::test]
+    #[traced_test]
+    async fn test_a_connection_with_an_idle_only_path_ends_at_its_own_idle_timeout() -> Result<()> {
+        let network = TestNetwork::new();
+        let (s1, s2) = (SecretKey::generate(), SecretKey::generate());
+        let left = Arc::new(AtomicIsize::new(isize::MAX));
+        let silent = FallsSilent {
+            inner: network.create_transport(s1.public())?,
+            peer: to_custom_addr(s2.public()),
+            left: left.clone(),
+        };
+        let idle = Duration::from_secs(6);
+        let config = QuicTransportConfig::builder()
+            .default_path_max_idle_timeout(idle / 2)
+            .default_path_keep_alive_interval(Duration::from_millis(200))
+            .max_idle_timeout(Some(idle.try_into().anyerr()?))
+            .build();
+        let endpoint = |key: SecretKey| {
+            Endpoint::builder(presets::Minimal)
+                .secret_key(key)
+                .relay_mode(RelayMode::Disabled)
+                .clear_ip_transports()
+        };
+        let ep1 = endpoint(s1)
+            .add_custom_transport(Arc::new(silent))
+            .transport_config(config)
+            .bind()
+            .await?;
+        let ep2 = endpoint(s2.clone())
+            .add_custom_transport(network.create_transport(s2.public())?)
+            .bind()
+            .await?;
+        let router = Router::builder(ep2.clone()).accept(ECHO_ALPN, Echo).spawn();
+        let conn = ep1
+            .connect(custom_only_addr(s2.public()), ECHO_ALPN)
+            .await?;
+        verify_echo(&conn, b"the peer answers").await?;
+
+        left.store(0, Ordering::Relaxed);
+        let silent_since = Instant::now();
+        tokio::time::sleep(idle * 3 / 4).await;
+        assert_eq!(conn.paths().len(), 1, "the only path stays");
+        assert!(conn.close_reason().is_none(), "the connection is open");
+
+        let closed = tokio::time::timeout(idle * 3, conn.closed()).await;
+        assert!(
+            matches!(closed, Ok(ConnectionError::TimedOut)),
+            "the end of the connection: {closed:?}"
+        );
+        let after = silent_since.elapsed();
+        assert!(
+            after < idle + Duration::from_secs(2),
+            "the connection ended {after:?} after the peer fell silent"
+        );
+        router.shutdown().await.anyerr()?;
+        Ok(())
+    }
+
+    /// A client with 1 IP address and a server with none, connected over the custom transport.
+    async fn connected_with_no_direct_path() -> Result<(Endpoint, Endpoint, Connection, Connection)>
+    {
+        let network = TestNetwork::new();
+        let endpoint = |key: SecretKey| -> Result<Builder> {
+            let transport = network.create_transport(key.public())?;
+            Ok(Endpoint::builder(presets::Minimal)
+                .secret_key(key)
+                .relay_mode(RelayMode::Disabled)
+                .alpns(vec![ECHO_ALPN.to_vec()])
+                .clear_ip_transports()
+                .add_custom_transport(transport))
+        };
+        let client = endpoint(SecretKey::generate())?
+            .bind_addr((std::net::Ipv4Addr::LOCALHOST, 0))
+            .anyerr()?
+            .bind()
+            .await?;
+        let server = endpoint(SecretKey::generate())?.bind().await?;
+        let (dialed, accepted) = connect(&client, &server).await?;
+        Ok((client, server, dialed, accepted))
+    }
+
+    async fn connect(client: &Endpoint, server: &Endpoint) -> Result<(Connection, Connection)> {
+        let accepting = async {
+            server
+                .accept()
+                .await
+                .expect("an open endpoint")
+                .await
+                .anyerr()
+        };
+        let dialing = client.connect(custom_only_addr(server.id()), ECHO_ALPN);
+        let (dialed, accepted) = tokio::join!(dialing, accepting);
+        Ok((dialed?, accepted?))
+    }
+
+    /// The seconds from now at which `client` tries to get a direct path, from 1 s to `limit` s.
+    async fn tries_in(limit: u64, client: &Endpoint) -> Vec<u64> {
+        let tries = || client.metrics().socket.holepunch_attempts.get();
+        // Each look is between two full seconds.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let mut at = Vec::new();
+        let mut before = tries();
+        for second in 1..=limit {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let now = tries();
+            assert!(now <= before + 1, "more than 1 try at {second} s");
+            if now > before {
+                at.push(second);
+            }
+            before = now;
+        }
+        at
+    }
+
+    /// The time between two tries for a direct path doubles from 5 s up to 1 minute.
+    #[tokio::test(start_paused = true)]
+    #[traced_test]
+    async fn test_the_tries_for_a_direct_path_have_a_back_off() -> Result<()> {
+        let (client, _server, _dialed, _accepted) = connected_with_no_direct_path().await?;
+        assert_eq!(tries_in(200, &client).await, [5, 15, 35, 75, 135, 195]);
+        Ok(())
+    }
+
+    /// A new connection does not wait for the back-off of the one before it.
+    #[tokio::test(start_paused = true)]
+    #[traced_test]
+    async fn test_a_new_connection_starts_the_tries_again() -> Result<()> {
+        let (client, server, dialed, _accepted) = connected_with_no_direct_path().await?;
+        tokio::time::sleep(Duration::from_secs(42)).await;
+        dialed.close(0u32.into(), b"done");
+        let (_dialed, _accepted) = connect(&client, &server).await?;
+        assert_eq!(tries_in(12, &client).await, [5]);
+        Ok(())
+    }
+
+    /// A new address of the remote does not wait for the back-off of the addresses before it.
+    #[tokio::test(start_paused = true)]
+    #[traced_test]
+    async fn test_a_new_address_starts_the_tries_again() -> Result<()> {
+        let (client, _server, _dialed, accepted) = connected_with_no_direct_path().await?;
+        tokio::time::sleep(Duration::from_secs(42)).await;
+        let nobody = std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0)).anyerr()?;
+        let accepted = accepted.noq_connection();
+        accepted
+            .add_nat_traversal_address(nobody.local_addr().anyerr()?)
+            .anyerr()?;
+        assert_eq!(tries_in(12, &client).await, [5]);
+        Ok(())
+    }
+
+    /// A connection that loses its direct path gets one again soon.
+    #[tokio::test]
+    #[traced_test]
+    async fn test_a_direct_path_that_ends_is_followed_by_a_new_one() -> Result<()> {
+        let network = TestNetwork::new();
+        let endpoint = |key: SecretKey| -> Result<Builder> {
+            let transport = network.create_transport(key.public())?;
+            Endpoint::builder(presets::Minimal)
+                .secret_key(key)
+                .relay_mode(RelayMode::Disabled)
+                .alpns(vec![ECHO_ALPN.to_vec()])
+                .clear_ip_transports()
+                .add_custom_transport(transport)
+                .bind_addr((std::net::Ipv4Addr::LOCALHOST, 0))
+                .anyerr()
+        };
+        let client = endpoint(SecretKey::generate())?.bind().await?;
+        let server = endpoint(SecretKey::generate())?.bind().await?;
+        let dialing = Instant::now();
+        let (dialed, _accepted) = connect(&client, &server).await?;
+        let direct = || {
+            let paths = dialed.paths();
+            paths
+                .iter()
+                .filter(|p| p.is_ip())
+                .map(|p| p.id())
+                .collect::<Vec<_>>()
+        };
+        let until = async |is_direct: bool, limit: Instant| {
+            let changed = async {
+                while direct().is_empty() == is_direct {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            };
+            tokio::time::timeout_at(limit, changed).await.is_ok()
+        };
+        let second_check = dialing + Duration::from_secs(15);
+        assert!(
+            until(true, second_check).await,
+            "the connection gets a direct path"
+        );
+        // The first check, after 5 s, is over. The second one comes 15 s after the connection.
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        for id in direct() {
+            let path = dialed.noq_connection().path(id).expect("an open path");
+            path.close().anyerr()?;
+        }
+        assert!(
+            until(false, second_check).await,
+            "the direct path ends, paths: {:?}",
+            dialed.paths()
+        );
+        assert!(
+            until(true, second_check).await,
+            "a new direct path before the second check, paths: {:?}",
+            dialed.paths()
+        );
         Ok(())
     }
 }

@@ -4581,12 +4581,11 @@ mod tests {
         }
     }
 
-    // The per-path idle timeout closes an idle path. A connection with one path cannot close
-    // it: noq refuses with `LastOpenPath` and logs a warning, and the connection idle timeout
-    // ends the connection anyway. The path idle timeout must apply only when the connection has
-    // more than one open path.
+    // The per-path idle timeout closes an idle path only when another path can carry the
+    // connection. The only path stays, with no warning of noq, and the connection idle timeout
+    // governs it.
     #[tokio::test]
-    async fn the_last_path_of_a_connection_gets_no_idle_timeout() -> Result {
+    async fn the_only_path_of_a_connection_stays_when_it_is_idle() -> Result {
         let warnings = NoqWarnings::default();
         let _guard = warnings.install();
         let local = |builder: super::Builder| {
@@ -4618,11 +4617,9 @@ mod tests {
             }
         });
         let conn = client.connect(server.addr(), TEST_ALPN).await?;
-        assert_eq!(
-            conn.paths().iter().count(),
-            1,
-            "the connection has one path"
-        );
+        let path_ids = || conn.paths().iter().map(|p| p.id()).collect::<Vec<_>>();
+        let first = path_ids();
+        assert_eq!(first.len(), 1, "the connection has one path");
 
         time::sleep(Duration::from_secs(4)).await;
 
@@ -4632,6 +4629,7 @@ mod tests {
             "noq tried to close the last path of the connection for being idle: {:?}",
             warnings.messages()
         );
+        assert_eq!(path_ids(), first, "the only path stays");
         conn.close(0u8.into(), b"");
         accepting.abort();
         client.close().await;
@@ -4720,11 +4718,11 @@ mod tests {
         Ok(())
     }
 
-    // With a second path the idle timeout applies again: the IP path of a connection with a
-    // relay path idles out, because nothing keeps it alive within the short timeout, and the
-    // relay path takes over. The last path stays open, with no warning of noq.
+    // An idle path ends when the connection has a second path: nothing keeps the IP path alive
+    // within the short timeout, and the relay path takes over. The last path stays open, with
+    // no warning of noq.
     #[tokio::test]
-    async fn the_idle_timeout_comes_back_when_a_second_path_opens() -> Result {
+    async fn an_idle_path_ends_when_a_second_path_opens() -> Result {
         let warnings = NoqWarnings::default();
         let _guard = warnings.install();
         let (relay_map, _relay_url, _relay_guard) = run_relay_server().await?;
