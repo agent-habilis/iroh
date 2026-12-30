@@ -379,7 +379,8 @@ impl ActiveRelayActor {
         debug!("exiting");
     }
 
-    /// Waits out a reconnect backoff delay, or until the local network changes.
+    /// Waits out a reconnect backoff delay, or until a check of the connection comes, as after a
+    /// major change of the local network. A minor change does not end the delay.
     ///
     /// The actor serves its inboxes and drops stale datagrams in that time, so that nobody
     /// who sends to it waits for the relay server.
@@ -608,6 +609,7 @@ impl ActiveRelayActor {
         client: iroh_relay::client::Client,
     ) -> Result<(), RelayConnectionError> {
         trace!("Actor loop: connected to relay");
+        // The end of the dial: a check whose addresses were read during the dial is skipped too.
         let connected_at = Instant::now();
         event!(
             target: "iroh::_events::relay::connected",
@@ -1834,7 +1836,7 @@ mod tests {
         assert!(kept.is_ok(), "the next dial has nothing to send");
     }
 
-    /// The time until the next dial says nothing about a new network.
+    /// The time until the next dial says nothing about the network after a major change.
     #[tokio::test(start_paused = true)]
     async fn a_change_of_the_network_ends_the_back_off() {
         let url: RelayUrl = "http://127.0.0.1:1".parse().expect("a relay URL");
@@ -1881,7 +1883,7 @@ mod tests {
         assert!(matches!(sent, Ok(Ok(()))), "the actor runs");
     }
 
-    /// After a change of the network the actor dials as often as at its start.
+    /// After a major change of the network the actor dials as often as at its start.
     #[tokio::test(start_paused = true)]
     async fn a_change_of_the_network_starts_the_back_off_again() {
         let url = undialable();
