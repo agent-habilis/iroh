@@ -1580,4 +1580,51 @@ mod tests {
         );
         Ok(())
     }
+
+    /// A client and a server with no IP address, connected over the custom transport.
+    async fn connected_with_no_address() -> Result<(Endpoint, Endpoint, Connection, Connection)> {
+        let network = TestNetwork::new();
+        let endpoint = || -> Result<Builder> {
+            let key = SecretKey::generate();
+            let transport = network.create_transport(key.public())?;
+            Ok(Endpoint::builder(presets::Minimal)
+                .secret_key(key)
+                .relay_mode(RelayMode::Disabled)
+                .alpns(vec![ECHO_ALPN.to_vec()])
+                .clear_ip_transports()
+                .add_custom_transport(transport))
+        };
+        let client = endpoint()?.bind().await?;
+        let server = endpoint()?.bind().await?;
+        let (dialed, accepted) = connect(&client, &server).await?;
+        Ok((client, server, dialed, accepted))
+    }
+
+    /// An endpoint with no local address has nothing to offer for a direct path, so it does not try.
+    #[tokio::test(start_paused = true)]
+    #[traced_test]
+    async fn test_there_is_no_try_for_a_direct_path_without_a_local_address() -> Result<()> {
+        let (client, _server, _dialed, _accepted) = connected_with_no_address().await?;
+        assert_eq!(tries_in(200, &client).await, [0; 0]);
+        Ok(())
+    }
+
+    /// The first local address starts a try at once, however long the endpoint had none.
+    #[tokio::test(start_paused = true)]
+    #[traced_test]
+    async fn test_the_first_local_address_starts_a_try_at_once() -> Result<()> {
+        let (client, _server, _dialed, _accepted) = connected_with_no_address().await?;
+        // The next check of the back-off is far away.
+        tokio::time::sleep(Duration::from_secs(80)).await;
+        let tries = || client.metrics().socket.holepunch_attempts.get();
+        let before = tries();
+        let nobody = std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0)).anyerr()?;
+        client
+            .add_external_addr(nobody.local_addr().anyerr()?)
+            .await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(tries() - before, 1);
+        assert_eq!(tries_in(12, &client).await, [5]);
+        Ok(())
+    }
 }

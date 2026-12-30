@@ -1117,7 +1117,7 @@ impl EndpointInner {
             sock.shutdown.at_close_start.child_token(),
         );
 
-        let local_interfaces_watcher = network_monitor.interface_state();
+        let local_interfaces = LocalInterfaces::new(&network_monitor);
 
         #[cfg_attr(not(wasm_browser), allow(unused_mut))]
         let mut actor = Actor {
@@ -1126,7 +1126,7 @@ impl EndpointInner {
             remote_map,
             periodic_re_stun_timer: new_re_stun_timer(false),
             network_monitor,
-            local_interfaces_watcher,
+            local_interfaces,
             direct_addr_update_state,
             transports_network_change,
             direct_addr_done_rx,
@@ -1516,6 +1516,41 @@ impl PendingNetworkChangeNotify {
     }
 }
 
+/// The local network interfaces, IP addresses and routes.
+///
+/// Only [`Self::changed`] takes a change. A read of the newest state leaves it for the handler.
+#[derive(Debug)]
+struct LocalInterfaces {
+    newest: n0_watcher::Direct<netmon::State>,
+    changes: n0_watcher::Direct<netmon::State>,
+}
+
+impl LocalInterfaces {
+    fn new(network_monitor: &netmon::Monitor) -> Self {
+        Self::watch(|| network_monitor.interface_state())
+    }
+
+    fn watch(watcher: impl Fn() -> n0_watcher::Direct<netmon::State>) -> Self {
+        Self {
+            newest: watcher(),
+            changes: watcher(),
+        }
+    }
+
+    fn current(&mut self) -> netmon::State {
+        self.newest.get()
+    }
+
+    /// The state that [`Self::changed`] gave last, or the first one.
+    fn last_change(&self) -> netmon::State {
+        self.changes.peek().clone()
+    }
+
+    async fn changed(&mut self) -> Result<netmon::State, n0_watcher::Disconnected> {
+        self.changes.updated().await
+    }
+}
+
 struct Actor {
     /// A clone of the quinn Endpoint.
     ///
@@ -1541,10 +1576,9 @@ struct Actor {
     periodic_re_stun_timer: time::Interval,
     /// An actor watching the local network interfaces.
     ///
-    /// The monitored changes are emitted via [`Self::local_interfaces_watcher`].
+    /// The monitored changes are emitted via [`Self::local_interfaces`].
     network_monitor: netmon::Monitor,
-    /// Watcher for changes to the local network interfaces, IP addresses and routes.
-    local_interfaces_watcher: n0_watcher::Direct<netmon::State>,
+    local_interfaces: LocalInterfaces,
     transports_network_change: transports::NetworkChangeSender,
     /// Indicates the direct addr update state.
     direct_addr_update_state: DirectAddrUpdateState,
@@ -1566,7 +1600,7 @@ impl Actor {
         mut local_addrs_watcher: impl Watcher<Value = Vec<transports::Addr>> + Send + Sync,
     ) {
         // Setup network monitoring
-        let mut current_netmon_state = self.local_interfaces_watcher.get();
+        let mut current_netmon_state = self.local_interfaces.last_change();
 
         let mut portmap_watcher = self
             .direct_addr_update_state
@@ -1654,7 +1688,7 @@ impl Actor {
                     match reason {
                         Some(()) => {
                             // check if a new run needs to be scheduled
-                            let state = self.local_interfaces_watcher.get();
+                            let state = self.local_interfaces.current();
                             self.direct_addr_update_state.try_run(state.into());
                         }
                         None => {
@@ -1680,7 +1714,7 @@ impl Actor {
                     debug!("external address updated: {new_external_address:?}");
                     self.re_stun(UpdateReason::PortmapUpdated);
                 },
-                state = self.local_interfaces_watcher.updated() => {
+                state = self.local_interfaces.changed() => {
                     let Ok(state) = state else {
                         trace!("tick: link change receiver closed");
                         self.sock.metrics.socket.actor_tick_other.inc();
@@ -1733,7 +1767,7 @@ impl Actor {
         }
         #[cfg(not(target_family = "wasm"))]
         {
-            let interfaces = self.local_interfaces_watcher.get();
+            let interfaces = self.local_interfaces.current();
             interfaces.default_route_interface.is_some()
                 && (interfaces.have_v4 || interfaces.have_v6)
         }
@@ -1828,7 +1862,7 @@ impl Actor {
         let hint = Hint {
             #[cfg(not(wasm_browser))]
             local_addrs: {
-                let interfaces = self.local_interfaces_watcher.get();
+                let interfaces = self.local_interfaces.current();
                 interfaces
                     .local_addresses
                     .regular
@@ -1850,7 +1884,7 @@ impl Actor {
     }
 
     fn re_stun(&mut self, why: UpdateReason) {
-        let state = self.local_interfaces_watcher.get();
+        let state = self.local_interfaces.current();
         self.direct_addr_update_state
             .schedule_run(why, state.into());
     }
@@ -1991,7 +2025,7 @@ impl Actor {
         &mut self,
         addrs: &mut BTreeMap<SocketAddr, (DirectAddrType, Option<Ipv6AddrFlags>)>,
     ) {
-        let netmon_state = self.local_interfaces_watcher.get();
+        let netmon_state = self.local_interfaces.current();
 
         // Matches the addresses that have been bound vs the requested ones.
         let local_addrs: Vec<(SocketAddr, SocketAddr)> = self
@@ -2028,7 +2062,7 @@ impl Actor {
             let LocalAddresses {
                 regular: mut ips,
                 loopback,
-            } = self.local_interfaces_watcher.get().local_addresses;
+            } = self.local_interfaces.current().local_addresses;
             if ips.is_empty() && addrs.is_empty() {
                 // Include loopback addresses only if there are no other interfaces
                 // or public addresses, this allows testing offline.
@@ -2213,20 +2247,26 @@ impl Display for DirectAddrType {
 
 #[cfg(all(test, with_crypto_provider))]
 mod tests {
-    use std::{net::SocketAddrV4, sync::Arc, time::Duration};
+    use std::{
+        net::{Ipv4Addr, SocketAddrV4},
+        sync::Arc,
+        time::Duration,
+    };
 
     use data_encoding::HEXLOWER;
+    use futures_util::FutureExt;
     use iroh_base::{EndpointAddr, EndpointId, TransportAddr};
     use iroh_relay::tls::{CaTlsConfig, default_provider};
     use n0_error::{Result, StackResultExt, StdResultExt};
     use n0_future::{MergeBounded, StreamExt, time};
     use n0_tracing_test::traced_test;
     use n0_watcher::Watcher;
+    use netwatch::netmon;
     use rand::{CryptoRng, Rng, RngExt, SeedableRng};
     use tokio_util::task::AbortOnDropHandle;
     use tracing::{Instrument, error, info, info_span, instrument};
 
-    use super::Options;
+    use super::{DirectAddr, DirectAddrType, LocalInterfaces, Options, RemoteStateMessage};
     use crate::{
         Endpoint, SecretKey,
         address_lookup::memory::MemoryLookup,
@@ -2497,6 +2537,47 @@ mod tests {
         run_roundtrip(m1.clone(), m2.clone(), &data, ExpectedLoss::AlmostNone).await?;
         run_roundtrip(m2.clone(), m1.clone(), &data, ExpectedLoss::AlmostNone).await?;
 
+        Ok(())
+    }
+
+    /// A new local address is a candidate for a direct path, also when a network change comes in the
+    /// same turn of the actor.
+    #[tokio::test]
+    #[traced_test]
+    async fn test_a_new_local_address_beside_a_network_change_is_a_candidate() -> Result {
+        let (_guard, client, server) = endpoint_pair().await;
+        let accepting = tokio::spawn({
+            let server = server.clone();
+            async move { server.accept().await.expect("an open endpoint").await }
+        });
+        let conn = client.connect(server.addr(), ALPN).await?;
+        let _accepted = accepting.await.anyerr()?.anyerr()?;
+        let sock = client.inner()?.sock.clone();
+        let nobody = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).anyerr()?;
+        let new = nobody.local_addr().anyerr()?;
+
+        sock.configured_addrs.write().expect("poisoned").insert(new);
+        let mut addrs = sock.direct_addrs.addrs.get();
+        addrs.insert(DirectAddr {
+            addr: new,
+            typ: DirectAddrType::Config,
+        });
+        // No await between the two: the actor of the remote sees both in one turn.
+        sock.store_direct_addresses(addrs);
+        let change = RemoteStateMessage::NetworkChange { is_major: true };
+        assert!(sock.try_send_remote_state_msg(server.id(), change).is_ok());
+
+        let candidates = || {
+            let conn = conn.noq_connection();
+            conn.get_local_nat_traversal_addresses().unwrap_or_default()
+        };
+        let is_a_candidate = async {
+            while !candidates().contains(&new) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let is_a_candidate = tokio::time::timeout(Duration::from_secs(2), is_a_candidate).await;
+        assert!(is_a_candidate.is_ok(), "{new} is not in {:?}", candidates());
         Ok(())
     }
 
@@ -3273,5 +3354,26 @@ mod tests {
             "the caller gets the error of a stopped actor"
         );
         Ok(())
+    }
+
+    /// Each part of the actor can read the interfaces, and the handler of a change still gets it.
+    #[tokio::test]
+    async fn a_read_of_the_local_interfaces_keeps_the_change() {
+        let before = netmon::State::fake();
+        let mut after = before.clone();
+        after.have_v6 = !before.have_v6;
+        let network = n0_watcher::Watchable::new(before.clone());
+        let mut interfaces = LocalInterfaces::watch(|| network.watch());
+
+        network.set(after.clone()).expect("a new state");
+        assert_eq!(interfaces.current(), after, "a read gives the newest state");
+        let last = interfaces.last_change();
+
+        let changed = interfaces.changed().now_or_never();
+        let changed = changed.expect("the change waits for its handler");
+        assert_eq!(changed.expect("the network is watched"), after);
+        assert_eq!(last, before, "a read does not move the last change");
+        let again = interfaces.changed().now_or_never();
+        assert!(again.is_none(), "a change is given 1 time");
     }
 }

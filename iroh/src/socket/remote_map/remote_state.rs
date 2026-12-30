@@ -630,6 +630,11 @@ impl RemoteStateActor {
             trace!("not holepunching: no client connection");
             return;
         };
+        let local_candidates = self.state.local_candidates();
+        if local_candidates.is_empty() {
+            trace!("not holepunching: no local address, the first one starts a try");
+            return;
+        }
         let remote_candidates = match conn.get_remote_nat_traversal_addresses() {
             Ok(addrs) => BTreeSet::from_iter(addrs),
             Err(err) => {
@@ -637,7 +642,6 @@ impl RemoteStateActor {
                 return;
             }
         };
-        let local_candidates = self.state.local_candidates();
         let new_candidates = self
             .state
             .last_holepunch
@@ -1118,10 +1122,11 @@ impl State {
                     Error::Closed
                     | Error::TooManyAddresses
                     | Error::WrongConnectionSide
+                    | Error::NotEnoughAddresses
                     | Error::ExtensionNotNegotiated => {
                         // Fatal, no need to retry for now
                     }
-                    Error::Multipath(_) | Error::NotEnoughAddresses => {
+                    Error::Multipath(_) => {
                         // Retry in a bit
                         let now = Instant::now();
                         let next_hp = now + Duration::from_millis(100);
@@ -1337,9 +1342,13 @@ impl State {
     }
 
     /// Returns the current set of local direct addresses.
-    fn local_candidates(&mut self) -> BTreeSet<SocketAddr> {
+    /// The local addresses that the connections have as candidates.
+    ///
+    /// Only the main loop takes a new value: a reader that takes it hides the change from the loop, and
+    /// the connections keep the old addresses.
+    fn local_candidates(&self) -> BTreeSet<SocketAddr> {
         self.local_direct_addrs
-            .get()
+            .peek()
             .iter()
             .map(|d| d.addr)
             .collect()
