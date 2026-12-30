@@ -46,7 +46,7 @@ use iroh_relay::{
 };
 use n0_error::{AnyError, e, stack_error};
 use n0_future::{
-    FuturesUnorderedBounded, MaybeFuture, SinkExt, StreamExt,
+    FuturesUnorderedBounded, SinkExt, StreamExt,
     task::JoinSet,
     time::{self, Duration, Instant, MissedTickBehavior},
 };
@@ -92,6 +92,12 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 ///
 /// This value is set to 3 times the QUIC initial Probe Timeout (PTO).
 const UNDELIVERABLE_DATAGRAM_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// The number of sends that can wait for the [`RelayActor`], and of sends that can wait for one relay.
+///
+/// A send to a relay with a full queue is dropped. The two queues have the same size, so a wave of
+/// sends that fits the first queue also fits the empty queue of its relay.
+pub(super) const SEND_QUEUE: usize = 256;
 
 /// An actor which handles the connection to a single relay server.
 ///
@@ -926,6 +932,8 @@ pub(super) struct RelayActor {
     active_relays: BTreeMap<RelayUrl, ActiveRelayHandle>,
     /// The tasks for the [`ActiveRelayActor`]s in `active_relays` above.
     active_relay_tasks: JoinSet<()>,
+    /// The relays whose full queue is in the log since [`UNDELIVERABLE_DATAGRAM_TIMEOUT`] at most.
+    full_queue_logged: BTreeMap<RelayUrl, Instant>,
     cancel_token: CancellationToken,
 }
 
@@ -1094,6 +1102,7 @@ impl RelayActor {
             relay_datagram_recv_queue,
             active_relays: Default::default(),
             active_relay_tasks: JoinSet::new(),
+            full_queue_logged: Default::default(),
             cancel_token,
         }
     }
@@ -1103,10 +1112,6 @@ impl RelayActor {
         mut receiver: mpsc::Receiver<RelayActorMessage>,
         mut datagram_send_channel: mpsc::Receiver<RelaySendItem>,
     ) {
-        // When this future is present, it is sending pending datagrams to an
-        // ActiveRelayActor.  We can not process further datagrams during this time.
-        let mut datagram_send_fut = std::pin::pin!(MaybeFuture::None);
-
         loop {
             tokio::select! {
                 biased;
@@ -1135,31 +1140,13 @@ impl RelayActor {
                     let cancel_token = self.cancel_token.child_token();
                     cancel_token.run_until_cancelled(self.handle_msg(msg)).await;
                 }
-                // Only poll for new datagrams if we are not blocked on sending them.
-                item = datagram_send_channel.recv(), if datagram_send_fut.is_none() => {
+                item = datagram_send_channel.recv() => {
                     let Some(item) = item else {
                         debug!("Datagram send channel dropped, shutting down.");
                         break;
                     };
                     let token = self.cancel_token.child_token();
-                    if let Some(Some(fut)) = token.run_until_cancelled(
-                        self.try_send_datagram(item)
-                    ).await {
-                        datagram_send_fut.as_mut().set_future(fut);
-                    }
-                }
-                // Only poll this future if it is in use.
-                unsent = &mut datagram_send_fut, if datagram_send_fut.is_some() => {
-                    datagram_send_fut.as_mut().set_none();
-                    if let Some(item) = unsent {
-                        // The ActiveRelayActor stopped while its queue was full: a new one takes the item.
-                        let token = self.cancel_token.child_token();
-                        if let Some(Some(fut)) = token.run_until_cancelled(
-                            self.try_send_datagram(item)
-                        ).await {
-                            datagram_send_fut.as_mut().set_future(fut);
-                        }
-                    }
+                    token.run_until_cancelled(self.send_datagram(item)).await;
                 }
             }
         }
@@ -1187,35 +1174,44 @@ impl RelayActor {
         }
     }
 
-    /// Sends datagrams to the correct [`ActiveRelayActor`], or returns a future.
+    /// Sends datagrams to the correct [`ActiveRelayActor`].
     ///
-    /// If the datagram can not be sent immediately, because the destination channel is
-    /// full, a future is returned that will complete once the datagrams have been sent to
-    /// the [`ActiveRelayActor`]. The future gives the item back if the actor stopped first.
+    /// The datagrams are dropped when the queue of that actor is full, as on a full socket, and
+    /// QUIC sends their data again. This actor serves every relay, so it does not wait for a place in
+    /// the queue of one.
     ///
     /// An [`ActiveRelayActor`] stops when it is idle, and its handle stays in the map until its
     /// task is joined. A datagram that meets such a handle starts a new actor.
-    async fn try_send_datagram(
-        &mut self,
-        mut item: RelaySendItem,
-    ) -> Option<impl Future<Output = Option<RelaySendItem>> + use<>> {
+    async fn send_datagram(&mut self, mut item: RelaySendItem) {
         loop {
             let handle = self
                 .active_relay_handle_for_endpoint(&item.url, &item.remote_endpoint)
                 .await;
             match handle.datagrams_send_queue.try_send(item) {
-                Ok(()) => return None,
+                Ok(()) => return,
                 Err(mpsc::error::TrySendError::Closed(unsent)) => {
                     debug!(url = ?unsent.url, "ActiveRelayActor stopped, starting a new one.");
                     self.reap_active_relays();
                     item = unsent;
                 }
                 Err(mpsc::error::TrySendError::Full(item)) => {
-                    let sender = handle.datagrams_send_queue.clone();
-                    return Some(async move { sender.send(item).await.err().map(|err| err.0) });
+                    self.note_full_queue(item.url);
+                    return;
                 }
             }
         }
+    }
+
+    /// Counts a send that was dropped, and logs it one time for each relay in
+    /// [`UNDELIVERABLE_DATAGRAM_TIMEOUT`].
+    fn note_full_queue(&mut self, url: RelayUrl) {
+        self.config.metrics.send_relay_dropped.inc();
+        self.full_queue_logged
+            .retain(|_, at| at.elapsed() < UNDELIVERABLE_DATAGRAM_TIMEOUT);
+        self.full_queue_logged.entry(url).or_insert_with_key(|url| {
+            debug!(%url, "the queue of the relay is full, dropping datagrams to send");
+            Instant::now()
+        });
     }
 
     async fn on_network_change(&mut self, report: Report) {
@@ -1345,8 +1341,7 @@ impl RelayActor {
             auth_token,
         };
 
-        // TODO: Replace 64 with PER_CLIENT_SEND_QUEUE_DEPTH once that's unused
-        let (send_datagram_tx, send_datagram_rx) = mpsc::channel(64);
+        let (send_datagram_tx, send_datagram_rx) = mpsc::channel(SEND_QUEUE);
         let (prio_inbox_tx, prio_inbox_rx) = mpsc::channel(32);
         let (inbox_tx, inbox_rx) = mpsc::channel(64);
         let span = info_span!("active-relay", %url);
@@ -1503,6 +1498,7 @@ mod tests {
         time::Duration,
     };
 
+    use futures_util::FutureExt;
     use iroh_base::{EndpointId, RelayUrl, SecretKey};
     use iroh_relay::{
         PingTracker,
@@ -1612,7 +1608,7 @@ mod tests {
         actor.active_relays.insert(url.clone(), handle);
         drop(queue);
 
-        assert!(actor.try_send_datagram(send_item(&url)).await.is_none());
+        actor.send_datagram(send_item(&url)).await;
 
         // The new actor has not run yet, so the datagram is still in its queue.
         let queue = &actor.active_relays[&url].datagrams_send_queue;
@@ -1620,20 +1616,86 @@ mod tests {
         assert_eq!(queue.max_capacity() - queue.capacity(), 1);
     }
 
-    /// A datagram that waits for a full queue comes back when the [`ActiveRelayActor`] stops.
+    /// A relay that has no connection yet takes a wave of one datagram to each of 200 peers.
     #[tokio::test]
-    async fn a_datagram_that_waits_for_an_active_relay_comes_back_when_it_stops() {
+    async fn the_queue_of_a_new_relay_takes_a_wave_of_datagrams() {
+        const WAVE: usize = 200;
         let mut actor = relay_actor();
         let url: RelayUrl = "http://127.0.0.1:1".parse().expect("a relay URL");
-        let (handle, queue, _inbox) = played_handle();
+
+        for _ in 0..WAVE {
+            actor.send_datagram(send_item(&url)).await;
+        }
+
+        // The actor of the relay has not run yet, so the datagrams are still in its queue.
+        let queue = &actor.active_relays[&url].datagrams_send_queue;
+        assert_eq!(queue.max_capacity() - queue.capacity(), WAVE);
+        assert_eq!(actor.config.metrics.send_relay_dropped.get(), 0);
+    }
+
+    /// The datagrams to one relay go on while the queue of another relay is full.
+    #[tokio::test]
+    async fn a_full_queue_of_one_relay_does_not_stop_the_datagrams_to_another_one() {
+        let mut actor = relay_actor();
+        let [full, other]: [RelayUrl; 2] = ["http://127.0.0.1:1", "http://127.0.0.1:2"]
+            .map(|url| url.parse().expect("a relay URL"));
+        let (full_handle, _full_queue, _full_inbox) = played_handle();
+        let (other_handle, mut other_queue, _other_inbox) = played_handle();
+        actor.active_relays.insert(full.clone(), full_handle);
+        actor.active_relays.insert(other.clone(), other_handle);
+        let (_messages, receiver) = mpsc::channel(1);
+        let (datagrams, datagram_receiver) = mpsc::channel(3);
+        let _running = AbortOnDropHandle::new(tokio::spawn(actor.run(receiver, datagram_receiver)));
+
+        for url in [&full, &full, &other] {
+            let sent = datagrams.send(send_item(url)).await;
+            sent.expect("the actor runs");
+        }
+
+        let arrived = tokio::time::timeout(Duration::from_secs(5), other_queue.recv()).await;
+        assert!(
+            arrived.is_ok_and(|item| item.is_some()),
+            "no datagram to the other relay"
+        );
+    }
+
+    /// A datagram for a relay with a full queue is dropped at once, and the one in the queue stays. Each drop is
+    /// counted, and the log has one line in [`UNDELIVERABLE_DATAGRAM_TIMEOUT`].
+    #[tokio::test(start_paused = true)]
+    #[traced_test]
+    async fn a_datagram_for_a_full_queue_is_dropped() {
+        let mut actor = relay_actor();
+        let url: RelayUrl = "http://127.0.0.1:1".parse().expect("a relay URL");
+        let (handle, mut queue, _inbox) = played_handle();
         actor.active_relays.insert(url.clone(), handle);
+        let lines = |expected: usize| {
+            logs_assert(|lines: &[&str]| {
+                let full = lines
+                    .iter()
+                    .filter(|line| line.contains("queue of the relay is full"));
+                let seen = full.count();
+                (seen == expected)
+                    .then_some(())
+                    .ok_or(format!("{seen} lines, not {expected}"))
+            });
+        };
+        actor.send_datagram(send_item(&url)).await;
 
-        assert!(actor.try_send_datagram(send_item(&url)).await.is_none());
-        let waiting = actor.try_send_datagram(send_item(&url)).await;
-        let waiting = waiting.expect("the queue is full");
-        drop(queue);
+        for _ in 0..2 {
+            let sent = actor.send_datagram(send_item(&url)).now_or_never();
+            assert!(sent.is_some(), "the actor waits for a place in the queue");
+        }
+        lines(1);
+        tokio::time::advance(UNDELIVERABLE_DATAGRAM_TIMEOUT).await;
+        actor.send_datagram(send_item(&url)).await;
+        lines(2);
 
-        assert_eq!(waiting.await.map(|item| item.url), Some(url));
+        assert_eq!(actor.config.metrics.send_relay_dropped.get(), 3);
+        assert!(
+            queue.try_recv().is_ok(),
+            "the first datagram is in the queue"
+        );
+        assert!(queue.try_recv().is_err(), "the other datagrams are dropped");
     }
 
     /// Starts a new [`ActiveRelayActor`].

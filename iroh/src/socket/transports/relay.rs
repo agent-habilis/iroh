@@ -51,7 +51,7 @@ impl std::fmt::Display for RelayTransport {
 
 impl RelayTransport {
     pub(crate) fn new(config: RelayActorConfig, cancel_token: CancellationToken) -> Self {
-        let (relay_datagram_send_tx, relay_datagram_send_rx) = mpsc::channel(256);
+        let (relay_datagram_send_tx, relay_datagram_send_rx) = mpsc::channel(actor::SEND_QUEUE);
 
         let (relay_datagram_recv_tx, relay_datagram_recv_rx) = mpsc::channel(512);
 
