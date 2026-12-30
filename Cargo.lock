@@ -3102,8 +3102,7 @@ dependencies = [
 [[package]]
 name = "netwatch"
 version = "0.20.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e3e277344dc7e07c1e91ed254bf5cbc944feb2ab523caa9a7067de21ac6a0c18"
+source = "git+https://github.com/agent-habilis/net-tools?rev=859f74e3a313bf6f2a447884c6e21ce85aceafa8#859f74e3a313bf6f2a447884c6e21ce85aceafa8"
 dependencies = [
  "atomic-waker",
  "bytes",
@@ -3641,8 +3640,7 @@ dependencies = [
 [[package]]
 name = "portmapper"
 version = "0.20.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "22ed50a148a024a1a11b0e3162ac9ddb5fd540fa43f6cc67ec21fb698dbb154a"
+source = "git+https://github.com/agent-habilis/net-tools?rev=859f74e3a313bf6f2a447884c6e21ce85aceafa8#859f74e3a313bf6f2a447884c6e21ce85aceafa8"
 dependencies = [
  "bytes",
  "derive_more",
