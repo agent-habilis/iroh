@@ -30,7 +30,7 @@ use iroh_dns::dns::{DnsError, DnsResolver, StaggeredError};
 #[cfg(not(wasm_browser))]
 use iroh_relay::quic::QuicClient;
 use iroh_relay::{
-    RelayConfig, RelayMap, defaults::DEFAULT_RELAY_QUIC_PORT, http::RELAY_PROBE_PATH,
+    RelayConfig, RelayMap, defaults::DEFAULT_RELAY_QUIC_PORT, http::RELAY_PROBE_RELATIVE_PATH,
 };
 use n0_error::{e, stack_error};
 #[cfg(wasm_browser)]
@@ -41,10 +41,11 @@ use n0_future::{
     time::{self, Duration, Instant},
 };
 use rand::seq::IteratorRandom;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, debug, error, info_span, trace, warn};
-use url::Host;
+#[cfg(not(wasm_browser))]
+use url::Url;
 
 #[cfg(not(wasm_browser))]
 use super::defaults::timeouts::DNS_TIMEOUT;
@@ -107,6 +108,8 @@ pub(super) struct SocketState {
     pub(super) quic_client: Option<QuicClient>,
     /// The DNS resolver to use for probes that need to resolve DNS records.
     pub(super) dns_resolver: DnsResolver,
+    /// The proxy to send the HTTP(S) based probes through, if any.
+    pub(super) proxy_url: Option<Url>,
 }
 
 impl Client {
@@ -124,10 +127,16 @@ impl Client {
         shutdown_token: CancellationToken,
         #[cfg(not(wasm_browser))] socket_state: SocketState,
         #[cfg(not(wasm_browser))] tls_config: rustls::ClientConfig,
-    ) -> (Self, mpsc::Receiver<ProbeFinished>) {
+    ) -> (
+        Self,
+        mpsc::Receiver<ProbeFinished>,
+        oneshot::Sender<Vec<RelayUrl>>,
+    ) {
         let (msg_tx, msg_rx) = mpsc::channel(32);
+        let (fallback_tx, fallback_rx) = oneshot::channel();
         let actor = Actor {
             msg_tx,
+            fallback_rx: Some(fallback_rx),
             last_report,
             relay_map,
             protocols,
@@ -148,6 +157,7 @@ impl Client {
                 _drop_guard: AbortOnDropHandle::new(task),
             },
             msg_rx,
+            fallback_tx,
         )
     }
 }
@@ -158,6 +168,9 @@ impl Client {
 #[derive(Debug)]
 struct Actor {
     msg_tx: mpsc::Sender<ProbeFinished>,
+    /// The relays whose QAD failed in this report. They get HTTPS probes. The actor waits for
+    /// this message before it ends, so the sender must send it, also with an empty list.
+    fallback_rx: Option<oneshot::Receiver<Vec<RelayUrl>>>,
 
     // Provided state
     /// The previous report, if it exists.
@@ -209,7 +222,7 @@ impl Actor {
                 match time::timeout(OVERALL_REPORT_TIMEOUT, self.run_inner()).await {
                     Ok(()) => trace!("reportgen actor finished"),
                     Err(time::Elapsed { .. }) => {
-                        warn!("reportgen timed out");
+                        debug!("reportgen timed out");
                     }
                 }
             })
@@ -227,7 +240,7 @@ impl Actor {
     ///   - Receives actor messages (sent by those futures).
     ///   - Updates the report, cancels unneeded futures.
     /// - Sends the report to the net_report actor.
-    async fn run_inner(self) {
+    async fn run_inner(mut self) {
         trace!("reportgen actor starting");
 
         let mut probes = JoinSet::default();
@@ -236,12 +249,33 @@ impl Actor {
         let mut num_probes = probes.len();
 
         let captive_token = self.prepare_captive_portal_task(&mut probes);
+        let mut fallback_rx = self.fallback_rx.take();
 
         // any reports of working UDP/QUIC?
         let mut have_udp = false;
 
-        // Check for probes finishing.
-        while let Some(probe_result) = probes.join_next().await {
+        // Check for probes finishing, and for the relays whose QAD failed.
+        loop {
+            let probe_result = tokio::select! {
+                biased;
+
+                failed = async { fallback_rx.as_mut().expect("guarded").await },
+                    if fallback_rx.is_some() =>
+                {
+                    fallback_rx = None;
+                    if let Ok(failed) = failed {
+                        let plan =
+                            ProbePlan::https_for(&self.relay_map, &failed, &self.protocols);
+                        trace!(%plan, "probe plan for the relays whose QAD failed");
+                        let before = probes.len();
+                        self.spawn_plan(&plan, &mut probes);
+                        num_probes += probes.len() - before;
+                    }
+                    continue;
+                }
+                Some(probe_result) = probes.join_next() => probe_result,
+                else => break,
+            };
             trace!(?probe_result, num_probes, "processing finished probe");
             match probe_result {
                 Ok(report) => {
@@ -290,6 +324,7 @@ impl Actor {
                 .and_then(|l| l.preferred_relay.clone());
 
             let dns_resolver = self.socket_state.dns_resolver.clone();
+            let proxy_url = self.socket_state.proxy_url.clone();
             let dm = self.relay_map.clone();
             let token = token.clone();
             #[cfg(not(wasm_browser))]
@@ -307,6 +342,7 @@ impl Actor {
                                     &dm,
                                     preferred_relay,
                                     tls_config,
+                                    proxy_url.as_ref(),
                                 ),
                             )
                             .await
@@ -322,12 +358,12 @@ impl Actor {
                                 {
                                     debug!("check_captive_portal failed: {source:#}");
                                 }
-                                err => warn!("check_captive_portal error: {err:#}"),
+                                err => debug!("check_captive_portal error: {err:#}"),
                             }
                             None
                         }
                         Some(Err(time::Elapsed { .. })) => {
-                            warn!("probe timed out");
+                            debug!("probe timed out");
                             None
                         }
                         None => {
@@ -374,7 +410,15 @@ impl Actor {
             None => ProbePlan::initial(&self.relay_map, &self.protocols),
         };
         trace!(%plan, "probe plan");
+        self.spawn_plan(&plan, probes)
+    }
 
+    /// Starts the probes of `plan`. The token cancels them.
+    fn spawn_plan(
+        &self,
+        plan: &ProbePlan,
+        probes: &mut JoinSet<ProbeFinished>,
+    ) -> CancellationToken {
         let token = CancellationToken::new();
 
         for probe_set in plan.iter() {
@@ -400,7 +444,7 @@ impl Actor {
                         let res = match res {
                             Some(Ok(Ok(report))) => Ok(report),
                             Some(Ok(Err(err))) => {
-                                warn!("probe failed: {:#}", err);
+                                debug!("probe failed: {:#}", err);
                                 Err(e!(ProbesError::ProbeFailure, err))
                             }
                             Some(Err(time::Elapsed { .. })) => Err(e!(ProbesError::Timeout)),
@@ -522,6 +566,8 @@ impl Probe {
                     relay.url.clone(),
                     #[cfg(not(wasm_browser))]
                     tls_config,
+                    #[cfg(not(wasm_browser))]
+                    socket_state.proxy_url.as_ref(),
                 )
                 .await
                 {
@@ -569,6 +615,7 @@ async fn check_captive_portal(
     dm: &RelayMap,
     preferred_relay: Option<RelayUrl>,
     tls_config: rustls::ClientConfig,
+    proxy_url: Option<&Url>,
 ) -> Result<bool, CaptivePortalError> {
     // If we have a preferred relay and we can use it for non-QAD requests, try that;
     // otherwise, pick a random one suitable for non-STUN requests.
@@ -593,21 +640,15 @@ async fn check_captive_portal(
 
     let mut builder = reqwest_client_builder(tls_config, dns_resolver.clone())
         .redirect(reqwest::redirect::Policy::none());
-
-    if let Some(Host::Domain(domain)) = url.host() {
-        // Use our own resolver rather than getaddrinfo
-        //
-        // Be careful, a non-zero port will override the port in the URI.
-        //
-        // Ideally we would try to resolve **both** IPv4 and IPv6 rather than purely race
-        // them.  But our resolver doesn't support that yet.
-        let addrs: Vec<_> = dns_resolver
-            .lookup_ipv4_ipv6_staggered(domain, DNS_TIMEOUT, DNS_STAGGERING_MS)
-            .await?
-            .map(|ipaddr| SocketAddr::new(ipaddr, 0))
-            .collect();
-        builder = builder.resolve_to_addrs(domain, &addrs);
+    if let Some(proxy_url) = proxy_url {
+        let proxy = reqwest::Proxy::all(proxy_url.clone())
+            .map_err(|err| e!(CaptivePortalError::CreateReqwestClient, err))?;
+        builder = builder.proxy(proxy);
+    } else {
+        // Like the relay connection, ignore any proxy the environment names.
+        builder = builder.no_proxy();
     }
+
     let client = builder
         .build()
         .map_err(|err| e!(CaptivePortalError::CreateReqwestClient, err))?;
@@ -816,10 +857,11 @@ async fn run_https_probe(
     #[cfg(not(wasm_browser))] dns_resolver: &DnsResolver,
     relay: RelayUrl,
     #[cfg(not(wasm_browser))] tls_config: rustls::ClientConfig,
+    #[cfg(not(wasm_browser))] proxy_url: Option<&Url>,
 ) -> Result<HttpsProbeReport, MeasureHttpsLatencyError> {
     trace!("HTTPS probe start");
     #[cfg_attr(not(wasm_browser), allow(unused_mut))]
-    let mut url = relay.join(RELAY_PROBE_PATH)?;
+    let mut url = relay.join(RELAY_PROBE_RELATIVE_PATH)?;
     #[cfg(wasm_browser)]
     iroh_relay::http::remove_trailing_host_dot(&mut url);
 
@@ -827,31 +869,19 @@ async fn run_https_probe(
     // needs to be more configurable so users can do more crazy things:
     // https://github.com/n0-computer/iroh/issues/2901
     #[cfg(not(wasm_browser))]
-    let mut builder = reqwest_client_builder(tls_config, dns_resolver.clone());
+    let mut builder = reqwest_client_builder(tls_config, dns_resolver.clone())
+        .redirect(reqwest::redirect::Policy::none());
     #[cfg(wasm_browser)]
-    let mut builder = reqwest_client_builder();
+    let builder = reqwest_client_builder();
 
     #[cfg(not(wasm_browser))]
-    {
-        builder = builder.redirect(reqwest::redirect::Policy::none());
-    }
-
-    #[cfg(not(wasm_browser))]
-    if let Some(Host::Domain(domain)) = url.host() {
-        // Use our own resolver rather than getaddrinfo
-        //
-        // Be careful, a non-zero port will override the port in the URI.
-        //
-        // The relay Client uses `.lookup_ipv4_ipv6` to connect, so use the same function
-        // but staggered for reliability.  Ideally this tries to resolve **both** IPv4 and
-        // IPv6 though.  But our resolver does not have a function for that yet.
-        let addrs: Vec<_> = dns_resolver
-            .lookup_ipv4_ipv6_staggered(domain, DNS_TIMEOUT, DNS_STAGGERING_MS)
-            .await?
-            .map(|ipaddr| SocketAddr::new(ipaddr, 0))
-            .collect();
-        trace!(?addrs, "resolved addrs");
-        builder = builder.resolve_to_addrs(domain, &addrs);
+    if let Some(proxy_url) = proxy_url {
+        let proxy = reqwest::Proxy::all(proxy_url.clone())
+            .map_err(|err| e!(MeasureHttpsLatencyError::CreateReqwestClient, err))?;
+        builder = builder.proxy(proxy);
+    } else {
+        // Like the relay connection, ignore any proxy the environment names.
+        builder = builder.no_proxy();
     }
 
     let client = builder
@@ -894,6 +924,7 @@ mod tests {
     use iroh_relay::tls::{CaTlsConfig, default_provider};
     use n0_error::{Result, StdResultExt};
     use n0_tracing_test::traced_test;
+    use tokio::{io::AsyncReadExt, sync::oneshot};
 
     use super::{super::test_utils, *};
 
@@ -908,10 +939,153 @@ mod tests {
             CaTlsConfig::insecure_skip_verify()
                 .client_config(default_provider())
                 .expect("infallible"),
+            None,
         )
         .await?;
 
         assert!(report.latency > Duration::ZERO);
+
+        Ok(())
+    }
+
+    /// Spawns a fake HTTP proxy which captures the request line of the first connection
+    /// it receives and then hangs up.
+    ///
+    /// Returns the URL to configure as proxy and a receiver for the captured request line.
+    async fn capturing_proxy() -> Result<(Url, oneshot::Receiver<String>)> {
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .anyerr()?;
+        let url: Url = format!("http://{}", listener.local_addr().anyerr()?)
+            .parse()
+            .anyerr()?;
+        let (tx, rx) = oneshot::channel();
+        task::spawn(async move {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let mut line = Vec::new();
+            let mut byte = [0u8; 1];
+            while let Ok(1) = stream.read(&mut byte).await {
+                if byte[0] == b'\n' {
+                    break;
+                }
+                line.push(byte[0]);
+            }
+            tx.send(String::from_utf8_lossy(&line).trim().to_string())
+                .ok();
+        });
+        Ok((url, rx))
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn test_measure_https_latency_via_proxy() -> Result {
+        let (_server, relay) = test_utils::relay().await;
+        let dns_resolver = DnsResolver::new();
+        let (proxy_url, request_line) = capturing_proxy().await?;
+        let target = format!(
+            "{}:{}",
+            relay.url.host_str().expect("relay url has a host"),
+            relay.url.port().expect("relay url has a port")
+        );
+
+        // The probe cannot succeed: the fake proxy never completes the CONNECT tunnel.
+        // What matters is that the probe was attempted via the proxy rather than
+        // connecting to the relay directly.
+        let res = run_https_probe(
+            &dns_resolver,
+            relay.url,
+            CaTlsConfig::insecure_skip_verify()
+                .client_config(default_provider())
+                .expect("infallible"),
+            Some(&proxy_url),
+        )
+        .await;
+        assert!(
+            res.is_err(),
+            "probe must not succeed through a proxy that refuses to tunnel, got {res:?}"
+        );
+
+        let request_line = time::timeout(Duration::from_secs(10), request_line)
+            .await
+            .expect("proxy did not receive a request, the probe bypassed it")
+            .anyerr()?;
+        assert!(
+            request_line.starts_with(&format!("CONNECT {target} ")),
+            "expected the probe to tunnel to {target}, proxy received: {request_line}"
+        );
+
+        Ok(())
+    }
+
+    /// Tests that without a configured proxy the probes ignore the proxy variables in the
+    /// environment, like the relay connection does.
+    ///
+    /// The environment is shared by the whole process, so the probes run in a child
+    /// process of this test binary that starts with the variables set.
+    #[tokio::test]
+    #[traced_test]
+    async fn test_probes_ignore_env_proxy() -> Result {
+        const CHILD_VAR: &str = "IROH_TEST_PROBES_IGNORE_ENV_PROXY";
+        if std::env::var_os(CHILD_VAR).is_some() {
+            let (_server, relay) = test_utils::relay().await;
+            let relay_map = RelayMap::from_iter([relay.clone()]);
+            let dns_resolver = DnsResolver::new();
+            let tls_config = CaTlsConfig::insecure_skip_verify()
+                .client_config(default_provider())
+                .expect("infallible");
+            // Nothing serves the captive portal check here, only where it connects matters.
+            time::timeout(
+                Duration::from_secs(5),
+                check_captive_portal(&dns_resolver, &relay_map, None, tls_config.clone(), None),
+            )
+            .await
+            .ok();
+            time::timeout(
+                Duration::from_secs(5),
+                run_https_probe(&dns_resolver, relay.url, tls_config, None),
+            )
+            .await
+            .anyerr()??;
+            return Ok(());
+        }
+
+        // The proxy never accepts, so a connection to it stays queued for the check below.
+        let proxy = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).anyerr()?;
+        let proxy_url = format!("http://{}", proxy.local_addr().anyerr()?);
+        // The test harness names tests by their path without the crate.
+        let (_crate, module) = module_path!().split_once("::").expect("in a crate");
+        let test_name = format!("{module}::test_probes_ignore_env_proxy");
+        let mut child = std::process::Command::new(std::env::current_exe().anyerr()?);
+        child
+            .args(["--exact", &test_name])
+            .env(CHILD_VAR, "1")
+            .env("HTTP_PROXY", &proxy_url)
+            .env("HTTPS_PROXY", &proxy_url)
+            .env("ALL_PROXY", &proxy_url)
+            // Any of these would keep reqwest from using the variables and hide a regression.
+            .env_remove("NO_PROXY")
+            .env_remove("no_proxy")
+            .env_remove("REQUEST_METHOD");
+        let output = tokio::task::spawn_blocking(move || child.output())
+            .await
+            .anyerr()?
+            .anyerr()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        // A filter that matches no test also exits successfully.
+        assert!(
+            output.status.success() && stdout.contains("test result: ok. 1 passed;"),
+            "the probes failed in the child process:\n{stdout}\n{stderr}"
+        );
+
+        proxy.set_nonblocking(true).anyerr()?;
+        let accepted = proxy.accept();
+        assert!(
+            matches!(&accepted, Err(err) if err.kind() == std::io::ErrorKind::WouldBlock),
+            "a probe connected to the proxy from the environment: {accepted:?}"
+        );
 
         Ok(())
     }

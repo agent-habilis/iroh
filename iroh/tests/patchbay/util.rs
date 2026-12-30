@@ -17,6 +17,12 @@ use self::relay::run_relay_server;
 
 const TEST_ALPN: &[u8] = b"test";
 
+/// Upper bound on waiting for the peer task at the end-of-run barrier in [`Pair::run`].
+///
+/// Generous compared to the run functions' own timeouts; it only triggers when the
+/// peer task died before reaching the barrier.
+const BARRIER_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Creates a lab with a relay server.
 ///
 /// Returns the lab, relay map, a drop guard that keeps the relay alive,
@@ -209,6 +215,10 @@ impl Pair {
         // `Endpoint::close` on both sides. `Endpoint::close` often takes several seconds,
         // which increases test runtime for all tests significantly, and closing behavior
         // should be tested for separately from the tests that use `Pair`.
+        //
+        // The barrier waits are bounded: a task that fails or panics before reaching the
+        // barrier would otherwise hang the healthy side until the nextest timeout kills
+        // the whole test instead of letting it report the failure.
         let barrier_server = Arc::new(Barrier::new(2));
         let barrier_client = barrier_server.clone();
 
@@ -245,7 +255,7 @@ impl Pair {
                 }
 
                 // Wait until the client run function completed before dropping the endpoint.
-                barrier_server.wait().await;
+                let _ = tokio::time::timeout(BARRIER_TIMEOUT, barrier_server.wait()).await;
                 for group in endpoint.metrics().groups() {
                     dev.record_iroh_metrics(group);
                 }
@@ -286,7 +296,7 @@ impl Pair {
                 }
 
                 // Wait until the server run function completed before dropping the endpoint.
-                barrier_client.wait().await;
+                let _ = tokio::time::timeout(BARRIER_TIMEOUT, barrier_client.wait()).await;
                 for group in endpoint.metrics().groups() {
                     dev.record_iroh_metrics(group);
                 }
@@ -335,7 +345,7 @@ fn log_result_on_device<E: std::fmt::Display + Send + 'static>(dev: &Device, res
 }
 
 /// Extension trait on [`Connection`] providing timeout-bounded wait helpers
-/// on top of [`Connection::paths`] and [`PathList::stream`].
+/// on top of [`Connection::paths_stream`].
 pub(crate) trait PathConnectionExt {
     /// Waits until the selected path satisfies `f`. Returns the matching
     /// path's [`TransportAddr`].
@@ -360,20 +370,14 @@ impl PathConnectionExt for Connection {
         mut f: impl FnMut(&Path<'_>) -> bool,
     ) -> Result<TransportAddr> {
         let mut stream = self.paths_stream();
-        tokio::time::timeout(timeout, async {
-            while let Some(paths) = stream.next().await {
-                let selected = paths
-                    .iter()
-                    .find(|p| p.is_selected())
-                    .expect("no selected path");
-                if f(&selected) {
-                    return Ok(selected.remote_addr().clone());
-                }
-            }
-            Err(anyerr!("path stream ended"))
-        })
+        let path = tokio::time::timeout(
+            timeout,
+            stream.wait_any(|path| path.is_selected() && f(path)),
+        )
         .await
         .with_std_context(|_| format!("wait_selected timed out after {timeout:?}"))?
+        .context("path stream ended")?;
+        Ok(path.remote_addr().clone())
     }
 }
 
@@ -473,7 +477,7 @@ fn addr_relay_only(addr: EndpointAddr) -> EndpointAddr {
     EndpointAddr::from_parts(addr.id, addr.addrs.into_iter().filter(|a| a.is_relay()))
 }
 
-mod relay {
+pub(crate) mod relay {
     use std::{
         net::{IpAddr, Ipv6Addr},
         sync::Arc,

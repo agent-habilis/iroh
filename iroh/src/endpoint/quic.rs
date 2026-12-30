@@ -10,7 +10,7 @@
 use std::path::Path;
 use std::{sync::Arc, time::Duration};
 
-/// `noq` types that are used in the public iroh API.
+// `noq` types that are used in the public iroh API.
 // Each type is notated with the iroh type or noq type that uses it.
 pub use noq::{
     AcceptBi,             // iroh::endpoint::Connection
@@ -29,6 +29,7 @@ pub use noq::{
     ReadDatagram,         // iroh::endpoint::Connection
     ReadError,            // noq::RecvStream
     ReadExactError,       // noq::RecvStream
+    ReadManyDatagrams,    // iroh::endpoint::Connection
     ReadToEndError,       // noq::RecvStream
     RecvStream,           // noq::AcceptBi, noq::AcceptUni, noq::OpenBi, noq::OpenUni
     ResetError,           // noq::RecvStream
@@ -45,7 +46,7 @@ pub use noq::{
 };
 #[cfg(feature = "qlog")]
 pub use noq::{QlogConfig, QlogFactory, QlogFileFactory};
-/// `noq_proto` types that are used in the public iroh API.
+// `noq_proto` types that are used in the public iroh API.
 // Each type is notated with the iroh type or noq type that uses it.
 pub use noq_proto::{
     ApplicationClose,                 // noq::ConnectionError
@@ -89,7 +90,7 @@ use crate::socket::{
 
 /// Builder for a [`QuicTransportConfig`].
 #[derive(Debug, Clone)]
-pub struct QuicTransportConfigBuilder(noq::TransportConfig, Duration);
+pub struct QuicTransportConfigBuilder(noq::TransportConfig);
 
 /// Parameters governing the core QUIC state machine
 ///
@@ -126,7 +127,7 @@ pub struct QuicTransportConfigBuilder(noq::TransportConfig, Duration);
 ///     .build();
 /// ```
 #[derive(Debug, Clone)]
-pub struct QuicTransportConfig(Arc<noq::TransportConfig>, Duration);
+pub struct QuicTransportConfig(Arc<noq::TransportConfig>);
 
 impl QuicTransportConfig {
     /// Returns a default [`QuicTransportConfigBuilder`] that allows customizing
@@ -146,14 +147,6 @@ impl QuicTransportConfig {
     pub(crate) fn to_inner_arc(&self) -> Arc<noq::TransportConfig> {
         self.0.clone()
     }
-
-    /// The idle timeout that iroh sets on the paths of a connection once it has more than one.
-    ///
-    /// iroh sets it on the paths, and not in the config of noq: noq would start the timer in
-    /// the handshake, where it cannot close a path.
-    pub(crate) fn path_idle_timeout(&self) -> Duration {
-        self.1
-    }
 }
 
 impl QuicTransportConfigBuilder {
@@ -163,15 +156,16 @@ impl QuicTransportConfigBuilder {
         // Override some transport config settings.
         cfg.keep_alive_interval(Some(HEARTBEAT_INTERVAL));
         cfg.default_path_keep_alive_interval(Some(HEARTBEAT_INTERVAL));
+        cfg.default_path_max_idle_timeout(Some(PATH_MAX_IDLE_TIMEOUT));
         cfg.max_concurrent_multipath_paths(MAX_MULTIPATH_PATHS);
         cfg.max_remote_nat_traversal_addresses(MAX_QNT_ADDRESSES);
         cfg.server_handshake_migration(true);
-        Self(cfg, PATH_MAX_IDLE_TIMEOUT)
+        Self(cfg)
     }
 
     /// Builds a [`QuicTransportConfig`] from the builder.
     pub fn build(self) -> QuicTransportConfig {
-        QuicTransportConfig(Arc::new(self.0), self.1)
+        QuicTransportConfig(Arc::new(self.0))
     }
 
     /// Maximum number of incoming bidirectional streams that may be open concurrently.
@@ -265,7 +259,11 @@ impl QuicTransportConfigBuilder {
     ///
     /// Disabling fairness can reduce fragmentation and protocol overhead for workloads that use
     /// many small streams.
+    #[deprecated(
+        note = "Send fairness is now always enabled. Neither enabling nor disabling it has an effect."
+    )]
     pub fn send_fairness(mut self, value: bool) -> Self {
+        #[allow(deprecated)]
         self.0.send_fairness(value);
         self
     }
@@ -494,10 +492,6 @@ impl QuicTransportConfigBuilder {
     /// interact with the [`QuicTransportConfigBuilder::max_idle_timeout`], if the last path is
     /// abandoned the entire connection will be closed.
     ///
-    /// iroh sets the timeout on the paths of a connection after the handshake, and only while
-    /// the connection has more than one open path. A connection with one path is ended by the
-    /// connection idle timeout.
-    ///
     /// Note: values higher than `PATH_MAX_IDLE_TIMEOUT` (15 seconds) are clamped and a warning is logged.
     pub fn default_path_max_idle_timeout(mut self, timeout: Duration) -> Self {
         if timeout > PATH_MAX_IDLE_TIMEOUT {
@@ -505,10 +499,11 @@ impl QuicTransportConfigBuilder {
                 "QuicTransportConfig::default_path_max_idle must be at most {:?}, clamping",
                 PATH_MAX_IDLE_TIMEOUT
             );
-            self.1 = PATH_MAX_IDLE_TIMEOUT;
+            self.0
+                .default_path_max_idle_timeout(Some(PATH_MAX_IDLE_TIMEOUT));
             return self;
         }
-        self.1 = timeout;
+        self.0.default_path_max_idle_timeout(Some(timeout));
         self
     }
 
@@ -612,23 +607,18 @@ pub struct ServerConfigBuilder {
 // Note: used in `iroh::endpoint::connection::Incoming::accept_with`
 // This is new-typed since `noq::ServerConfig` takes a `TransportConfig`, which we new-type as a `QuicTransportConfig`
 #[derive(Debug, Clone)]
-pub struct ServerConfig(Arc<noq::ServerConfig>, Duration);
+pub struct ServerConfig(Arc<noq::ServerConfig>);
 
 impl ServerConfig {
     pub(crate) fn to_inner_arc(&self) -> Arc<noq::ServerConfig> {
         self.0.clone()
-    }
-
-    /// See [`QuicTransportConfig::path_idle_timeout`].
-    pub(crate) fn path_idle_timeout(&self) -> Duration {
-        self.1
     }
 }
 
 impl ServerConfigBuilder {
     /// Build a [`ServerConfig`] from a [`ServerConfigBuilder`].
     pub fn build(self) -> ServerConfig {
-        ServerConfig(Arc::new(self.inner), self.transport.path_idle_timeout())
+        ServerConfig(Arc::new(self.inner))
     }
 
     pub(crate) fn new(inner: noq::ServerConfig, transport: QuicTransportConfig) -> Self {

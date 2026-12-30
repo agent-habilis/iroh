@@ -128,6 +128,15 @@ pub enum Status {
         "Another endpoint connected with the same endpoint id. No more messages will be received."
     )]
     SameEndpointIdConnected,
+    /// The relay is rate-limiting traffic received from this endpoint.
+    ///
+    /// Sent once per connection when the relay first throttles reading from the client.
+    #[display(
+        "The relay is rate-limiting this endpoint; outbound relay traffic is being throttled. \
+        Send less data over the relay, or, if you operate this relay, raise Limits::client_rx. \
+        Read more about rate limiting at https://docs.iroh.computer/relays/rate-limiting"
+    )]
+    RateLimited,
     /// Placeholder for backwards-compatibility for future new health status variants.
     #[display("Unsupported health message ({_0})")]
     Unknown(u8),
@@ -139,6 +148,7 @@ impl Status {
         match self {
             Status::Healthy => dst.put_u8(0),
             Status::SameEndpointIdConnected => dst.put_u8(1),
+            Status::RateLimited => dst.put_u8(2),
             Status::Unknown(discriminant) => dst.put_u8(*discriminant),
         }
         dst
@@ -155,6 +165,7 @@ impl Status {
         match discriminant {
             0 => Ok(Self::Healthy),
             1 => Ok(Self::SameEndpointIdConnected),
+            2 => Ok(Self::RateLimited),
             n => Ok(Self::Unknown(n)),
         }
     }
@@ -527,12 +538,14 @@ impl ClientToRelayMsg {
     #[allow(clippy::result_large_err)]
     #[cfg(feature = "server")]
     pub(crate) fn from_bytes(mut content: Bytes, cache: &KeyCache) -> Result<Self, Error> {
-        let frame_type = FrameType::from_bytes(&mut content)?;
+        // Check the full frame, including the frame type, so that the limit matches
+        // `encoded_len()` as checked by the client and by the server when forwarding.
         let frame_len = content.len();
         ensure!(
             frame_len <= MAX_PACKET_SIZE,
             Error::FrameTooLarge { frame_len }
         );
+        let frame_type = FrameType::from_bytes(&mut content)?;
 
         let res = match frame_type {
             FrameType::ClientToRelayDatagram | FrameType::ClientToRelayDatagramBatch => {
@@ -677,6 +690,10 @@ mod tests {
                 RelayToClientMsg::Status(Status::SameEndpointIdConnected).write_to(Vec::new()),
                 "0d 01",
             ),
+            (
+                RelayToClientMsg::Status(Status::RateLimited).write_to(Vec::new()),
+                "0d 02",
+            ),
         ]);
 
         Ok(())
@@ -763,6 +780,42 @@ mod tests {
             );
         }
     }
+
+    /// A frame may be at most `MAX_PACKET_SIZE` bytes including its frame type, which is
+    /// the same limit that applies when a frame is encoded.
+    #[test]
+    fn client_to_relay_frame_size_limit() {
+        let dst = SecretKey::from_bytes(&[1u8; 32]).public();
+        for frame_type in [
+            FrameType::ClientToRelayDatagram,
+            FrameType::ClientToRelayDatagramBatch,
+        ] {
+            let frame_of_len = |len: usize| {
+                let mut buf = frame_type.write_to(BytesMut::with_capacity(len));
+                buf.put(dst.as_ref());
+                buf.put_u8(0); // ECN
+                if frame_type == FrameType::ClientToRelayDatagramBatch {
+                    buf.put_u16(1200); // segment size
+                }
+                buf.resize(len, 0);
+                buf.freeze()
+            };
+
+            let result =
+                ClientToRelayMsg::from_bytes(frame_of_len(MAX_PACKET_SIZE), &KeyCache::test());
+            match result {
+                Ok(msg) => assert_eq!(msg.encoded_len(), MAX_PACKET_SIZE),
+                Err(err) => panic!("expected {frame_type:?} to be accepted, got {err:?}"),
+            }
+
+            let result =
+                ClientToRelayMsg::from_bytes(frame_of_len(MAX_PACKET_SIZE + 1), &KeyCache::test());
+            assert!(
+                matches!(result, Err(Error::FrameTooLarge { .. })),
+                "expected FrameTooLarge for {frame_type:?}, got {result:?}"
+            );
+        }
+    }
 }
 
 #[cfg(all(test, feature = "server"))]
@@ -823,7 +876,12 @@ mod proptests {
                 s.len() < MAX_PACKET_SIZE // a single unicode character can match a regex "." but take up multiple bytes
             })
             .prop_map(|problem| RelayToClientMsg::Health { problem });
-        let health = Just(Status::SameEndpointIdConnected).prop_map(RelayToClientMsg::Status);
+        let health = prop_oneof![
+            Just(Status::Healthy),
+            Just(Status::SameEndpointIdConnected),
+            Just(Status::RateLimited),
+        ]
+        .prop_map(RelayToClientMsg::Status);
         let restarting = (any::<u32>(), any::<u32>()).prop_map(|(reconnect_in, try_for)| {
             RelayToClientMsg::Restarting {
                 reconnect_in: Duration::from_millis(reconnect_in.into()),

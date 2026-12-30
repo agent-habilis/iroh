@@ -9,7 +9,7 @@ use std::{
 use iroh_base::{RelayUrl, RelayUrlParseError};
 use serde::{Deserialize, Serialize};
 
-use crate::defaults::DEFAULT_RELAY_QUIC_PORT;
+use crate::{ClientIdentity, defaults::DEFAULT_RELAY_QUIC_PORT};
 
 /// List of relay server configurations to be used in an iroh endpoint.
 ///
@@ -243,6 +243,11 @@ pub struct RelayConfig {
     /// Set via [`RelayConfig::with_auth_token`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth_token: Option<String>,
+    /// Optional identity of this client, sent to the relay.
+    ///
+    /// Set via [`RelayConfig::with_client_identity`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_identity: Option<ClientIdentity>,
 }
 
 impl RelayConfig {
@@ -252,6 +257,7 @@ impl RelayConfig {
             url,
             quic,
             auth_token: None,
+            client_identity: None,
         }
     }
 
@@ -267,6 +273,20 @@ impl RelayConfig {
         self.auth_token = Some(token.into());
         self
     }
+
+    /// Sets the identity this client announces to this relay.
+    ///
+    /// On native targets, the identity is sent as the `User-Agent` header, as
+    /// `<name>/<version>`, on the WebSocket upgrade request that establishes the
+    /// relay connection. No other request to the relay carries it. Set it only on
+    /// relays whose operator should learn which application and version connect.
+    ///
+    /// Nothing is sent when compiled to WebAssembly, since browsers don't allow
+    /// setting headers on WebSocket requests.
+    pub fn with_client_identity(mut self, identity: ClientIdentity) -> Self {
+        self.client_identity = Some(identity);
+        self
+    }
 }
 
 impl From<RelayUrl> for RelayConfig {
@@ -275,6 +295,7 @@ impl From<RelayUrl> for RelayConfig {
             url: value,
             quic: quic_config(),
             auth_token: None,
+            client_identity: None,
         }
     }
 }
@@ -320,6 +341,32 @@ mod tests {
     use std::str::FromStr;
 
     use super::*;
+
+    #[test]
+    fn relay_config_client_identity_serde() {
+        let url = RelayUrl::from_str("https://relay.example.org").unwrap();
+        let identity = ClientIdentity::new("agent-gossip", "0.21.0").unwrap();
+
+        // Unset: not serialized, and absent in input means unset.
+        let config = RelayConfig::new(url.clone(), None);
+        let json = serde_json::to_value(&config).unwrap();
+        assert!(json.get("client_identity").is_none());
+        let back: RelayConfig = serde_json::from_value(json).unwrap();
+        assert_eq!(back.client_identity, None);
+
+        // Set: round-trips.
+        let config = config.with_client_identity(identity.clone());
+        let json = serde_json::to_value(&config).unwrap();
+        assert_eq!(json["client_identity"], "agent-gossip/0.21.0");
+        let back: RelayConfig = serde_json::from_value(json).unwrap();
+        assert_eq!(back, config);
+        assert_eq!(back.client_identity, Some(identity));
+
+        // Invalid identity in config is an error.
+        let mut json = serde_json::to_value(&config).unwrap();
+        json["client_identity"] = "Agent/01.0.0".into();
+        assert!(serde_json::from_value::<RelayConfig>(json).is_err());
+    }
 
     #[test]
     fn relay_map_extend() {

@@ -6,6 +6,7 @@
 
 use std::{collections::BTreeSet, fmt, sync::Arc};
 
+use iroh_base::RelayUrl;
 use iroh_relay::{RelayConfig, RelayMap};
 use n0_future::time::Duration;
 
@@ -117,6 +118,22 @@ impl ProbePlan {
         let mut plan = Self::default();
         for relay in relay_map.relays::<Vec<_>>() {
             if !last_report.relay_latency.has_qad(&relay.url) {
+                plan.add_if_enabled(protocols, Self::https_probes(relay));
+            }
+        }
+        plan
+    }
+
+    /// Creates a probe plan with the HTTPS probes of the given relays only. A report uses it for
+    /// the relays whose QAD failed in that report.
+    pub(super) fn https_for(
+        relay_map: &RelayMap,
+        urls: &[RelayUrl],
+        protocols: &BTreeSet<Probe>,
+    ) -> Self {
+        let mut plan = Self::default();
+        for relay in relay_map.relays::<Vec<_>>() {
+            if urls.contains(&relay.url) {
                 plan.add_if_enabled(protocols, Self::https_probes(relay));
             }
         }

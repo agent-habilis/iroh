@@ -5,6 +5,7 @@
 //! Address ranges we use to keep track of the various "fake" address types we use.
 
 use std::{
+    collections::HashMap,
     fmt,
     hash::Hash,
     net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV6},
@@ -14,7 +15,7 @@ use std::{
 
 use n0_error::{e, stack_error};
 use n0_future::time::Instant;
-use portable_atomic::{AtomicU64, Ordering};
+use rand::Rng;
 use rustc_hash::FxHashMap;
 use tracing::trace;
 
@@ -56,20 +57,14 @@ pub(crate) const DEFAULT_FAKE_ADDR: SocketAddrV6 = SocketAddrV6::new(
 /// involve ports, so we use a dummy fixed port when creating socket addresses.
 const MAPPED_PORT: u16 = 12345;
 
-/// Counter to always generate unique addresses for [`RelayMappedAddr`].
-static RELAY_ADDR_COUNTER: AtomicU64 = AtomicU64::new(1);
-
-/// Counter to always generate unique addresses for [`EndpointIdMappedAddr`].
-static ENDPOINT_ID_ADDR_COUNTER: AtomicU64 = AtomicU64::new(1);
-
-/// Counter to always generate unique addresses for [`CustomMappedAddr`].
-static CUSTOM_ADDR_COUNTER: AtomicU64 = AtomicU64::new(1);
-
 /// Generic mapped address.
 ///
 /// Allows implementing [`AddrMap`].
 pub(crate) trait MappedAddr {
     /// Generates a new mapped address in the IPv6 Unique Local Address space.
+    ///
+    /// The host bits are random so a remote peer cannot guess one of our live mapped
+    /// addresses (uniqueness is ensured by [`AddrMap::get`]).
     fn generate() -> Self;
 
     /// Returns a consistent [`SocketAddr`] for the mapped addr.
@@ -146,9 +141,7 @@ impl MappedAddr for EndpointIdMappedAddr {
         addr[0] = ADDR_PREFIXL;
         addr[1..6].copy_from_slice(&ADDR_GLOBAL_ID);
         addr[6..8].copy_from_slice(&ENDPOINT_ID_SUBNET);
-
-        let counter = ENDPOINT_ID_ADDR_COUNTER.fetch_add(1, Ordering::Relaxed);
-        addr[8..16].copy_from_slice(&counter.to_be_bytes());
+        rand::rng().fill_bytes(&mut addr[8..16]);
 
         Self(Ipv6Addr::from(addr))
     }
@@ -209,9 +202,7 @@ impl MappedAddr for RelayMappedAddr {
         addr[0] = ADDR_PREFIXL;
         addr[1..6].copy_from_slice(&ADDR_GLOBAL_ID);
         addr[6..8].copy_from_slice(&RELAY_MAPPED_SUBNET);
-
-        let counter = RELAY_ADDR_COUNTER.fetch_add(1, Ordering::Relaxed);
-        addr[8..16].copy_from_slice(&counter.to_be_bytes());
+        rand::rng().fill_bytes(&mut addr[8..16]);
 
         Self(Ipv6Addr::from(addr))
     }
@@ -271,9 +262,7 @@ impl MappedAddr for CustomMappedAddr {
         addr[0] = ADDR_PREFIXL;
         addr[1..6].copy_from_slice(&ADDR_GLOBAL_ID);
         addr[6..8].copy_from_slice(&CUSTOM_MAPPED_SUBNET);
-
-        let counter = CUSTOM_ADDR_COUNTER.fetch_add(1, Ordering::Relaxed);
-        addr[8..16].copy_from_slice(&counter.to_be_bytes());
+        rand::rng().fill_bytes(&mut addr[8..16]);
 
         Self(Ipv6Addr::from(addr))
     }
@@ -327,6 +316,10 @@ impl std::fmt::Display for CustomMappedAddr {
 }
 
 /// A bi-directional map between a key and a [`MappedAddr`].
+///
+/// The forward map uses the standard library's randomly seeded hasher because keys may be
+/// chosen by remotes whereas the reverse map uses `FxHashMap` because mapped addresses are
+/// generated locally at random.
 #[derive(Debug, Clone)]
 pub(super) struct AddrMap<K, V> {
     inner: Arc<std::sync::Mutex<AddrMapInner<K, V>>>,
@@ -353,7 +346,12 @@ where
         match inner.addrs.get(key) {
             Some(addr) => *addr,
             None => {
-                let addr = V::generate();
+                let addr = loop {
+                    let candidate = V::generate();
+                    if !inner.lookup.contains_key(&candidate) {
+                        break candidate;
+                    }
+                };
                 inner.addrs.insert(key.clone(), addr);
                 inner.lookup.insert(addr, key.clone());
                 trace!(?addr, ?key, "generated new addr");
@@ -423,7 +421,7 @@ impl<K: Eq + Hash, V> AddrMapInner<K, V> {
 
 #[derive(Debug)]
 struct AddrMapInner<K, V> {
-    addrs: FxHashMap<K, V>,
+    addrs: HashMap<K, V>,
     lookup: FxHashMap<V, K>,
     retired: FxHashMap<K, Instant>,
 }

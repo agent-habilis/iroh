@@ -202,6 +202,11 @@ impl RelayLatencies {
         self.https.is_empty()
     }
 
+    /// Whether an HTTPS probe measured this relay.
+    pub(super) fn has_https(&self, url: &RelayUrl) -> bool {
+        self.https.contains_key(url)
+    }
+
     /// Whether a QAD probe measured this relay.
     #[cfg(not(wasm_browser))]
     pub(super) fn has_qad(&self, url: &RelayUrl) -> bool {

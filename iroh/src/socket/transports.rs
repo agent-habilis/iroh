@@ -21,10 +21,7 @@ use crate::{
     endpoint::RelayStatus,
     metrics::EndpointMetrics,
     net_report::Report,
-    socket::{
-        mapped_addrs::{AddrMap, CustomMappedAddr, MappedAddr, RelayMappedAddr},
-        remote_map::to_transport_addr,
-    },
+    socket::mapped_addrs::{AddrMap, CustomMappedAddr},
 };
 
 pub(crate) mod custom;
@@ -39,7 +36,8 @@ pub(crate) use self::ip::Config as IpConfig;
 #[cfg(not(wasm_browser))]
 use self::ip::{IpNetworkChangeSender, IpTransports, IpTransportsSender};
 pub(crate) use self::relay::{
-    HomeRelayWatch, RelayActorConfig, RelayConnectionState, RelayTransport,
+    ClientIdentityFn, HomeRelayWatch, RelayActorConfig, RelayConnectionFailure,
+    RelayConnectionState, RelayTransport,
 };
 
 /// How many times all transports may error on `poll_recv` before we give up.
@@ -263,8 +261,6 @@ impl Transports {
     ) -> Poll<io::Result<usize>> {
         assert_eq!(bufs.len(), metas.len(), "non matching bufs & metas");
         assert!(bufs.len() <= noq_udp::BATCH_SIZE, "too many buffers");
-        // After the drain the actors of the transports stop and their queues close, but the
-        // socket is marked closed only later. Nothing is left to receive for the endpoint.
         if sock.is_closed() || sock.is_drained() {
             return Poll::Pending;
         }
@@ -334,7 +330,10 @@ impl Transports {
                 continue;
             }
             if index < relay_end {
-                poll_transport!(self.relay[index - ip_count]);
+                let transport = &mut self.relay[index - ip_count];
+                if !transport.is_closed() {
+                    poll_transport!(transport);
+                }
             } else {
                 poll_transport!(self.custom[index - relay_end]);
             }
@@ -419,20 +418,8 @@ impl Transports {
         self.ip.iter().map(|t| t.bind_addr()).collect()
     }
 
-    #[cfg(not(wasm_browser))]
-    pub(crate) fn max_transmit_segments(&self) -> NonZeroUsize {
-        let ip = self.ip.iter().map(|t| t.max_transmit_segments());
-        let custom = self.custom.iter().map(|t| t.max_transmit_segments());
-        ip.chain(custom).min().unwrap_or(NonZeroUsize::MIN)
-    }
-
-    #[cfg(wasm_browser)]
-    pub(crate) fn max_transmit_segments(&self) -> NonZeroUsize {
-        self.custom
-            .iter()
-            .map(|t| t.max_transmit_segments())
-            .min()
-            .unwrap_or(NonZeroUsize::MIN)
+    fn custom_max_transmit_segments(&self) -> Option<NonZeroUsize> {
+        self.custom.iter().map(|t| t.max_transmit_segments()).min()
     }
 
     #[cfg(not(wasm_browser))]
@@ -469,14 +456,14 @@ impl Transports {
 
         let relay = self.relay.iter().map(|t| t.create_sender()).collect();
         let custom = self.custom.iter().map(|t| t.create_sender()).collect();
-        let max_transmit_segments = self.max_transmit_segments();
+        let custom_max_transmit_segments = self.custom_max_transmit_segments();
 
         TransportsSender {
             #[cfg(not(wasm_browser))]
             ip,
             relay,
             custom,
-            max_transmit_segments,
+            custom_max_transmit_segments,
         }
     }
 
@@ -733,7 +720,10 @@ impl Addr {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum LocalTransportAddr {
-    /// The local IP, if the OS surfaced it.
+    /// The local IP.
+    ///
+    /// This is almost always present, only some very old operating systems do not support
+    /// it.
     Ip(Option<IpAddr>),
     /// The relay over which this network path is connected.
     Relay(RelayUrl),
@@ -883,25 +873,6 @@ impl FourTuple {
         }
     }
 
-    /// Returns the [`FourTuple] for a noq network path by looking up QUIC-mapped addresses.
-    pub(super) fn from_noq(
-        noq_four_tuple: noq::FourTuple,
-        relay_mapped_addrs: &AddrMap<(RelayUrl, EndpointId), RelayMappedAddr>,
-        custom_mapped_addrs: &AddrMap<CustomAddr, CustomMappedAddr>,
-    ) -> Option<Self> {
-        let remote = to_transport_addr(
-            noq_four_tuple.remote(),
-            relay_mapped_addrs,
-            custom_mapped_addrs,
-        )?;
-        let local = LocalTransportAddr::from_noq_local_ip(
-            noq_four_tuple.local_ip(),
-            &remote,
-            custom_mapped_addrs,
-        );
-        Some(Self::new(remote, local))
-    }
-
     /// Returns the remote transport address.
     pub fn remote(&self) -> Addr {
         match self {
@@ -928,34 +899,6 @@ impl FourTuple {
     /// Returns `true` if the remote is a relay address.
     pub fn is_relay(&self) -> bool {
         matches!(self, Self::Relay { .. })
-    }
-
-    /// Returns the QUIC-mapped [`noq::FourTuple`] for this [`FourTuple`].
-    pub(super) fn to_noq_four_tuple(
-        &self,
-        relay_mapped_addrs: &AddrMap<(RelayUrl, EndpointId), RelayMappedAddr>,
-        custom_mapped_addrs: &AddrMap<CustomAddr, CustomMappedAddr>,
-    ) -> noq::FourTuple {
-        let (remote, local) = match self {
-            FourTuple::Ip { remote, local } => (*remote, *local),
-            FourTuple::Relay { url, endpoint_id } => (
-                relay_mapped_addrs
-                    .get(&(url.clone(), *endpoint_id))
-                    .private_socket_addr(),
-                None,
-            ),
-            FourTuple::Custom { remote, local } => {
-                let remote = custom_mapped_addrs.get(remote).private_socket_addr();
-                let local = local.as_ref().map(|custom_addr| {
-                    custom_mapped_addrs
-                        .get(custom_addr)
-                        .private_socket_addr()
-                        .ip()
-                });
-                (remote, local)
-            }
-        };
-        noq::FourTuple::new(remote, local)
     }
 
     /// Returns the kind of address, for configuring bias.
@@ -1002,10 +945,23 @@ pub(crate) struct TransportsSender {
     ip: IpTransportsSender,
     relay: Vec<RelaySender>,
     custom: Vec<Arc<dyn CustomSender>>,
-    max_transmit_segments: NonZeroUsize,
+    custom_max_transmit_segments: Option<NonZeroUsize>,
 }
 
 impl TransportsSender {
+    /// The IP sockets' limit is read on each call: noq-udp lowers it after the kernel refuses a
+    /// segmented send.
+    fn max_transmit_segments(&self) -> NonZeroUsize {
+        #[cfg(not(wasm_browser))]
+        let ip = self.ip.max_transmit_segments();
+        #[cfg(wasm_browser)]
+        let ip = None;
+        ip.into_iter()
+            .chain(self.custom_max_transmit_segments)
+            .min()
+            .unwrap_or(NonZeroUsize::MIN)
+    }
+
     #[instrument(name = "poll_send", skip(self, cx, transmit), fields(len = transmit.contents.len()))]
     pub(crate) fn poll_send(
         mut self: Pin<&mut Self>,
@@ -1345,9 +1301,12 @@ impl noq::UdpSender for Sender {
     }
 
     fn max_transmit_segments(&self) -> NonZeroUsize {
-        self.sender.max_transmit_segments
+        self.sender.max_transmit_segments()
     }
 }
+
+#[cfg(all(test, feature = "unstable-custom-transports"))]
+pub(crate) use self::ip::CUT as CUT_IP;
 
 #[cfg(test)]
 mod tests {
@@ -1359,6 +1318,39 @@ mod tests {
     use n0_watcher::Watchable;
 
     use super::*;
+
+    impl TransportsSender {
+        pub(in crate::socket) fn with_custom(mut self, custom: Arc<dyn CustomSender>) -> Self {
+            self.custom = vec![custom];
+            self
+        }
+
+        pub(in crate::socket) fn with_bounded_relay(
+            capacity: usize,
+            #[cfg(not(wasm_browser))] ip_configs: impl Iterator<Item = IpConfig>,
+        ) -> (
+            TransportsSender,
+            impl futures_util::Stream<Item = ()> + Unpin,
+        ) {
+            let (sender, receiver) = RelaySender::channel(capacity);
+            let sender = TransportsSender {
+                #[cfg(not(wasm_browser))]
+                ip: IpTransports::bind(ip_configs, &EndpointMetrics::default())
+                    .expect("test transports must bind")
+                    .create_sender(),
+                relay: vec![sender],
+                custom: Vec::new(),
+                custom_max_transmit_segments: None,
+            };
+            (
+                sender,
+                Box::pin(futures_util::stream::unfold(
+                    receiver,
+                    |mut receiver| async move { receiver.recv().await.map(|_| ((), receiver)) },
+                )),
+            )
+        }
+    }
 
     const FAIRNESS_SAMPLE_POLLS: usize = 10_000;
 
@@ -1396,6 +1388,107 @@ mod tests {
             selected.iter().take(4).copied().collect::<Vec<_>>(),
             vec![2, 1, 2, 1],
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn open_senders_stop_batching_after_a_refused_segmented_send() {
+        // GIVEN: an open sender on a loopback socket that supports GSO.
+        let loopback = IpConfig::V4 {
+            ip_net: "127.0.0.1/8".parse().unwrap(),
+            port: 0,
+            is_required: true,
+            is_default: true,
+        };
+        let transports = Transports {
+            ip: IpTransports::bind(std::iter::once(loopback), &EndpointMetrics::default()).unwrap(),
+            relay: Vec::new(),
+            custom: Vec::new(),
+            poll_recv_counter: 0,
+            recv_infos: Default::default(),
+            consecutive_total_recv_failures: 0,
+        };
+        let mut sender = transports.create_sender();
+        // Without GSO the limit is already 1, so there is nothing to go stale.
+        if sender.max_transmit_segments() == NonZeroUsize::MIN {
+            return;
+        }
+        let receiver = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+        // WHEN: the kernel refuses a segmented send. More segments than `UDP_MAX_SEGMENTS` fail
+        // with EINVAL, which noq-udp handles like the EIO of a NIC without checksum offload.
+        let contents = [0u8; 1024];
+        let transmit = Transmit {
+            ecn: None,
+            contents: &contents,
+            segment_size: Some(1),
+        };
+        let path = FourTuple::Ip {
+            remote: receiver.local_addr().unwrap(),
+            local: None,
+        };
+        let _ =
+            std::future::poll_fn(|cx| Pin::new(&mut sender).poll_send(cx, &path, &transmit)).await;
+
+        // THEN: the sender stops batching.
+        assert_eq!(sender.max_transmit_segments(), NonZeroUsize::MIN);
+    }
+
+    #[cfg(all(not(wasm_browser), with_crypto_provider))]
+    #[tokio::test]
+    async fn dropped_relay_transmit_releases_send_queue_slot() {
+        use futures_util::{FutureExt, StreamExt};
+        use noq::UdpSender as _;
+
+        use crate::{
+            RelayMode,
+            endpoint::{Endpoint, presets},
+            socket::mapped_addrs::MappedAddr,
+        };
+
+        let endpoint = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Disabled)
+            .bind()
+            .await
+            .unwrap();
+        let sock = endpoint.inner().unwrap().sock.clone();
+        let (sender, mut relay_receiver) =
+            TransportsSender::with_bounded_relay(1, std::iter::empty());
+        let [mut active, mut idle] = [sender.clone(), sender].map(|sender| {
+            Box::pin(Sender {
+                sock: sock.clone(),
+                sender,
+            })
+        });
+        let relay_url: RelayUrl = "https://relay.example.invalid".parse().unwrap();
+        let transmit = noq_udp::Transmit {
+            destination: sock
+                .mapped_addrs
+                .relay_addrs
+                .get(&(relay_url, endpoint.id()))
+                .private_socket_addr(),
+            ecn: None,
+            contents: b"datagram",
+            segment_size: None,
+            src_ip: None,
+        };
+
+        std::future::poll_fn(|cx| active.as_mut().poll_send(&transmit, cx))
+            .await
+            .unwrap();
+        std::future::poll_fn(|cx| idle.as_mut().poll_send(&transmit, cx))
+            .await
+            .unwrap();
+        relay_receiver.next().await.unwrap();
+        std::future::poll_fn(|cx| active.as_mut().poll_send(&transmit, cx))
+            .await
+            .unwrap();
+
+        assert!(
+            relay_receiver.next().now_or_never().is_some(),
+            "the idle sender kept the only send queue slot"
+        );
+        endpoint.close().await;
     }
 
     #[test]

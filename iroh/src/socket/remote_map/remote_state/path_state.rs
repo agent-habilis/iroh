@@ -8,7 +8,6 @@ use std::{
 
 use n0_error::e;
 use n0_future::time::Instant;
-use rustc_hash::FxHashMap;
 use tokio::sync::oneshot;
 use tracing::trace;
 
@@ -31,12 +30,18 @@ pub(super) const MAX_UNTRIED_IP_PATHS: usize = crate::socket::MAX_QNT_ADDRESSES 
 /// Maximum number of custom paths that were never tried which we keep around for each [`Source`].
 ///
 /// A remote has 1 address for each custom transport, and an endpoint has a few of these transports.
+/// So this is in effect the max of custom transports that 1 source can name for a remote. With
+/// more than the max in 1 call, the lowest addresses stay.
 pub(super) const MAX_UNTRIED_CUSTOM_PATHS: usize = 8;
 
 /// Maximum number of relay paths that are not open which we keep around for each [`Source`].
 ///
 /// A remote has 1 home relay, and a second one while it moves to another relay.
 pub(super) const MAX_NOT_OPEN_RELAY_PATHS: usize = 8;
+
+/// The most addresses that get the copy of an Initial. It is more than a host has at 1 time, so
+/// that a dial reaches each address that it names.
+pub(super) const MAX_INITIAL_COPIES: usize = 16;
 
 /// Map of all paths that we are aware of for a remote endpoint.
 ///
@@ -48,7 +53,7 @@ pub(super) struct RemotePathState {
     ///
     /// These paths might be entirely impossible to use, since they are added by Address Lookup
     /// mechanisms. The are only potentially usable.
-    paths: FxHashMap<transports::Addr, PathState>,
+    paths: HashMap<transports::Addr, PathState>,
     /// Pending resolve requests from [`Self::resolve_remote`].
     pending_resolve_requests: VecDeque<oneshot::Sender<Result<(), AddressLookupFailed>>>,
     metrics: Arc<SocketMetrics>,
@@ -120,15 +125,7 @@ impl RemotePathState {
     pub(super) fn abandoned_path(&mut self, addr: &transports::Addr) {
         if let Some(state) = self.paths.get_mut(addr) {
             if matches!(state.status, PathStatus::Open) {
-                match addr {
-                    transports::Addr::Ip(_) => self.metrics.transport_ip_paths_removed.inc(),
-                    transports::Addr::Relay(_, _) => {
-                        self.metrics.transport_relay_paths_removed.inc()
-                    }
-                    transports::Addr::Custom(_) => {
-                        self.metrics.transport_custom_paths_removed.inc()
-                    }
-                };
+                count_removed(&self.metrics, addr);
             }
             match state.status {
                 PathStatus::Open | PathStatus::Inactive(_) => {
@@ -139,11 +136,6 @@ impl RemotePathState {
                 }
             }
         }
-    }
-
-    /// Forgets `addr`: it is no address of the remote any more. Returns whether it was known.
-    pub(super) fn remove(&mut self, addr: &transports::Addr) -> bool {
-        self.paths.remove(addr).is_some()
     }
 
     /// Inserts multiple addresses of unknown status into our list of potential paths.
@@ -199,6 +191,63 @@ impl RemotePathState {
         self.emit_pending_resolve_requests(result.err());
     }
 
+    /// For each custom transport, the address that was named or learned last. An address that
+    /// a dial named wins over one that only a lookup or a connection gave. Addresses that
+    /// came in 1 batch have 1 time: an open one then wins over an unused one, and that one over
+    /// a closed one.
+    pub(super) fn latest_custom_addrs(&self) -> Vec<&transports::Addr> {
+        let mut latest = HashMap::new();
+        for (addr, state) in &self.paths {
+            let transports::Addr::Custom(custom) = addr else {
+                continue;
+            };
+            let status = match state.status {
+                PathStatus::Open => 2,
+                PathStatus::Unknown => 1,
+                PathStatus::Inactive(_) | PathStatus::Unusable => 0,
+            };
+            let named = state.sources.contains_key(&Source::App);
+            let rank = (named, state.sources.values().max().copied(), status);
+            let best = latest.entry(custom.id()).or_insert((rank, addr));
+            if rank > best.0 {
+                *best = (rank, addr);
+            }
+        }
+        latest.into_values().map(|(_, addr)| addr).collect()
+    }
+
+    /// Up to [`MAX_INITIAL_COPIES`] of the addresses that `wanted` takes. Of one custom
+    /// transport only the last one counts.
+    ///
+    /// Window 0 holds the addresses that were named or learned last. Each next window goes on
+    /// where the one before ends, and wraps. At the same time a relay comes first, because it
+    /// needs no direct route.
+    pub(super) fn newest_addrs(
+        &self,
+        window: usize,
+        wanted: impl Fn(&transports::Addr) -> bool,
+    ) -> impl Iterator<Item = &transports::Addr> {
+        let mut addrs: Vec<_> = self
+            .paths
+            .keys()
+            .filter(|addr| !matches!(addr, transports::Addr::Custom(_)))
+            .chain(self.latest_custom_addrs())
+            .filter(|addr| wanted(addr))
+            .collect();
+        // The addresses of one dial have the same time. The order of the map must not decide.
+        addrs.sort_by_cached_key(|addr| {
+            let named = self.paths[*addr].sources.values().max().copied();
+            (std::cmp::Reverse((named, addr.is_relay())), (*addr).clone())
+        });
+        let len = addrs.len();
+        let start = (window * MAX_INITIAL_COPIES).checked_rem(len).unwrap_or(0);
+        addrs
+            .into_iter()
+            .cycle()
+            .skip(start)
+            .take(len.min(MAX_INITIAL_COPIES))
+    }
+
     /// Returns an iterator over the addresses of all paths.
     pub(super) fn addrs(&self) -> impl Iterator<Item = &transports::Addr> {
         self.paths.keys()
@@ -207,6 +256,15 @@ impl RemotePathState {
     /// Returns whether `addr` is a known address of the remote.
     pub(super) fn contains(&self, addr: &transports::Addr) -> bool {
         self.paths.contains_key(addr)
+    }
+
+    /// Forgets an address. The close of its path finds no entry later, so it is counted here.
+    pub(super) fn remove(&mut self, addr: &transports::Addr) {
+        if let Some(state) = self.paths.remove(addr)
+            && matches!(state.status, PathStatus::Open)
+        {
+            count_removed(&self.metrics, addr);
+        }
     }
 
     /// Returns whether this stores any addresses.
@@ -258,6 +316,14 @@ impl RemotePathState {
     }
 }
 
+fn count_removed(metrics: &SocketMetrics, addr: &transports::Addr) {
+    match addr {
+        transports::Addr::Ip(_) => metrics.transport_ip_paths_removed.inc(),
+        transports::Addr::Relay(_, _) => metrics.transport_relay_paths_removed.inc(),
+        transports::Addr::Custom(_) => metrics.transport_custom_paths_removed.inc(),
+    };
+}
+
 /// The state of a single path to the remote endpoint.
 ///
 /// Each path is identified by the destination [`transports::Addr`] and they are stored in
@@ -282,7 +348,7 @@ pub(super) struct PathState {
 /// of one source never take the place of an address that another source named, and the table does not
 /// need to know which source is right.
 fn prune_beyond_max(
-    paths: &mut FxHashMap<transports::Addr, PathState>,
+    paths: &mut HashMap<transports::Addr, PathState>,
     max: usize,
     counts: impl Fn(&transports::Addr, &PathStatus) -> bool,
 ) {
@@ -327,8 +393,10 @@ fn prune_beyond_max(
 ///
 /// - We do not have unbounded growth of paths.
 /// - If we have many paths for this remote, we prune the paths that cannot hole punch.
-/// - We do not prune holepunched paths that are currently not in use too quickly. For example, if a large number of untested paths are added at once, we will not immediately prune all of the unused, but valid, paths at once.
-fn prune_non_relay_paths(paths: &mut FxHashMap<transports::Addr, PathState>) {
+/// - We do not prune holepunched paths that are currently not in use too quickly. For
+///   example, if a large number of untested paths are added at once, we will not
+///   immediately prune all of the unused, but valid, paths at once.
+fn prune_non_relay_paths(paths: &mut HashMap<transports::Addr, PathState>) {
     // if the total number of paths is less than the max, bail early
     if paths.len() < MAX_NON_RELAY_PATHS {
         return;
@@ -415,9 +483,21 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn a_removed_open_path_counts_as_removed() {
+        let metrics = Arc::new(SocketMetrics::default());
+        let mut state = RemotePathState::new(metrics.clone());
+        state.insert_open_path(ip_addr(1), Source::Connection);
+        state.remove(&ip_addr(1));
+        state.abandoned_path(&ip_addr(1));
+        assert_eq!(metrics.transport_ip_paths_added.get(), 1);
+        assert_eq!(metrics.transport_ip_paths_removed.get(), 1);
+    }
+
     #[test]
     fn test_prune_under_max_paths() {
-        let mut paths = FxHashMap::default();
+        let mut paths = HashMap::default();
         for i in 0..20 {
             paths.insert(ip_addr(i), PathState::default());
         }
@@ -432,7 +512,7 @@ mod tests {
 
     #[test]
     fn test_prune_at_max_paths_no_prunable() {
-        let mut paths = FxHashMap::default();
+        let mut paths = HashMap::default();
         // All paths are active (never abandoned), so none should be pruned
         for i in 0..MAX_NON_RELAY_PATHS {
             paths.insert(ip_addr(i as u16), PathState::default());
@@ -448,7 +528,7 @@ mod tests {
 
     #[test]
     fn test_prune_failed_holepunch() {
-        let mut paths = FxHashMap::default();
+        let mut paths = HashMap::default();
 
         // Add 20 active paths
         for i in 0..20 {
@@ -474,7 +554,7 @@ mod tests {
 
     #[test]
     fn test_prune_keeps_most_recent_inactive() {
-        let mut paths = FxHashMap::default();
+        let mut paths = HashMap::default();
         let now = Instant::now();
 
         // Add 15 active paths
@@ -523,7 +603,7 @@ mod tests {
             MAX_INACTIVE_NON_RELAY_PATHS,
             MAX_INACTIVE_NON_RELAY_PATHS + 2,
         ] {
-            let mut paths = FxHashMap::default();
+            let mut paths = HashMap::default();
             for i in 0..MAX_NON_RELAY_PATHS {
                 paths.insert(ip_addr(i as u16), PathState::default());
             }
@@ -544,7 +624,7 @@ mod tests {
 
     #[test]
     fn test_prune_mixed_must_and_can_prune() {
-        let mut paths = FxHashMap::default();
+        let mut paths = HashMap::default();
         let now = Instant::now();
 
         // Add 15 active paths
@@ -588,7 +668,7 @@ mod tests {
 
     #[test]
     fn test_prune_relay_paths_not_counted() {
-        let mut paths = FxHashMap::default();
+        let mut paths = HashMap::default();
 
         // Add 25 IP paths (under MAX_NON_RELAY_PATHS)
         for i in 0..25 {
@@ -615,7 +695,7 @@ mod tests {
 
     #[test]
     fn test_prune_preserves_never_dialed() {
-        let mut paths = FxHashMap::default();
+        let mut paths = HashMap::default();
 
         // Add 20 never-dialed paths (PathStatus::Unknown)
         for i in 0..20 {
@@ -637,7 +717,7 @@ mod tests {
 
     #[test]
     fn test_prune_all_paths_failed() {
-        let mut paths = FxHashMap::default();
+        let mut paths = HashMap::default();
 
         // Add 40 failed holepunch paths (all paths have failed)
         for i in 0..40 {
@@ -1008,5 +1088,18 @@ mod tests {
             resolved,
             Err(AddressLookupFailed::NoResults { .. })
         ));
+    }
+
+    #[test]
+    fn a_named_custom_address_wins_over_a_later_one_of_a_lookup() {
+        let mut state = RemotePathState::new(Default::default());
+        let custom = |n| transports::Addr::Custom(iroh_base::CustomAddr::from_parts(1, &[n]));
+        state.insert_multiple([custom(1)].into_iter(), Source::App);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let lookup = Source::AddressLookup {
+            name: "late".to_string(),
+        };
+        state.insert_multiple([custom(2)].into_iter(), lookup);
+        assert_eq!(state.latest_custom_addrs(), vec![&custom(1)]);
     }
 }

@@ -146,6 +146,9 @@ pub(crate) struct Client {
     tls_config: rustls::ClientConfig,
     /// Whether to check for captive portals.
     captive_portal_check: bool,
+    /// The relays whose QAD failed in the report that runs now, and that the last report measured
+    /// by QAD. The report needs their HTTPS probes.
+    qad_failed: Vec<RelayUrl>,
     /// A collection of previously generated reports.
     ///
     /// Sometimes it is useful to look at past reports to decide what to do.
@@ -272,6 +275,7 @@ impl Client {
         let socket_state = SocketState {
             quic_client,
             dns_resolver,
+            proxy_url: opts.proxy_url,
         };
 
         Client {
@@ -283,6 +287,7 @@ impl Client {
             relay_map,
             #[cfg(not(wasm_browser))]
             qad_conns: QadConns::default(),
+            qad_failed: Vec::new(),
             #[cfg(not(wasm_browser))]
             tls_config: opts.tls_config,
             captive_portal_check: opts.user_config.captive_portal_check,
@@ -337,7 +342,7 @@ impl Client {
         let mut report = Report::default();
 
         // Start the reportgen client to start any needed probes
-        let (actor, mut probe_rx) = reportgen::Client::new(
+        let (actor, mut probe_rx, fallback_tx) = reportgen::Client::new(
             self.reports.last.clone(),
             self.relay_map.clone(),
             self.probes.clone(),
@@ -351,7 +356,7 @@ impl Client {
         );
 
         #[cfg(not(wasm_browser))]
-        let reports = self
+        let (reports, failed) = self
             .spawn_qad_probes(
                 &if_state,
                 enough_relays,
@@ -359,11 +364,29 @@ impl Client {
                 shutdown_token.child_token(),
             )
             .await;
+        #[cfg(wasm_browser)]
+        let failed: Vec<RelayUrl> = Vec::new();
 
         #[cfg(not(wasm_browser))]
         for r in reports {
             report.update(&r);
         }
+
+        // The plan of an incremental report has no HTTPS probes for a relay that the last report
+        // measured by QAD. If its QAD failed in this report, the report needs them.
+        let mut failed: Vec<_> = failed
+            .into_iter()
+            .filter(|url| {
+                self.reports
+                    .last
+                    .as_ref()
+                    .is_some_and(|last| last.relay_latency.has_qad(url))
+            })
+            .collect();
+        failed.sort();
+        failed.dedup();
+        self.qad_failed = failed.clone();
+        fallback_tx.send(failed).ok();
 
         if self.have_enough_reports(&if_state, do_full, num_relays, &report) {
             // check if we already have enough probes immediately after QAD returns
@@ -445,11 +468,11 @@ impl Client {
         enough_relays: usize,
         do_full: bool,
         shutdown_token: CancellationToken,
-    ) -> Vec<ProbeReport> {
+    ) -> (Vec<ProbeReport>, Vec<RelayUrl>) {
         use tracing::{Instrument, info_span};
 
         let Some(ref quic_client) = self.socket_state.quic_client else {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         };
 
         if do_full {
@@ -487,8 +510,11 @@ impl Client {
         }
 
         if !needs_v4_probe && !needs_v6_probe {
-            return reports;
+            return (reports, Vec::new());
         }
+
+        // The relays whose QAD probe failed or timed out in this report.
+        let mut failed = Vec::new();
 
         trace!("spawning QAD probes");
 
@@ -509,15 +535,14 @@ impl Client {
                 let quic_client = quic_client.clone();
                 let relay_url = relay.url.clone();
                 let inner_token = cancel_v4.child_token();
-                v4_buf.spawn(
-                    cancel_v4
-                        .child_token()
-                        .run_until_cancelled_owned(time::timeout(
-                            PROBES_TIMEOUT,
-                            run_probe_v4(relay, quic_client, dns_resolver, inner_token),
-                        ))
-                        .instrument(info_span!("QADv4", %relay_url)),
-                );
+                let probe = cancel_v4
+                    .child_token()
+                    .run_until_cancelled_owned(time::timeout(
+                        PROBES_TIMEOUT,
+                        run_probe_v4(relay, quic_client, dns_resolver, inner_token),
+                    ))
+                    .instrument(info_span!("QADv4", %relay_url));
+                v4_buf.spawn(async move { (relay_url, probe.await) });
             }
             if if_state.have_v6 && needs_v6_probe {
                 trace!(?relay.url, "v6 QAD probe starting");
@@ -526,15 +551,14 @@ impl Client {
                 let quic_client = quic_client.clone();
                 let relay_url = relay.url.clone();
                 let inner_token = cancel_v6.child_token();
-                v6_buf.spawn(
-                    cancel_v6
-                        .child_token()
-                        .run_until_cancelled_owned(time::timeout(
-                            PROBES_TIMEOUT,
-                            run_probe_v6(relay, quic_client, dns_resolver, inner_token),
-                        ))
-                        .instrument(info_span!("QADv6", %relay_url)),
-                );
+                let probe = cancel_v6
+                    .child_token()
+                    .run_until_cancelled_owned(time::timeout(
+                        PROBES_TIMEOUT,
+                        run_probe_v6(relay, quic_client, dns_resolver, inner_token),
+                    ))
+                    .instrument(info_span!("QADv6", %relay_url));
+                v6_buf.spawn(async move { (relay_url, probe.await) });
             }
         }
 
@@ -570,7 +594,7 @@ impl Client {
                     let _guard = span.enter();
                     ipv4_pending = false;
                     match val {
-                        Some(Ok(Some(Ok(res)))) => {
+                        Some(Ok((probed, Some(Ok(res))))) => {
                             match res {
                                 Ok((r, conn)) => {
                                     debug!(?r, "probe report");
@@ -584,6 +608,7 @@ impl Client {
                                 }
                                 Err(err) => {
                                     debug!("probe failed: {err:#}");
+                                    failed.push(probed);
                                 }
                             }
                         }
@@ -593,11 +618,12 @@ impl Client {
                             }
                             warn!("probe failed: {err:#}");
                         }
-                        Some(Ok(None)) => {
+                        Some(Ok((_, None))) => {
                             debug!("probe canceled");
                         }
-                        Some(Ok(Some(Err(time::Elapsed { .. })))) => {
+                        Some(Ok((probed, Some(Err(time::Elapsed { .. }))))) => {
                             debug!("probe timed out");
+                            failed.push(probed);
                         }
                         None => {
                             trace!("report canceled");
@@ -609,7 +635,7 @@ impl Client {
                     let _guard = span.enter();
                     ipv6_pending = false;
                     match val {
-                        Some(Ok(Some(Ok(res)))) => {
+                        Some(Ok((probed, Some(Ok(res))))) => {
                             match res {
                                 Ok((r, conn)) => {
                                     debug!(?r, "probe report");
@@ -623,6 +649,7 @@ impl Client {
                                 }
                                 Err(err) => {
                                     debug!("probe failed: {err:#}");
+                                    failed.push(probed);
                                 }
                             }
                         }
@@ -632,11 +659,12 @@ impl Client {
                             }
                             warn!("probe failed: {err:#}");
                         }
-                        Some(Ok(None)) => {
+                        Some(Ok((_, None))) => {
                             debug!("probe canceled");
                         }
-                        Some(Ok(Some(Err(time::Elapsed { .. })))) => {
+                        Some(Ok((probed, Some(Err(time::Elapsed { .. }))))) => {
                             debug!("probe timed out");
+                            failed.push(probed);
                         }
                         None => {
                             trace!("report canceled");
@@ -653,7 +681,7 @@ impl Client {
         v4_buf.abort_all();
         v6_buf.abort_all();
 
-        reports
+        (reports, failed)
     }
 
     /// Check if we have enough information to consider the current report "good enough".
@@ -714,7 +742,19 @@ impl Client {
             }
             false
         } else {
-            // Incremental reports, here the requirements are reduced further
+            // Incremental reports, here the requirements are reduced further.
+            // A relay that the last report did not measure by QAD has only its HTTPS probes as a
+            // latency source. The report waits for them. A dead relay without QAD therefore
+            // makes each incremental report wait for the HTTPS probe limit.
+            if let Some(last) = &self.reports.last
+                && self.relay_map.relays::<Vec<_>>().iter().any(|relay| {
+                    (!last.relay_latency.has_qad(&relay.url)
+                        || self.qad_failed.contains(&relay.url))
+                        && !report.relay_latency.has_https(&relay.url)
+                })
+            {
+                return false;
+            }
             match (state.have_v4, state.have_v6) {
                 (true, true) => {
                     // Both IPv4 and IPv6 are expected to be available
@@ -835,12 +875,9 @@ async fn run_probe_v4(
         .map_err(|source| e!(QadProbeError::GetRelayAddr { source }))?;
 
     trace!(?relay_addr, "resolved relay server address");
-    let host = relay
-        .url
-        .host_str()
-        .ok_or_else(|| e!(QadProbeError::MissingHost))?;
+    let host = relay_tls_server_name(&relay).ok_or_else(|| e!(QadProbeError::MissingHost))?;
     let conn = quic_client
-        .create_conn(relay_addr.into(), host)
+        .create_conn(relay_addr.into(), &host)
         .await
         .map_err(|source| e!(QadProbeError::Quic { source }))?;
 
@@ -904,12 +941,9 @@ async fn run_probe_v6(
         .map_err(|source| e!(QadProbeError::GetRelayAddr { source }))?;
 
     trace!(?relay_addr, "resolved relay server address");
-    let host = relay
-        .url
-        .host_str()
-        .ok_or_else(|| e!(QadProbeError::MissingHost))?;
+    let host = relay_tls_server_name(&relay).ok_or_else(|| e!(QadProbeError::MissingHost))?;
     let conn = quic_client
-        .create_conn(relay_addr.into(), host)
+        .create_conn(relay_addr.into(), &host)
         .await
         .map_err(|source| e!(QadProbeError::Quic { source }))?;
 
@@ -957,6 +991,16 @@ async fn run_probe_v6(
             _handle: handle,
         },
     ))
+}
+
+#[cfg(not(wasm_browser))]
+fn relay_tls_server_name(relay: &RelayConfig) -> Option<std::borrow::Cow<'_, str>> {
+    // host_str() includes brackets around IPv6 literals.
+    match relay.url.host()? {
+        url::Host::Domain(name) => Some(name.into()),
+        url::Host::Ipv4(ip) => Some(ip.to_string().into()),
+        url::Host::Ipv6(ip) => Some(ip.to_string().into()),
+    }
 }
 
 #[cfg(test)]
@@ -1007,6 +1051,103 @@ mod tests {
 
     use super::*;
     use crate::net_report::probes::Probe;
+
+    #[test]
+    fn relay_tls_server_names() {
+        for (url, expected) in [
+            ("https://relay.example.test", "relay.example.test"),
+            ("https://192.0.2.10", "192.0.2.10"),
+            ("https://[2001:db8::10]", "2001:db8::10"),
+        ] {
+            let relay = RelayConfig::from(url.parse::<RelayUrl>().unwrap());
+            assert_eq!(relay_tls_server_name(&relay).as_deref(), Some(expected));
+        }
+    }
+
+    #[tokio::test]
+    async fn qad_probe_accepts_ipv6_literal_relay_url() {
+        use std::net::Ipv6Addr;
+
+        use iroh_relay::{RelayQuicConfig, server};
+
+        match std::net::UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)) {
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::AddrNotAvailable => {
+                eprintln!("skipping IPv6 QAD probe: IPv6 loopback is unavailable ({err})");
+                return;
+            }
+            Err(err) => panic!("failed to bind IPv6 loopback: {err}"),
+        }
+
+        let (certs, server_crypto) = server::testing::self_signed_tls_certs_and_config();
+        let mut roots = rustls::RootCertStore::empty();
+        for cert in certs {
+            roots.add(cert).unwrap();
+        }
+        let client_crypto = rustls::ClientConfig::builder_with_provider(default_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let mut config = server::testing::server_config();
+        config.relay = None;
+        let quic = config.quic.as_mut().unwrap();
+        // Dual-stack sockets cannot bind to ::1 on Windows.
+        quic.bind_addr = (Ipv6Addr::UNSPECIFIED, 0).into();
+        quic.server_config = Some(server_crypto);
+        let server = server::Server::spawn(config).await.unwrap();
+        let server_addr =
+            SocketAddr::from((Ipv6Addr::LOCALHOST, server.quic_addr().unwrap().port()));
+        let ep = noq::Endpoint::client((Ipv6Addr::UNSPECIFIED, 0).into()).unwrap();
+        let client_addr = SocketAddr::from((Ipv6Addr::LOCALHOST, ep.local_addr().unwrap().port()));
+        let client = QuicClient::new(ep.clone(), client_crypto);
+        let shutdown = CancellationToken::new();
+        let https_port = if server_addr.port() == 443 { 8443 } else { 443 };
+        let relay = RelayConfig::new(
+            format!("https://[::1]:{https_port}").parse().unwrap(),
+            Some(RelayQuicConfig::new(server_addr.port())),
+        );
+
+        let result = time::timeout(Duration::from_secs(5), async {
+            // Verify the same server accepts the bare IPv6 address.
+            let control = client
+                .create_conn(server_addr, "::1")
+                .await
+                .map_err(|err| format!("control connection failed: {err:#}"))?;
+            let observed = control
+                .observed_external_addr()
+                .next()
+                .await
+                .ok_or_else(|| "control connection returned no address".to_owned())?;
+            control.close(0u32.into(), b"control complete");
+
+            let (report, conn) = run_probe_v6(
+                Arc::new(relay),
+                client,
+                DnsResolver::new(),
+                shutdown.clone(),
+            )
+            .await
+            .map_err(|err| format!("IPv6 literal QAD probe failed: {err:#}"))?;
+            Ok::<_, String>((observed, report, conn))
+        })
+        .await;
+
+        shutdown.cancel();
+        ep.close(0u32.into(), b"test complete");
+        let (_, server_result) = time::timeout(Duration::from_secs(5), async {
+            tokio::join!(ep.wait_idle(), server.shutdown())
+        })
+        .await
+        .expect("QAD test cleanup timed out");
+        server_result.unwrap();
+
+        let (observed, report, _conn) = result
+            .expect("IPv6 QAD probe timed out")
+            .unwrap_or_else(|err| panic!("{err}"));
+        assert_eq!(observed, client_addr);
+        assert_eq!(report.addr, client_addr);
+    }
 
     #[tokio::test(flavor = "multi_thread")]
     #[traced_test]
@@ -1101,6 +1242,126 @@ mod tests {
 
         drop(client);
         server.shutdown().await?;
+        Ok(())
+    }
+
+    /// With a relay that has QAD and a relay that has not, an incremental report is not done
+    /// after the QAD result: the relay without QAD still needs its HTTPS probes.
+    #[tokio::test(flavor = "multi_thread")]
+    #[traced_test]
+    async fn test_incremental_reports_measure_a_relay_without_qad_beside_one_with_qad() -> Result<()>
+    {
+        let (qad_server, qad_relay) = test_utils::relay().await;
+        let plain_server =
+            iroh_relay::server::Server::spawn(iroh_relay::server::testing::server_config())
+                .await
+                .anyerr()?;
+        let plain_url = plain_server.https_url().expect("should work as relay");
+        let plain_relay = RelayConfig::new(plain_url.clone(), None);
+        let relay_map = RelayMap::from_iter([qad_relay, plain_relay]);
+
+        let ep = noq::Endpoint::client(SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0)).anyerr()?;
+        let quic_config = QuicConfig {
+            ep: ep.clone(),
+            client_config: iroh_relay::tls::make_dangerous_client_config(),
+            ipv4: true,
+            ipv6: true,
+        };
+        let resolver = DnsResolver::new();
+        let tls_config = CaTlsConfig::insecure_skip_verify()
+            .client_config(default_provider())
+            .expect("infallible");
+        let opts = Options::new(tls_config).quic_config(Some(quic_config));
+        let mut client = Client::new(resolver, relay_map, opts, Default::default());
+        // A host with IPv4 only: 1 IPv4 QAD result is all that an incremental report asks for.
+        let if_state = IfStateDetails {
+            have_v4: true,
+            have_v6: false,
+        };
+
+        // The first report is a full report, the next ones are incremental.
+        for i in 0..3 {
+            let cancel = CancellationToken::new();
+            let r = client
+                .get_report(if_state.clone(), false, cancel.child_token())
+                .await;
+            assert!(
+                r.relay_latency.get(&plain_url).is_some(),
+                "report {i} has no latency for the relay without QAD: {r:?}"
+            );
+            cancel.cancel();
+        }
+
+        drop(client);
+        ep.wait_idle().await;
+        qad_server.shutdown().await?;
+        plain_server.shutdown().await?;
+        Ok(())
+    }
+
+    /// The last report measured a relay by QAD, so the plan of the next report has no HTTPS
+    /// probes for it. If its QAD fails in the next report, that report must measure it by HTTPS.
+    #[tokio::test(flavor = "multi_thread")]
+    #[traced_test]
+    async fn test_a_relay_whose_qad_fails_is_measured_by_https_in_the_same_report() -> Result<()> {
+        let (qad_server, qad_relay) = test_utils::relay().await;
+        let qad_url = qad_relay.url.clone();
+        let plain_server =
+            iroh_relay::server::Server::spawn(iroh_relay::server::testing::server_config())
+                .await
+                .anyerr()?;
+        let plain_url = plain_server.https_url().expect("should work as relay");
+        let plain_relay = RelayConfig::new(plain_url.clone(), None);
+        let relay_map = RelayMap::from_iter([qad_relay, plain_relay]);
+
+        let ep = noq::Endpoint::client(SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0)).anyerr()?;
+        let quic_config = QuicConfig {
+            ep: ep.clone(),
+            client_config: iroh_relay::tls::make_dangerous_client_config(),
+            ipv4: true,
+            ipv6: true,
+        };
+        let resolver = DnsResolver::new();
+        let tls_config = CaTlsConfig::insecure_skip_verify()
+            .client_config(default_provider())
+            .expect("infallible");
+        let opts = Options::new(tls_config).quic_config(Some(quic_config));
+        let mut client = Client::new(resolver, relay_map, opts, Default::default());
+        let if_state = IfStateDetails {
+            have_v4: true,
+            have_v6: false,
+        };
+
+        // The last report has a QAD result for both relays. No QAD connection stays open, so
+        // the next report probes QAD again, and the relay without a QAD port fails.
+        let qad_result = |relay: &RelayUrl| {
+            ProbeReport::QadIpv4(QadProbeReport {
+                relay: relay.clone(),
+                latency: Duration::from_millis(5),
+                addr: SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 1),
+            })
+        };
+        let mut last = Report::default();
+        last.update(&qad_result(&qad_url));
+        last.update(&qad_result(&plain_url));
+        client.reports.last = Some(last);
+        client.reports.next_full = false;
+        client.reports.last_full = Instant::now();
+
+        let cancel = CancellationToken::new();
+        let r = client
+            .get_report(if_state, false, cancel.child_token())
+            .await;
+        assert!(
+            r.relay_latency.get(&plain_url).is_some(),
+            "no latency for the relay whose QAD failed: {r:?}"
+        );
+        cancel.cancel();
+
+        drop(client);
+        ep.wait_idle().await;
+        qad_server.shutdown().await?;
+        plain_server.shutdown().await?;
         Ok(())
     }
 
