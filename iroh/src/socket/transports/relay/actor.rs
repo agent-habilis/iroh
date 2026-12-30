@@ -57,7 +57,7 @@ use n0_future::{
 use n0_watcher::Watchable;
 use netwatch::interfaces;
 use portable_atomic::AtomicU64;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, mpsc::error::TrySendError, oneshot};
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, Level, debug, error, event, info, info_span, instrument, trace, warn};
 use url::Url;
@@ -802,12 +802,20 @@ impl ActiveRelayActor {
                     state.endpoints_present.insert(remote_endpoint_id);
                 }
 
-                if let Err(err) = self.relay_datagrams_recv.try_send(RelayRecvDatagram {
+                let received = RelayRecvDatagram {
                     url: self.url.clone(),
                     src: remote_endpoint_id,
                     datagrams,
-                }) {
-                    warn!("Dropping received relay packet: {err:#}");
+                };
+                match self.relay_datagrams_recv.try_send(received) {
+                    Ok(()) => {}
+                    // The endpoint closed and dropped the queue: nobody waits for this packet.
+                    Err(err @ TrySendError::Closed(_)) => {
+                        debug!("Dropping received relay packet: {err:#}");
+                    }
+                    Err(err @ TrySendError::Full(_)) => {
+                        warn!("Dropping received relay packet: {err:#}");
+                    }
                 }
             }
             RelayToClientMsg::EndpointGone(endpoint_id) => {
@@ -2522,6 +2530,75 @@ mod tests {
             self.cancel_token.cancel();
             self.task.await.std_context("wait for task to finish")
         }
+    }
+
+    /// A received packet that finds the queue of a closed endpoint is a debug line, and one that finds a full queue
+    /// stays a warning.
+    #[tokio::test]
+    #[traced_test]
+    async fn only_a_full_queue_makes_a_dropped_packet_a_warning() {
+        let (queue, mut endpoint) = mpsc::channel(1);
+        let opts = ActiveRelayActorOptions {
+            url: "https://relay.invalid".parse().unwrap(),
+            prio_inbox_: mpsc::channel(1).1,
+            inbox: mpsc::channel(1).1,
+            relay_datagrams_send: mpsc::channel(1).1,
+            relay_datagrams_recv: queue,
+            connection_opts: RelayConnectionOptions {
+                secret_key: SecretKey::from_bytes(&[1u8; 32]),
+                dns_resolver: DnsResolver::new(),
+                proxy_url: None,
+                min_protocol_version: crate::RelayProtocolVersion::OLDEST,
+                prefer_ipv6: Arc::new(AtomicBool::new(true)),
+                tls_config: CaTlsConfig::insecure_skip_verify()
+                    .client_config(default_provider())
+                    .expect("infallible"),
+                auth_token: None,
+                client_identity: None,
+            },
+            stop_token: CancellationToken::new(),
+            metrics: Default::default(),
+            my_relay: Default::default(),
+        };
+        let mut actor = ActiveRelayActor::new(opts);
+        let mut state = ConnectedRelayState {
+            ping_tracker: PingTracker::default(),
+            endpoints_present: BTreeSet::new(),
+            last_packet_src: None,
+            pong_pending: None,
+            established: true,
+            rate_limited: false,
+            test_pong: None,
+        };
+        let packet = || RelayToClientMsg::Datagrams {
+            remote_endpoint_id: SecretKey::from_bytes(&[2u8; 32]).public(),
+            datagrams: b"packet".into(),
+        };
+
+        actor.handle_relay_msg(packet(), &mut state);
+        actor.handle_relay_msg(packet(), &mut state);
+        assert!(endpoint.try_recv().is_ok(), "the first packet had a place");
+        drop(endpoint);
+        actor.handle_relay_msg(packet(), &mut state);
+
+        logs_assert(|lines: &[&str]| {
+            let levels = [" ERROR ", " WARN ", " INFO ", " DEBUG ", " TRACE "];
+            let dropped: Vec<_> = lines
+                .iter()
+                .filter(|line| line.contains("Dropping received relay packet"))
+                .map(|line| {
+                    let level = levels.into_iter().find(|level| line.contains(level));
+                    (level, line.contains("channel closed"))
+                })
+                .collect();
+            if dropped == [(Some(" WARN "), false), (Some(" DEBUG "), true)] {
+                Ok(())
+            } else {
+                Err(format!(
+                    "(level, a closed queue) of each dropped packet: {dropped:?}"
+                ))
+            }
+        });
     }
 
     /// A pong that comes late, but within the ping timeout, keeps the relay connection.
