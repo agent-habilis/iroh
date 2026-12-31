@@ -44,6 +44,12 @@ impl Runtime {
         self.tasks.wait().await;
     }
 
+    /// The number of tasks that still run.
+    #[cfg(all(test, with_crypto_provider, not(wasm_browser)))]
+    pub(crate) fn task_count(&self) -> usize {
+        self.tasks.len()
+    }
+
     /// Shutdown the runtime ASAP, not waiting for any graceful closing of tasks.
     #[cfg(not(wasm_browser))]
     pub(crate) fn abort(&self) {

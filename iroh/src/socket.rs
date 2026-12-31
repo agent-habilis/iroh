@@ -1170,6 +1170,11 @@ impl EndpointInner {
         })
     }
 
+    #[cfg(all(test, with_crypto_provider))]
+    pub(crate) fn runtime(&self) -> Arc<Runtime> {
+        self.runtime.clone()
+    }
+
     /// Returns a reference to the underlying [`noq::Endpoint`].
     pub(crate) fn noq_endpoint(&self) -> &noq::Endpoint {
         &self.endpoint
@@ -1263,11 +1268,12 @@ impl EndpointInner {
     /// - Calls cancellation token that stops running net reports
     /// - Removes all address lookup services
     /// - Calls cancellation token that stops all the Socket actors
-    /// - Aborts the runtime
+    /// - Closes the noq endpoint, which ends all connections
     /// - Drops the actor task
     /// - Sets the `Socket::is_closed` state to true
     ///
-    /// This does not wait for any current connections or tasks to close gracefully.
+    /// This does not wait for any current connections or tasks to close gracefully. The peers
+    /// can miss the close.
     ///
     /// This should only be called in the `iroh::Endpoint` `Drop` impl when the
     /// `iroh::Endpoint` is dropped without first calling `Endpoint::close`.
@@ -1286,8 +1292,10 @@ impl EndpointInner {
         // Cancel all actors.
         self.sock.shutdown.at_endpoint_closed.cancel();
 
-        // Aborts all tasks, not waiting for any to close gracefully.
-        self.runtime.abort();
+        // Ends every connection that is left, such as one that only a stream holds. The noq
+        // drivers must run for this, so the runtime is not cancelled here: a driver reads the
+        // close, ends its connection, and stops at the send that the closed socket refuses.
+        self.noq_endpoint().close(0u16.into(), b"");
 
         self.actor_task.lock().expect("poisoned").take();
 

@@ -61,7 +61,8 @@ impl AfterHandshakeOutcome {
 ///
 /// As hooks are stored on the endpoint, you must make sure to never store an [`Endpoint`]
 /// on the hook struct itself, as this would create reference counting loop and cause the
-/// endpoint to never be dropped, leaking memory.
+/// endpoint to never be dropped, leaking memory. A [`Connection`] keeps its endpoint alive, so
+/// the same holds for storing one.
 ///
 /// [`Endpoint`]: crate::Endpoint
 /// [`Builder::hooks`]: crate::endpoint::Builder::hooks
