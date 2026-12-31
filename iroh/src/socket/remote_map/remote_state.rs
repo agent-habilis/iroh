@@ -1064,9 +1064,15 @@ impl RemoteStateActor {
             self.state
                 .open_path_on_conn(*conn_id, conn_state, &conn, &selected);
 
-            let mut live_ip_paths = conn_state.live_paths().filter(|(_, a)| a.is_ip()).count();
+            // noq can give up a path before the actor reads the event, so only noq knows which
+            // paths are open. The event removes such a path from the state.
+            let open = conn.open_paths();
+            let mut live_ip_paths = conn_state
+                .live_paths()
+                .filter(|(path_id, a)| a.is_ip() && open.contains(path_id))
+                .count();
             for (path_id, path_fourtuple) in conn_state.paths.iter() {
-                if conn_state.closing.contains(path_id) {
+                if conn_state.closing.contains(path_id) || !open.contains(path_id) {
                     continue;
                 }
                 let Some(path) = conn.path(*path_id) else {
@@ -1089,8 +1095,9 @@ impl RemoteStateActor {
                             error!("multipath not negotiated");
                             false
                         }
+                        // noq gave up the other path after `open_paths` was read.
                         Err(noq_proto::ClosePathError::LastOpenPath) => {
-                            error!("could not close last open path");
+                            debug!(%conn_id, %path_id, "could not close last open path");
                             false
                         }
                         // We already closed this.
@@ -3367,6 +3374,44 @@ mod tests {
         let relay = t.relay.1.clone();
         t.pass(relay);
         assert_eq!(t.live_ip_paths().await, 1, "1 pass closed each IP path");
+    }
+
+    /// noq can give up a path before the actor reads the event. The path is still in the state
+    /// of the actor then, and it does not count as a second open IP path.
+    #[cfg(with_crypto_provider)]
+    #[tokio::test]
+    #[n0_tracing_test::traced_test]
+    async fn close_pass_before_an_abandoned_event_leaves_the_last_path() {
+        let mut t = three_paths().await;
+        let conn_id = ConnId(t.conn.stable_id());
+        for id in [t.second.0, t.relay.0] {
+            let path = t.conn.path(id).expect("the path exists");
+            path.close().expect("the path closes");
+        }
+
+        t.pass(t.second.1.clone());
+
+        assert!(
+            !logs_contain("could not close last open path"),
+            "the actor tried to close the only open path"
+        );
+        let first = t.conn.path(t.first.0).expect("the path exists");
+        assert_eq!(first.status(), Ok(PathStatus::Backup));
+
+        // The late events select the path that is left.
+        let mut unread = 2;
+        while unread > 0 {
+            let event = time::timeout(Duration::from_secs(5), t.events.next())
+                .await
+                .expect("noq reports each abandoned path")
+                .expect("the connection lives");
+            if matches!(event, Ok(NoqPathEvent::Abandoned { .. })) {
+                t.actor.handle_path_event(conn_id, event);
+                unread -= 1;
+            }
+        }
+        assert_eq!(t.actor.state.selected_path, Some(t.first.1.clone()));
+        assert_eq!(first.status(), Ok(PathStatus::Available));
     }
 
     #[cfg(with_crypto_provider)]
