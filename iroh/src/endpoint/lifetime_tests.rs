@@ -3,6 +3,7 @@
 use std::{
     future::Future,
     net::{Ipv4Addr, SocketAddr},
+    panic::{RefUnwindSafe, UnwindSafe},
     pin::pin,
     sync::Arc,
     task::{Context, Wake, Waker},
@@ -17,8 +18,8 @@ use n0_future::{
 use n0_tracing_test::traced_test;
 
 use super::{
-    Connection, ConnectionError, Endpoint, EndpointHooks, ReadError, RecvStream, SendStream,
-    WriteError, presets,
+    Connection, ConnectionError, ConnectionState, Endpoint, EndpointHooks, ReadError, RecvStream,
+    SendStream, WriteError, presets,
 };
 use crate::{RelayMode, test_utils::run_relay_server, tls::CaTlsConfig};
 
@@ -675,4 +676,17 @@ async fn no_task_is_left_with_an_idle_connection() -> Result {
     );
     server.close().await;
     Ok(())
+}
+
+/// Compile-time: the endpoint that a connection holds does not end its unwind safety.
+///
+/// Stated for any data, because the data of a connection is unwind safe only in some builds:
+/// not where `tokio` uses `parking_lot`, as in a build of the whole workspace.
+#[allow(dead_code)]
+fn a_connection_is_as_unwind_safe_as_its_data<T: ConnectionState>()
+where
+    T::Data: UnwindSafe + RefUnwindSafe,
+{
+    fn unwind_safe<T: UnwindSafe + RefUnwindSafe>() {}
+    unwind_safe::<Connection<T>>();
 }

@@ -20,6 +20,7 @@ use std::{
     any::Any,
     future::{Future, IntoFuture},
     net::SocketAddr,
+    panic::{RefUnwindSafe, UnwindSafe},
     pin::Pin,
     sync::{Arc, Weak},
     task::Poll,
@@ -46,9 +47,8 @@ use crate::{
             SendDatagram, SendDatagramError, ServerConfig, Side, VarInt,
         },
     },
-    socket::EndpointInner,
     socket::{
-        RemoteStateActorStoppedError,
+        EndpointInner, RemoteStateActorStoppedError,
         remote_map::{PathEventStream, PathList, PathListStream, PathStateReceiver},
         transports::{self, LocalTransportAddr},
     },
@@ -354,11 +354,11 @@ fn conn_from_noq_conn(
         let conn = Connection {
             data: HandshakeCompletedData { info, paths },
             inner: conn,
-            endpoint,
+            endpoint: AssertedUnwindSafe(endpoint),
         };
 
         if let AfterHandshakeOutcome::Reject { error_code, reason } =
-            conn.endpoint.inner.hooks.after_handshake(&conn).await
+            conn.endpoint.0.inner.hooks.after_handshake(&conn).await
         {
             conn.close(error_code, &reason);
             return Err(e!(ConnectingError::LocallyRejected));
@@ -552,7 +552,7 @@ impl Connecting {
                 Ok(Connection {
                     inner: noq_conn,
                     data: OutgoingZeroRttData { accepted },
-                    endpoint,
+                    endpoint: AssertedUnwindSafe(endpoint),
                 })
             }
             Err(inner) => Err(Self { inner, ..self }),
@@ -653,7 +653,7 @@ impl Accepting {
         IncomingZeroRttConnection {
             inner: noq_conn,
             data: IncomingZeroRttData { accepted },
-            endpoint,
+            endpoint: AssertedUnwindSafe(endpoint),
         }
     }
 
@@ -743,6 +743,17 @@ pub enum ZeroRttStatus {
 /// [`EndpointId`] of the remote endpoint.
 pub type IncomingZeroRttConnection = Connection<IncomingZeroRtt>;
 
+/// The endpoint, as a connection holds it.
+///
+/// An [`Endpoint`] is not unwind safe. A connection and its weak handle stay unwind safe: they
+/// give no access to the endpoint, so after a caught panic nobody can read its state through
+/// them.
+#[derive(Debug, Clone)]
+struct AssertedUnwindSafe<T>(T);
+
+impl<T> UnwindSafe for AssertedUnwindSafe<T> {}
+impl<T> RefUnwindSafe for AssertedUnwindSafe<T> {}
+
 /// A QUIC connection.
 ///
 /// If all references to a connection (including every clone of the Connection handle,
@@ -779,7 +790,7 @@ pub struct Connection<State: ConnectionState = HandshakeCompleted> {
     data: State::Data,
     /// Declared after `inner`: the last connection closes before its endpoint can drop.
     #[debug(skip)]
-    endpoint: Endpoint,
+    endpoint: AssertedUnwindSafe<Endpoint>,
 }
 
 #[doc(hidden)]
@@ -1276,7 +1287,7 @@ impl Connection<HandshakeCompleted> {
     /// [`WeakConnectionHandle::upgrade`].
     pub fn weak_handle(&self) -> WeakConnectionHandle {
         WeakConnectionHandle {
-            endpoint: Arc::downgrade(&self.endpoint.inner),
+            endpoint: AssertedUnwindSafe(Arc::downgrade(&self.endpoint.0.inner)),
             data: self.data.clone(),
             inner: self.inner.weak_handle(),
         }
@@ -1374,7 +1385,7 @@ impl Connection<OutgoingZeroRtt> {
 pub struct WeakConnectionHandle {
     data: HandshakeCompletedData,
     inner: NoqWeakConnectionHandle,
-    endpoint: Weak<EndpointInner>,
+    endpoint: AssertedUnwindSafe<Weak<EndpointInner>>,
 }
 
 impl WeakConnectionHandle {
@@ -1384,12 +1395,12 @@ impl WeakConnectionHandle {
     /// gone: every [`Endpoint`] and [`Connection`] of it has been dropped.
     pub fn upgrade(&self) -> Option<Connection> {
         let endpoint = Endpoint {
-            inner: self.endpoint.upgrade()?,
+            inner: self.endpoint.0.upgrade()?,
         };
         self.inner.upgrade().map(|inner| Connection {
             inner,
             data: self.data.clone(),
-            endpoint,
+            endpoint: AssertedUnwindSafe(endpoint),
         })
     }
 
