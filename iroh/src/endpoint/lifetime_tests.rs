@@ -514,11 +514,12 @@ async fn close_ends_the_relay_session_while_a_connection_is_held() -> Result {
     Ok(())
 }
 
-/// A held connection keeps the UDP port bound after `close()`, with or without the endpoint
-/// that it now holds: the noq connection has a sender of the socket.
+/// A held connection keeps the UDP port bound after `close()`, also before connections held
+/// their endpoint: the noq connection has a sender of the socket. The docs of [`Connection`]
+/// say so. Its drop frees the port.
 #[tokio::test]
-#[ignore = "a held connection keeps the port bound, also before connections held their endpoint"]
-async fn close_frees_the_port_while_a_connection_is_held() -> Result {
+#[traced_test]
+async fn a_closed_connection_that_is_held_keeps_the_port() -> Result {
     let Pair {
         client,
         conn,
@@ -527,8 +528,12 @@ async fn close_frees_the_port_while_a_connection_is_held() -> Result {
     let bound = client.bound_sockets()[0];
     client.close().await;
     drop(client);
-    assert!(wait_port_free(bound, HANG).await, "the port is not free");
+    assert!(
+        !wait_port_free(bound, Duration::from_secs(1)).await,
+        "the port is free: update the docs"
+    );
     drop(conn);
+    assert!(wait_port_free(bound, HANG).await, "the port is not free");
     server.close().await;
     Ok(())
 }
