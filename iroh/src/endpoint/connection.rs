@@ -20,8 +20,9 @@ use std::{
     any::Any,
     future::{Future, IntoFuture},
     net::SocketAddr,
+    panic::{RefUnwindSafe, UnwindSafe},
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, Weak},
     task::Poll,
 };
 
@@ -47,7 +48,7 @@ use crate::{
         },
     },
     socket::{
-        RemoteStateActorStoppedError,
+        EndpointInner, RemoteStateActorStoppedError,
         remote_map::{PathEventStream, PathList, PathListStream, PathStateReceiver},
         transports::{self, LocalTransportAddr},
     },
@@ -347,16 +348,17 @@ fn conn_from_noq_conn(
     let fut = ep.inner.register_connection(info.endpoint_id, conn.clone());
 
     // Check hooks
-    let inner = ep.inner.clone();
+    let endpoint = ep.clone();
     Ok(async move {
         let paths = fut.await?;
         let conn = Connection {
             data: HandshakeCompletedData { info, paths },
             inner: conn,
+            endpoint: AssertedUnwindSafe(endpoint),
         };
 
         if let AfterHandshakeOutcome::Reject { error_code, reason } =
-            inner.hooks.after_handshake(&conn).await
+            conn.endpoint.0.inner.hooks.after_handshake(&conn).await
         {
             conn.close(error_code, &reason);
             return Err(e!(ConnectingError::LocallyRejected));
@@ -534,6 +536,7 @@ impl Connecting {
     pub fn into_0rtt(self) -> Result<OutgoingZeroRttConnection, Connecting> {
         match self.inner.into_0rtt() {
             Ok((noq_conn, zrtt_accepted)) => {
+                let endpoint = self.ep.clone();
                 let accepted: BoxFuture<_> = Box::pin({
                     let noq_conn = noq_conn.clone();
                     async move {
@@ -549,6 +552,7 @@ impl Connecting {
                 Ok(Connection {
                     inner: noq_conn,
                     data: OutgoingZeroRttData { accepted },
+                    endpoint: AssertedUnwindSafe(endpoint),
                 })
             }
             Err(inner) => Err(Self { inner, ..self }),
@@ -629,6 +633,7 @@ impl Accepting {
             .into_0rtt()
             .expect("incoming connections can always be converted to 0-RTT");
 
+        let endpoint = self.ep.clone();
         let accepted: BoxFuture<_> = Box::pin({
             let noq_conn = noq_conn.clone();
             async move {
@@ -648,6 +653,7 @@ impl Accepting {
         IncomingZeroRttConnection {
             inner: noq_conn,
             data: IncomingZeroRttData { accepted },
+            endpoint: AssertedUnwindSafe(endpoint),
         }
     }
 
@@ -737,6 +743,17 @@ pub enum ZeroRttStatus {
 /// [`EndpointId`] of the remote endpoint.
 pub type IncomingZeroRttConnection = Connection<IncomingZeroRtt>;
 
+/// The endpoint, as a connection holds it.
+///
+/// An [`Endpoint`] is not unwind safe. A connection and its weak handle stay unwind safe: they
+/// give no access to the endpoint, so after a caught panic nobody can read its state through
+/// them.
+#[derive(Debug, Clone)]
+struct AssertedUnwindSafe<T>(T);
+
+impl<T> UnwindSafe for AssertedUnwindSafe<T> {}
+impl<T> RefUnwindSafe for AssertedUnwindSafe<T> {}
+
 /// A QUIC connection.
 ///
 /// If all references to a connection (including every clone of the Connection handle,
@@ -750,11 +767,30 @@ pub type IncomingZeroRttConnection = Connection<IncomingZeroRtt>;
 /// connection without losing application data.
 ///
 /// May be cloned to obtain another handle to the same connection.
-#[derive(Debug, Clone)]
+///
+/// # The endpoint
+///
+/// A connection keeps its [`Endpoint`] alive: an application can drop the endpoint and go on
+/// to use the connection. [`Endpoint::close`] still closes every connection, also one that is
+/// held. A closed connection that is held keeps the memory of its endpoint, and its UDP ports
+/// stay bound.
+///
+/// The streams of a connection do not keep the endpoint alive. An endpoint that is dropped
+/// without [`Endpoint::close`], when no [`Connection`] is left, ends its connections with
+/// [`ConnectionError::LocallyClosed`]. The peer can miss the notification, and then finds the
+/// end of the connection by its own timeout.
+///
+/// Do not keep a connection in a value that the endpoint owns, such as a hook or an address
+/// lookup service. That is a reference cycle: the endpoint is then only freed if the
+/// connection is dropped.
+#[derive(derive_more::Debug, Clone)]
 pub struct Connection<State: ConnectionState = HandshakeCompleted> {
     inner: noq::Connection,
     /// State-specific information
     data: State::Data,
+    /// Declared after `inner`: the last connection closes before its endpoint can drop.
+    #[debug(skip)]
+    endpoint: AssertedUnwindSafe<Endpoint>,
 }
 
 #[doc(hidden)]
@@ -1238,7 +1274,7 @@ impl Connection<HandshakeCompleted> {
         self.inner.side()
     }
 
-    #[cfg(all(test, feature = "unstable-custom-transports"))]
+    #[cfg(all(test, with_crypto_provider))]
     pub(crate) fn noq(&self) -> &noq::Connection {
         &self.inner
     }
@@ -1251,6 +1287,7 @@ impl Connection<HandshakeCompleted> {
     /// [`WeakConnectionHandle::upgrade`].
     pub fn weak_handle(&self) -> WeakConnectionHandle {
         WeakConnectionHandle {
+            endpoint: AssertedUnwindSafe(Arc::downgrade(&self.endpoint.0.inner)),
             data: self.data.clone(),
             inner: self.inner.weak_handle(),
         }
@@ -1348,16 +1385,22 @@ impl Connection<OutgoingZeroRtt> {
 pub struct WeakConnectionHandle {
     data: HandshakeCompletedData,
     inner: NoqWeakConnectionHandle,
+    endpoint: AssertedUnwindSafe<Weak<EndpointInner>>,
 }
 
 impl WeakConnectionHandle {
     /// Attempts to upgrade this weak handle to a strong [`Connection`].
     ///
-    /// Returns `None` if the connection has already been dropped.
+    /// Returns `None` if the connection has already been dropped, or if its endpoint is
+    /// gone: every [`Endpoint`] and [`Connection`] of it has been dropped.
     pub fn upgrade(&self) -> Option<Connection> {
+        let endpoint = Endpoint {
+            inner: self.endpoint.0.upgrade()?,
+        };
         self.inner.upgrade().map(|inner| Connection {
             inner,
             data: self.data.clone(),
+            endpoint: AssertedUnwindSafe(endpoint),
         })
     }
 

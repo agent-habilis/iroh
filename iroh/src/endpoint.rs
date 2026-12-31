@@ -86,6 +86,8 @@ use crate::{
 mod bind;
 mod connection;
 pub(crate) mod hooks;
+#[cfg(all(test, with_crypto_provider, not(wasm_browser)))]
+mod lifetime_tests;
 pub mod presets;
 pub(crate) mod quic;
 
@@ -993,6 +995,17 @@ pub enum EndpointError {
 ///
 /// Note that due to the light-weight properties of streams a stream will only be accepted
 /// once the initiating peer has sent some data on it.
+///
+/// # Closing and dropping
+///
+/// Call [`Endpoint::close`] to end an endpoint: it closes every connection and tells the
+/// peers. A drop of the [`Endpoint`] cuts nothing while a [`Connection`] of it lives, since a
+/// connection keeps its endpoint alive. When the last of both is dropped without a close, the
+/// connections that only streams still hold end with [`ConnectionError::LocallyClosed`], and
+/// their peers can miss that. The tasks of the endpoint then run for up to 1 second more on
+/// native. On wasm nothing cancels them: they end when the last stream is gone.
+///
+/// [`ConnectionError::LocallyClosed`]: crate::endpoint::ConnectionError::LocallyClosed
 ///
 /// # Usage on Android
 ///
@@ -1928,7 +1941,7 @@ impl Endpoint {
     /// kernel during the "Time-Wait" period of the TCP socket.
     ///
     /// Be aware however that the underlying UDP sockets are only closed once all clones of
-    /// the respective [`Endpoint`] are dropped.
+    /// the respective [`Endpoint`], and all of its [`Connection`]s, are dropped.
     pub async fn close(&self) {
         self.inner.close().await;
     }
