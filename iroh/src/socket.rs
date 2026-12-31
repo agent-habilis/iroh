@@ -262,13 +262,17 @@ pub(crate) struct EndpointInner {
 /// This task runs on the tokio runtime that bound the endpoint: if that runtime ends first,
 /// nothing cancels the tasks that the endpoint has on another one.
 #[cfg(not(wasm_browser))]
-fn cancel_after_drop(runtime: Arc<Runtime>, sock: Arc<Socket>) -> oneshot::Sender<()> {
+fn cancel_after_drop(runtime: Arc<Runtime>, sock: &Arc<Socket>) -> oneshot::Sender<()> {
+    // Weak: the watchers of a dropped endpoint end with the last strong reference.
+    let sock = Arc::downgrade(sock);
     let (sender, dropped) = oneshot::channel::<()>();
     task::spawn(async move {
         dropped.await.ok();
         time::sleep(DROPPED_DRIVERS_TIMEOUT).await;
         runtime.abort();
-        sock.shutdown.closed.store(true, Ordering::SeqCst);
+        if let Some(sock) = sock.upgrade() {
+            sock.shutdown.closed.store(true, Ordering::SeqCst);
+        }
     });
     sender
 }
@@ -1194,7 +1198,7 @@ impl EndpointInner {
         let actor_task = Mutex::new(Some(AbortOnDropHandle::new(actor_task)));
 
         #[cfg(not(wasm_browser))]
-        let _dropped = cancel_after_drop(runtime.clone(), sock.clone());
+        let _dropped = cancel_after_drop(runtime.clone(), &sock);
 
         Ok(EndpointInner {
             sock,
