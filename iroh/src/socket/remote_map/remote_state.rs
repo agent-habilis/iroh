@@ -1097,7 +1097,7 @@ impl RemoteStateActor {
                         }
                         // noq gave up the other path after `open_paths` was read.
                         Err(noq_proto::ClosePathError::LastOpenPath) => {
-                            debug!("could not close last open path");
+                            debug!(%conn_id, %path_id, "could not close last open path");
                             false
                         }
                         // We already closed this.
