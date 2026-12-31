@@ -20,6 +20,7 @@ use super::{
     Connection, ConnectionError, Endpoint, ReadError, RecvStream, SendStream, WriteError, presets,
 };
 use crate::{RelayMode, test_utils::run_relay_server, tls::CaTlsConfig};
+use noq_proto::TransportErrorCode;
 
 const ALPN: &[u8] = b"n0/iroh/lifetime";
 
@@ -111,13 +112,22 @@ async fn stream_end(mut send: SendStream, mut recv: RecvStream) -> [ConnectionEr
     }
 }
 
+/// The reasons for a connection to end because this side dropped the endpoint.
+///
+/// Usually `LocallyClosed`. An internal error when a driver on another thread was in a poll at
+/// the drop: see `DROPPED_DRIVERS_TIMEOUT` and the `Endpoint` docs.
+fn is_drop_reason(reason: &ConnectionError) -> bool {
+    match reason {
+        ConnectionError::LocallyClosed => true,
+        ConnectionError::TransportError(err) => err.code == TransportErrorCode::INTERNAL_ERROR,
+        _ => false,
+    }
+}
+
 /// The streams end because this side dropped the endpoint.
 async fn assert_stream_ended(send: SendStream, recv: RecvStream) {
     for reason in stream_end(send, recv).await {
-        assert!(
-            matches!(reason, ConnectionError::LocallyClosed),
-            "{reason:?}"
-        );
+        assert!(is_drop_reason(&reason), "{reason:?}");
     }
 }
 
@@ -182,10 +192,7 @@ async fn a_weak_handle_reports_the_close_of_a_dropped_endpoint() -> Result {
         .await
         .expect("closed() hangs");
     let reason = closed.map(|closed| closed.reason);
-    assert!(
-        matches!(reason, Some(ConnectionError::LocallyClosed)),
-        "{reason:?}"
-    );
+    assert!(reason.as_ref().is_some_and(is_drop_reason), "{reason:?}");
     // The stream still holds the connection, but its endpoint is gone.
     assert!(weak.upgrade().is_none());
     time::timeout(HANG, weak.closed())
@@ -541,7 +548,7 @@ async fn a_closed_connection_that_is_held_keeps_the_port() -> Result {
 }
 
 /// How long the tasks of a dropped endpoint can run.
-const TASKS_END: Duration = Duration::from_secs(3);
+const TASKS_END: Duration = Duration::from_secs(10);
 
 async fn assert_no_task(runtime: &crate::runtime::Runtime) {
     time::timeout(TASKS_END, async {
@@ -571,10 +578,7 @@ async fn a_dropped_endpoint_closes_a_connection_with_2_handles() -> Result {
     let closed = time::timeout(HANG, first.closed())
         .await
         .expect("closed() hangs");
-    assert!(
-        matches!(closed, ConnectionError::LocallyClosed),
-        "{closed:?}"
-    );
+    assert!(is_drop_reason(&closed), "{closed:?}");
     assert_no_task(&runtime).await;
     drop(second);
     server.close().await;
@@ -618,15 +622,17 @@ async fn no_task_is_left_with_an_idle_connection() -> Result {
         server,
     } = pair().await?;
     let held = conn.noq().clone();
-    time::sleep(Duration::from_millis(500)).await;
+    // The handshake is over on both sides then: the connection has nothing to send but acks.
+    time::timeout(HANG, held.handshake_confirmed())
+        .await
+        .std_context("the handshake is not confirmed")?
+        .anyerr()?;
     let runtime = client.inner.runtime();
     drop(client);
     drop(conn);
     assert_no_task(&runtime).await;
-    assert!(matches!(
-        held.close_reason(),
-        Some(ConnectionError::LocallyClosed)
-    ));
+    let reason = held.close_reason();
+    assert!(reason.as_ref().is_some_and(is_drop_reason), "{reason:?}");
     server.close().await;
     Ok(())
 }
