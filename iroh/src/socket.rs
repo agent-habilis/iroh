@@ -144,6 +144,13 @@ const CLOSE_ANSWER_TIMEOUT: Duration = Duration::from_secs(1);
 /// and 92 ms beside 60 processes that each keep a processor busy. The limit is about 10 times that.
 const ACTOR_END_TIMEOUT: Duration = Duration::from_secs(1);
 
+/// How long the noq drivers of a dropped endpoint can run before the runtime cancels them.
+///
+/// A connection driver needs 1 poll to read the close and end its connection. The limit leaves
+/// that poll time on a busy host, as [`ACTOR_END_TIMEOUT`] does for the socket actor.
+#[cfg(not(wasm_browser))]
+const DROPPED_DRIVERS_TIMEOUT: Duration = Duration::from_secs(1);
+
 /// Maximum number of concurrent QUIC multipath paths per connection.
 ///
 /// We expect 1 relay path, and then leave space for ~3 IP and custom transport paths.
@@ -236,8 +243,27 @@ pub(crate) struct EndpointInner {
     endpoint: noq::Endpoint,
     // Runtime used by noq
     runtime: Arc<Runtime>,
+    /// Its drop starts the [`cancel_after_drop`] task.
+    #[cfg(not(wasm_browser))]
+    _dropped: oneshot::Sender<()>,
     /// Static configuration for the endpoint.
     pub(crate) static_config: StaticConfig,
+}
+
+/// Cancels the tasks of the runtime a short time after the [`EndpointInner`] is gone.
+///
+/// A dropped endpoint cannot cancel them at once: each noq connection driver must first see the
+/// close. The endpoint driver stays for as long as a stream of the application lives, so it
+/// does not end by itself. Wasm cannot cancel a task.
+#[cfg(not(wasm_browser))]
+fn cancel_after_drop(runtime: Arc<Runtime>) -> oneshot::Sender<()> {
+    let (sender, dropped) = oneshot::channel::<()>();
+    task::spawn(async move {
+        dropped.await.ok();
+        time::sleep(DROPPED_DRIVERS_TIMEOUT).await;
+        runtime.abort();
+    });
+    sender
 }
 
 impl Drop for EndpointInner {
@@ -1165,6 +1191,8 @@ impl EndpointInner {
             actor_sender,
             actor_task,
             endpoint,
+            #[cfg(not(wasm_browser))]
+            _dropped: cancel_after_drop(runtime.clone()),
             runtime,
             static_config,
         })
@@ -1294,7 +1322,7 @@ impl EndpointInner {
 
         // Ends every connection that is left, such as one that only a stream holds. The noq
         // drivers must run for this, so the runtime is not cancelled here: a driver reads the
-        // close, ends its connection, and stops at the send that the closed socket refuses.
+        // close and ends its connection. `cancel_after_drop` cancels what is left.
         self.noq_endpoint().close(0u16.into(), b"");
 
         self.actor_task.lock().expect("poisoned").take();

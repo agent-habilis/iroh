@@ -537,3 +537,94 @@ async fn a_closed_connection_that_is_held_keeps_the_port() -> Result {
     server.close().await;
     Ok(())
 }
+
+/// How long the tasks of a dropped endpoint can run.
+const TASKS_END: Duration = Duration::from_secs(3);
+
+async fn assert_no_task(runtime: &crate::runtime::Runtime) {
+    time::timeout(TASKS_END, async {
+        while runtime.task_count() > 0 {
+            time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{} tasks still run", runtime.task_count()));
+}
+
+/// The case that hung: 2 handles of one noq connection, and no iroh handle that keeps the
+/// endpoint.
+#[tokio::test]
+#[traced_test]
+async fn a_dropped_endpoint_closes_a_connection_with_2_handles() -> Result {
+    let Pair {
+        client,
+        conn,
+        server,
+    } = pair().await?;
+    let first = conn.noq().clone();
+    let second = conn.noq().clone();
+    let runtime = client.inner.runtime();
+    drop(client);
+    drop(conn);
+    let closed = time::timeout(HANG, first.closed())
+        .await
+        .expect("closed() hangs");
+    assert!(
+        matches!(closed, ConnectionError::LocallyClosed),
+        "{closed:?}"
+    );
+    assert_no_task(&runtime).await;
+    drop(second);
+    server.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn no_task_is_left_while_a_stream_is_held() -> Result {
+    for peer_gone in [false, true] {
+        let Pair {
+            client,
+            conn,
+            server,
+        } = pair().await?;
+        let (mut send, mut recv) = conn.open_bi().await.anyerr()?;
+        round_trip(&mut send, &mut recv).await?;
+        if peer_gone {
+            // A dropped socket that answers nothing: the close of the client finds no peer.
+            server.inner.runtime().abort();
+        }
+        let runtime = client.inner.runtime();
+        let bound = client.bound_sockets()[0];
+        drop(client);
+        drop(conn);
+        assert_no_task(&runtime).await;
+        drop((send, recv));
+        assert!(wait_port_free(bound, HANG).await, "the port is not free");
+        server.close().await;
+    }
+    Ok(())
+}
+
+/// No stream, so nothing to send before the close.
+#[tokio::test]
+#[traced_test]
+async fn no_task_is_left_with_an_idle_connection() -> Result {
+    let Pair {
+        client,
+        conn,
+        server,
+    } = pair().await?;
+    let held = conn.noq().clone();
+    time::sleep(Duration::from_millis(500)).await;
+    let runtime = client.inner.runtime();
+    drop(client);
+    drop(conn);
+    assert_no_task(&runtime).await;
+    assert!(matches!(
+        held.close_reason(),
+        Some(ConnectionError::LocallyClosed)
+    ));
+    server.close().await;
+    Ok(())
+}
