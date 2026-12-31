@@ -17,7 +17,8 @@ use n0_future::{
 use n0_tracing_test::traced_test;
 
 use super::{
-    Connection, ConnectionError, Endpoint, ReadError, RecvStream, SendStream, WriteError, presets,
+    Connection, ConnectionError, Endpoint, EndpointHooks, ReadError, RecvStream, SendStream,
+    WriteError, presets,
 };
 use crate::{RelayMode, test_utils::run_relay_server, tls::CaTlsConfig};
 
@@ -240,6 +241,46 @@ async fn the_endpoint_is_freed_after_its_last_connection() -> Result {
         assert!(wait_port_free(bound, HANG).await, "the port is not free");
         server.close().await;
     }
+    Ok(())
+}
+
+/// A hook that tells by its count whether the endpoint still holds it.
+#[derive(Debug)]
+struct Held(#[allow(dead_code)] Arc<()>);
+
+impl EndpointHooks for Held {}
+
+/// Nothing that waits for the drop keeps the values of a closed endpoint.
+#[tokio::test]
+#[traced_test]
+async fn a_closed_endpoint_frees_its_hooks_at_once() -> Result {
+    let held = Arc::new(());
+    let server = bind().await?;
+    let client = Endpoint::builder(presets::Minimal)
+        .hooks(Held(held.clone()))
+        .clear_ip_transports()
+        .bind_addr((Ipv4Addr::LOCALHOST, 0))
+        .anyerr()?
+        .bind()
+        .await?;
+    let accept = tokio::spawn({
+        let server = server.clone();
+        async move { server.accept().await.expect("the server is open").await }
+    });
+    let conn = client.connect(addr_of(&server), ALPN).await?;
+    let _server_conn = accept.await.anyerr()??;
+    client.close().await;
+    drop(client);
+    drop(conn);
+    // Less than `DROPPED_DRIVERS_TIMEOUT`, which a task that held the hooks would add.
+    time::timeout(Duration::from_millis(500), async {
+        while Arc::strong_count(&held) > 1 {
+            time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .std_context("the hook is not freed")?;
+    server.close().await;
     Ok(())
 }
 

@@ -256,11 +256,12 @@ pub(crate) struct EndpointInner {
 /// the socket to closed.
 ///
 /// A dropped endpoint cannot cancel them at once: each noq connection driver must first see the
-/// close. The endpoint driver stays for as long as a stream of the application lives, so it
-/// does not end by itself. Wasm cannot cancel a task.
+/// close. The drivers then end by themselves, and this is the backstop for one that does not.
+/// Wasm cannot cancel a task.
 ///
-/// This task runs on the tokio runtime that bound the endpoint: if that runtime ends first,
-/// nothing cancels the tasks that the endpoint has on another one.
+/// This task runs on the tokio runtime that bound the endpoint. If that runtime ends first, the
+/// drivers on another one still end by themselves: only the backstop is lost, and the socket is
+/// not set to closed.
 #[cfg(not(wasm_browser))]
 fn cancel_after_drop(runtime: Arc<Runtime>, sock: &Arc<Socket>) -> oneshot::Sender<()> {
     // Weak: the watchers of a dropped endpoint end with the last strong reference.
@@ -1312,7 +1313,8 @@ impl EndpointInner {
     /// - Calls cancellation token that stops all the Socket actors
     /// - Closes the noq endpoint, which ends all connections
     /// - Drops the actor task
-    /// - Sets the `Socket::is_closed` state to true, on native 1 second later
+    /// - Sets the `Socket::is_closed` state to true. On native [`cancel_after_drop`] does that,
+    ///   1 second later, if the socket is still there
     ///
     /// This does not wait for any current connections or tasks to close gracefully. The peers
     /// can miss the close. On native the tasks run for up to [`DROPPED_DRIVERS_TIMEOUT`] more.
