@@ -252,7 +252,8 @@ pub(crate) struct EndpointInner {
     pub(crate) static_config: StaticConfig,
 }
 
-/// Cancels the tasks of the runtime a short time after the [`EndpointInner`] is gone.
+/// Cancels the tasks of the runtime a short time after the [`EndpointInner`] is gone, and sets
+/// the socket to closed.
 ///
 /// A dropped endpoint cannot cancel them at once: each noq connection driver must first see the
 /// close. The endpoint driver stays for as long as a stream of the application lives, so it
@@ -261,12 +262,13 @@ pub(crate) struct EndpointInner {
 /// This task runs on the tokio runtime that bound the endpoint: if that runtime ends first,
 /// nothing cancels the tasks that the endpoint has on another one.
 #[cfg(not(wasm_browser))]
-fn cancel_after_drop(runtime: Arc<Runtime>) -> oneshot::Sender<()> {
+fn cancel_after_drop(runtime: Arc<Runtime>, sock: Arc<Socket>) -> oneshot::Sender<()> {
     let (sender, dropped) = oneshot::channel::<()>();
     task::spawn(async move {
         dropped.await.ok();
         time::sleep(DROPPED_DRIVERS_TIMEOUT).await;
         runtime.abort();
+        sock.shutdown.closed.store(true, Ordering::SeqCst);
     });
     sender
 }
@@ -1191,13 +1193,16 @@ impl EndpointInner {
 
         let actor_task = Mutex::new(Some(AbortOnDropHandle::new(actor_task)));
 
+        #[cfg(not(wasm_browser))]
+        let _dropped = cancel_after_drop(runtime.clone(), sock.clone());
+
         Ok(EndpointInner {
             sock,
             actor_sender,
             actor_task,
             endpoint,
             #[cfg(not(wasm_browser))]
-            _dropped: cancel_after_drop(runtime.clone()),
+            _dropped,
             runtime,
             static_config,
         })
@@ -1303,7 +1308,7 @@ impl EndpointInner {
     /// - Calls cancellation token that stops all the Socket actors
     /// - Closes the noq endpoint, which ends all connections
     /// - Drops the actor task
-    /// - Sets the `Socket::is_closed` state to true
+    /// - Sets the `Socket::is_closed` state to true, on native 1 second later
     ///
     /// This does not wait for any current connections or tasks to close gracefully. The peers
     /// can miss the close. On native the tasks run for up to [`DROPPED_DRIVERS_TIMEOUT`] more.
@@ -1333,8 +1338,13 @@ impl EndpointInner {
 
         self.actor_task.lock().expect("poisoned").take();
 
+        // The closed socket refuses every send, and a driver stops at that error without the end
+        // of its connection. On native a driver on another thread can be in a poll now, before it
+        // has read the close. So there `cancel_after_drop` closes the socket, after the drivers
+        // had their time. Wasm has 1 thread: each driver reads the close before it sends.
+        #[cfg(wasm_browser)]
         self.sock.shutdown.closed.store(true, Ordering::SeqCst);
-        trace!("socket closed");
+        trace!("socket aborted");
     }
 
     pub(crate) async fn insert_relay(

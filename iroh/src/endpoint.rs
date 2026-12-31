@@ -1001,9 +1001,8 @@ pub enum EndpointError {
 /// Call [`Endpoint::close`] to end an endpoint: it closes every connection and tells the
 /// peers. A drop of the [`Endpoint`] cuts nothing while a [`Connection`] of it lives, since a
 /// connection keeps its endpoint alive. When the last of both is dropped without a close, the
-/// connections that only streams still hold end, and their peers can miss that. The reason is
-/// usually [`ConnectionError::LocallyClosed`]. On native with more than 1 thread it can be an
-/// internal error instead. The tasks of the endpoint then run for up to 1 second more on
+/// connections that only streams still hold end with [`ConnectionError::LocallyClosed`], and
+/// their peers can miss that. The tasks of the endpoint then run for up to 1 second more on
 /// native. On wasm nothing cancels them: they end when the last stream is gone.
 ///
 /// [`ConnectionError::LocallyClosed`]: crate::endpoint::ConnectionError::LocallyClosed
