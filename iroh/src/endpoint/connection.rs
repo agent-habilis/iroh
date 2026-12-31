@@ -765,9 +765,9 @@ pub type IncomingZeroRttConnection = Connection<IncomingZeroRtt>;
 /// stay bound.
 ///
 /// The streams of a connection do not keep the endpoint alive. An endpoint that is dropped
-/// without [`Endpoint::close`], when no [`Connection`] is left, ends its connections with
-/// [`ConnectionError::LocallyClosed`]. The peer can miss the notification, and then finds the
-/// end of the connection by its own timeout.
+/// without [`Endpoint::close`], when no [`Connection`] is left, ends its connections, usually
+/// with [`ConnectionError::LocallyClosed`], or on native with an internal error. The peer can
+/// miss the notification, and then finds the end of the connection by its own timeout.
 ///
 /// Do not keep a connection in a value that the endpoint owns, such as a hook or an address
 /// lookup service. That is a reference cycle: the endpoint is then only freed if the

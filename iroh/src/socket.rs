@@ -147,7 +147,9 @@ const ACTOR_END_TIMEOUT: Duration = Duration::from_secs(1);
 /// How long the noq drivers of a dropped endpoint can run before the runtime cancels them.
 ///
 /// A connection driver needs 1 poll to read the close and end its connection. The limit leaves
-/// that poll time on a busy host, as [`ACTOR_END_TIMEOUT`] does for the socket actor.
+/// that poll time on a busy host, as [`ACTOR_END_TIMEOUT`] does for the socket actor. A
+/// driver that gets no poll in that time is cancelled before it reads the close. An application
+/// that holds only streams of its connection is then not told: they wait.
 #[cfg(not(wasm_browser))]
 const DROPPED_DRIVERS_TIMEOUT: Duration = Duration::from_secs(1);
 
@@ -255,6 +257,9 @@ pub(crate) struct EndpointInner {
 /// A dropped endpoint cannot cancel them at once: each noq connection driver must first see the
 /// close. The endpoint driver stays for as long as a stream of the application lives, so it
 /// does not end by itself. Wasm cannot cancel a task.
+///
+/// This task runs on the tokio runtime that bound the endpoint: if that runtime ends first,
+/// nothing cancels the tasks that the endpoint has on another one.
 #[cfg(not(wasm_browser))]
 fn cancel_after_drop(runtime: Arc<Runtime>) -> oneshot::Sender<()> {
     let (sender, dropped) = oneshot::channel::<()>();
@@ -1301,7 +1306,8 @@ impl EndpointInner {
     /// - Sets the `Socket::is_closed` state to true
     ///
     /// This does not wait for any current connections or tasks to close gracefully. The peers
-    /// can miss the close.
+    /// can miss the close. On native the tasks run for up to [`DROPPED_DRIVERS_TIMEOUT`] more.
+    /// On wasm nothing cancels them: they end when the last stream is gone.
     ///
     /// This should only be called in the `iroh::Endpoint` `Drop` impl when the
     /// `iroh::Endpoint` is dropped without first calling `Endpoint::close`.
