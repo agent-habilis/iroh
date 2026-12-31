@@ -432,6 +432,8 @@ async fn a_dropped_endpoint_leaves_no_task() -> Result {
 /// A waker that is the only owner of a connection.
 struct Holds(#[allow(dead_code)] Connection);
 
+// The waker does nothing, but it owns the connection: `Waker::noop` cannot.
+#[allow(clippy::manual_noop_waker)]
 impl Wake for Holds {
     fn wake(self: Arc<Self>) {}
 }
